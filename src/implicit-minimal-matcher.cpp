@@ -188,6 +188,10 @@ std::string OUTPUT_FILENAME_A;
 std::string OUTPUT_FILENAME_B;
 
 std::string LANDMARKS_EXTENSION = ".pinned";
+
+// Defined next to main(); gives two inputs that share a file stem distinct display and output names.
+static void disambiguateMeshNames(const std::string& pathA, const std::string& pathB,
+                                  std::string& nameA, std::string& nameB);
 std::string LANDMARKS_FILENAME_A;
 std::string LANDMARKS_FILENAME_B;
 
@@ -720,6 +724,8 @@ bool loadLandmarks(bool applyToSolver = true)
     if (!std::filesystem::exists(LANDMARKS_FILENAME_A, ec) ||
         !std::filesystem::exists(LANDMARKS_FILENAME_B, ec))
     {
+        LANDMARK_STATUS_MSG = "Landmark file not found: " +
+                              (!std::filesystem::exists(LANDMARKS_FILENAME_A, ec) ? LANDMARKS_FILENAME_A : LANDMARKS_FILENAME_B);
         return false;
     }
     try
@@ -732,7 +738,9 @@ bool loadLandmarks(bool applyToSolver = true)
         {
             applyLandmarksToDenseSolver(true);
         }
-        LANDMARK_STATUS_MSG = "Loaded " + std::to_string(landmarks.size()) + " landmark(s).";
+        LANDMARK_STATUS_MSG = landmarks.empty()
+                                  ? std::string("The landmark files were read but produced no landmark pairs.")
+                                  : "Loaded " + std::to_string(landmarks.size()) + " landmark(s).";
         return !landmarks.empty();
     }
     catch (const std::exception& e)
@@ -2118,11 +2126,7 @@ void loadPairwiseMeshesForGui(const std::string& pathA, const std::string& pathB
 
         MESHNAME_A = polyscope::guessNiceNameFromPath(pathA);
         MESHNAME_B = polyscope::guessNiceNameFromPath(pathB);
-        if (MESHNAME_A == MESHNAME_B)
-        {
-            MESHNAME_A += " (A)";
-            MESHNAME_B += " (B)";
-        }
+        disambiguateMeshNames(pathA, pathB, MESHNAME_A, MESHNAME_B);
         const std::string extOutA = isVTKFilename(pathA) ? ".vtk" : ".obj";
         const std::string extOutB = isVTKFilename(pathB) ? ".vtk" : ".obj";
         OUTPUT_FILENAME_A = OUTPUT_DIR + "/" + MESHNAME_A + "_mapped" + extOutA;
@@ -2959,7 +2963,53 @@ void callback()
     }
 }
 
-int main(int argc, char** argv)
+// Loads an input mesh, turning every failure into one message that names the file and the likely cause.
+static void readInputMeshOrThrow(const std::string& path,
+                                 std::unique_ptr<ManifoldSurfaceMesh>& outMesh,
+                                 std::unique_ptr<VertexPositionGeometry>& outGeom)
+{
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec))
+    {
+        throw std::runtime_error("mesh file not found: " + path);
+    }
+    try
+    {
+        std::tie(outMesh, outGeom) = readManifoldSurfaceMeshAuto(path);
+    }
+    catch (const std::exception& e)
+    {
+        throw std::runtime_error(
+            "could not load mesh '" + path + "': " + e.what() +
+            "\nHint: the solver needs a manifold, consistently oriented triangle surface. A non-manifold edge, "
+            "unwelded (duplicated) vertices, or a truncated file all produce this error.");
+    }
+}
+
+// Two inputs with the same file stem (e.g. subj01/pelvis.vtk and subj02/pelvis.vtk) must not share
+// display names or output file names. Prefers the parent folder name; falls back to _A / _B.
+static void disambiguateMeshNames(const std::string& pathA, const std::string& pathB,
+                                  std::string& nameA, std::string& nameB)
+{
+    if (nameA != nameB) return;
+    const std::string dirA = std::filesystem::path(pathA).parent_path().filename().string();
+    const std::string dirB = std::filesystem::path(pathB).parent_path().filename().string();
+    const std::string shared = nameA;
+    if (!dirA.empty() && !dirB.empty() && dirA != dirB)
+    {
+        nameA = dirA + "_" + shared;
+        nameB = dirB + "_" + shared;
+    }
+    else
+    {
+        nameA = shared + "_A";
+        nameB = shared + "_B";
+    }
+    std::cout << "[Names] Both inputs are called '" << shared << "'; using '" << nameA << "' and '" << nameB
+              << "' for outputs." << std::endl;
+}
+
+static int runMain(int argc, char** argv)
 {
     // Configure the argument parser
     args::ArgumentParser parser("Implicit Minimal Surfaces for Bijective Correspondences.");
@@ -3325,30 +3375,67 @@ int main(int argc, char** argv)
     INPUT_DIR = args::get(directory);
     OUTPUT_DIR = outputDirFlag ? args::get(outputDirFlag) : (INPUT_DIR + "/" + OUTPUT_DIR);
 
-    std::string sourceMeshFilePath = INPUT_DIR + "/" + args::get(sourceMeshFilename);
-    std::string targetMeshFilePath = INPUT_DIR + "/" + args::get(targetMeshFilename);
+    // A mesh argument that is already an absolute path is used as given; otherwise it is relative to the directory.
+    auto resolveInputPath = [&](const std::string& name) -> std::string {
+        const std::filesystem::path p(name);
+        return p.is_absolute() ? p.string() : (std::filesystem::path(INPUT_DIR) / p).string();
+    };
+    std::string sourceMeshFilePath = resolveInputPath(args::get(sourceMeshFilename));
+    std::string targetMeshFilePath = resolveInputPath(args::get(targetMeshFilename));
     std::snprintf(PAIR_MESH_A_PATH_BUF, sizeof(PAIR_MESH_A_PATH_BUF), "%s", sourceMeshFilePath.c_str());
     std::snprintf(PAIR_MESH_B_PATH_BUF, sizeof(PAIR_MESH_B_PATH_BUF), "%s", targetMeshFilePath.c_str());
 
     MESHNAME_A = polyscope::guessNiceNameFromPath(sourceMeshFilePath);
+    MESHNAME_B = polyscope::guessNiceNameFromPath(targetMeshFilePath);
+    disambiguateMeshNames(sourceMeshFilePath, targetMeshFilePath, MESHNAME_A, MESHNAME_B);
     const std::string extOutA = isVTKFilename(sourceMeshFilePath) ? ".vtk" : ".obj";
     OUTPUT_FILENAME_A = OUTPUT_DIR + "/" + MESHNAME_A + "_mapped" + extOutA;
-    MESHNAME_B = polyscope::guessNiceNameFromPath(targetMeshFilePath);
     const std::string extOutB = isVTKFilename(targetMeshFilePath) ? ".vtk" : ".obj";
     OUTPUT_FILENAME_B = OUTPUT_DIR + "/" + MESHNAME_B + "_mapped" + extOutB;
 
-    auto resolveDefaultLandmarkPath = [&](const std::string& meshName) -> std::string {
+    // Sidecar landmark files live next to each mesh and share its file stem.
+    auto resolveDefaultLandmarkPath = [&](const std::string& meshPath) -> std::string {
+        const std::filesystem::path mp(meshPath);
+        const std::filesystem::path dir = mp.has_parent_path() ? mp.parent_path() : std::filesystem::path(".");
+        const std::string stem = mp.stem().string();
         const char* exts[] = {".pinned", ".mrk.json", ".fcsv"};
         std::error_code ec;
         for (const char* ext : exts)
         {
-            const std::string cand = INPUT_DIR + "/" + meshName + ext;
-            if (std::filesystem::exists(cand, ec)) return cand;
+            const std::filesystem::path cand = dir / (stem + ext);
+            if (std::filesystem::exists(cand, ec)) return cand.string();
         }
-        return INPUT_DIR + "/" + meshName + LANDMARKS_EXTENSION;
+        return (dir / (stem + LANDMARKS_EXTENSION)).string();
     };
-    LANDMARKS_FILENAME_A = landmarksAFlag ? args::get(landmarksAFlag) : resolveDefaultLandmarkPath(MESHNAME_A);
-    LANDMARKS_FILENAME_B = landmarksBFlag ? args::get(landmarksBFlag) : resolveDefaultLandmarkPath(MESHNAME_B);
+    const bool landmarksExplicit = static_cast<bool>(landmarksAFlag) || static_cast<bool>(landmarksBFlag);
+    if (static_cast<bool>(landmarksAFlag) != static_cast<bool>(landmarksBFlag))
+    {
+        std::cerr << "Error: --landmarks-a and --landmarks-b must be given together (only "
+                  << (landmarksAFlag ? "--landmarks-a" : "--landmarks-b") << " was given)." << std::endl;
+        return EXIT_FAILURE;
+    }
+    LANDMARKS_FILENAME_A = landmarksAFlag ? args::get(landmarksAFlag) : resolveDefaultLandmarkPath(sourceMeshFilePath);
+    LANDMARKS_FILENAME_B = landmarksBFlag ? args::get(landmarksBFlag) : resolveDefaultLandmarkPath(targetMeshFilePath);
+    bool landmarksExpected = false; // true when a usable pair of landmark files exists and must therefore be applied
+    {
+        std::error_code lmEc;
+        const bool lmExistsA = std::filesystem::exists(LANDMARKS_FILENAME_A, lmEc);
+        const bool lmExistsB = std::filesystem::exists(LANDMARKS_FILENAME_B, lmEc);
+        if (landmarksExplicit && (!lmExistsA || !lmExistsB))
+        {
+            std::cerr << "Error: landmark file not found: " << (!lmExistsA ? LANDMARKS_FILENAME_A : LANDMARKS_FILENAME_B)
+                      << std::endl;
+            return EXIT_FAILURE;
+        }
+        if (!landmarksExplicit && lmExistsA != lmExistsB)
+        {
+            std::cerr << "[Landmarks] Warning: found a landmark file for only one mesh ("
+                      << (lmExistsA ? LANDMARKS_FILENAME_A : LANDMARKS_FILENAME_B) << "); expected its partner at "
+                      << (lmExistsA ? LANDMARKS_FILENAME_B : LANDMARKS_FILENAME_A) << ". No landmarks will be used."
+                      << std::endl;
+        }
+        landmarksExpected = lmExistsA && lmExistsB;
+    }
     std::snprintf(LM_PATH_BUF_A, sizeof(LM_PATH_BUF_A), "%s", LANDMARKS_FILENAME_A.c_str());
     std::snprintf(LM_PATH_BUF_B, sizeof(LM_PATH_BUF_B), "%s", LANDMARKS_FILENAME_B.c_str());
 
@@ -3358,8 +3445,8 @@ int main(int argc, char** argv)
     const auto tTotalStart = std::chrono::high_resolution_clock::now();
 
     // Read the meshes (auto-detecting legacy .vtk vs .obj/.ply/.off).
-    std::tie(mesh_A, extrinsic_geometry_A) = readManifoldSurfaceMeshAuto(sourceMeshFilePath);
-    std::tie(mesh_B, extrinsic_geometry_B) = readManifoldSurfaceMeshAuto(targetMeshFilePath);
+    readInputMeshOrThrow(sourceMeshFilePath, mesh_A, extrinsic_geometry_A);
+    readInputMeshOrThrow(targetMeshFilePath, mesh_B, extrinsic_geometry_B);
     HAVE_PAIRWISE_MESHES = true;
 
     if (KEEP_LARGEST_COMPONENT)
@@ -3582,6 +3669,25 @@ int main(int argc, char** argv)
         }
     }
 
+    // Landmark files that exist must be applied. Continuing without them would silently solve a different problem.
+    if (landmarksExpected && !haveLandmarks && PAIRWISE_TOPO_CHECK.compatible)
+    {
+        std::cerr << "Error: landmark files " << (landmarksExplicit ? "given on the command line" : "found next to the meshes")
+                  << " could not be applied (" << LANDMARKS_FILENAME_A << ", " << LANDMARKS_FILENAME_B << "): "
+                  << (LANDMARK_STATUS_MSG.empty() ? std::string("no landmark pairs were produced") : LANDMARK_STATUS_MSG)
+                  << std::endl;
+        if (HEADLESS || landmarksExplicit) return EXIT_FAILURE;
+    }
+    if (haveLandmarks)
+    {
+        std::cout << "[Landmarks] " << landmarks.size() << " landmark(s) applied from " << LANDMARKS_FILENAME_A
+                  << " and " << LANDMARKS_FILENAME_B << std::endl;
+    }
+    else
+    {
+        std::cout << "[Landmarks] none" << std::endl;
+    }
+
     if (!HEADLESS)
     {
         polyscope::init();
@@ -3740,4 +3846,24 @@ int main(int argc, char** argv)
     }
 
     return EXIT_SUCCESS;
+}
+
+int main(int argc, char** argv)
+{
+    // No exception may escape: every failure ends with its cause on stderr and a non-zero exit code,
+    // never with std::terminate (SIGABRT).
+    try
+    {
+        return runMain(argc, argv);
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "Error: " << e.what() << std::endl;
+        return EXIT_FAILURE;
+    }
+    catch (...)
+    {
+        std::cerr << "Error: unknown exception." << std::endl;
+        return EXIT_FAILURE;
+    }
 }

@@ -17,6 +17,8 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <set>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -903,6 +905,63 @@ namespace minimalmatching
             throw std::runtime_error("discoverCohortSubjects: path does not exist: " + dirOrManifest);
         }
 
+        // Subjects are named by file stem and exported as <name>_resampled.vtk. Different files can share a
+        // stem (p01/femur.vtk and p02/femur.vtk, or a.vtk next to a.obj), and names that differ only in
+        // characters the file-name sanitiser drops collide on disk. Every subject must get a distinct
+        // output name, otherwise exports overwrite each other and pc_scores.csv repeats a label.
+        {
+            std::map<std::string, std::vector<size_t>> groups;
+            for (size_t i = 0; i < entries.size(); ++i) groups[sanitizeFilenameStem(entries[i].name)].push_back(i);
+            bool renamed = false;
+            for (const auto& kv : groups)
+            {
+                if (kv.second.size() < 2) continue;
+                renamed = true;
+                std::set<std::string> parents, exts;
+                for (size_t i : kv.second)
+                {
+                    const fs::path mp(entries[i].meshPath);
+                    parents.insert(mp.parent_path().filename().string());
+                    exts.insert(mp.extension().string());
+                }
+                const bool byParent = parents.size() == kv.second.size() && parents.count("") == 0;
+                const bool byExt = exts.size() == kv.second.size();
+                for (size_t i : kv.second)
+                {
+                    const fs::path mp(entries[i].meshPath);
+                    if (byParent)
+                    {
+                        entries[i].name = mp.parent_path().filename().string() + "_" + entries[i].name;
+                    }
+                    else if (byExt)
+                    {
+                        std::string ext = mp.extension().string();
+                        if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
+                        entries[i].name += "_" + ext;
+                    }
+                }
+            }
+            // Whatever is still ambiguous gets a numeric suffix, in discovery order.
+            std::set<std::string> used;
+            for (auto& e : entries)
+            {
+                std::string candidate = e.name;
+                int suffix = 2;
+                while (!used.insert(sanitizeFilenameStem(candidate)).second)
+                {
+                    candidate = e.name + "_" + std::to_string(suffix++);
+                    renamed = true;
+                }
+                e.name = candidate;
+            }
+            if (renamed)
+            {
+                std::cerr << "[CohortAtlas] Note: some subjects share a file name; they were given distinct names:";
+                for (const auto& e : entries) std::cerr << " " << e.name;
+                std::cerr << std::endl;
+            }
+        }
+
         return entries;
     }
 
@@ -1302,6 +1361,7 @@ namespace minimalmatching
         const fs::path modesDir = outRoot / "pca_modes";
         fs::create_directories(subjDir);
         fs::create_directories(modesDir);
+        std::set<std::string> writtenSubjectFiles, writtenModeFiles; // to spot files left by an earlier run
 
         ManifoldSurfaceMesh& tMesh = *atlas.templateMesh;
         const size_t nVT = tMesh.nVertices();
@@ -1340,6 +1400,11 @@ namespace minimalmatching
             pd.vectors.push_back(std::move(dispVec));
 
             const std::string fname = sanitizeFilenameStem(atlas.subjectNames[i]) + "_resampled.vtk";
+            if (!writtenSubjectFiles.insert(fname).second)
+            {
+                throw std::runtime_error("exportCohortAtlasBundle: two subjects map to the same output file '" + fname +
+                                         "'; give the subjects distinct names.");
+            }
             writeVTKSurfaceMesh(tMesh, geomI, (subjDir / fname).string(), true, false,
                                 "implicit-minimal-surfaces GPA-aligned resampled subject", &pd);
         }
@@ -1377,6 +1442,7 @@ namespace minimalmatching
                 std::ostringstream fn;
                 fn << "mode_" << std::setw(2) << std::setfill('0') << (k + 1)
                    << (sign < 0 ? "_minus" : "_plus") << static_cast<int>(std::llround(sig)) << "sd.vtk";
+                writtenModeFiles.insert(fn.str());
                 writeVTKSurfaceMesh(tMesh, geomM, (modesDir / fn.str()).string(), true, false,
                                     "implicit-minimal-surfaces PCA shape mode", &pd);
             }
@@ -1436,6 +1502,33 @@ namespace minimalmatching
             out << "  \"totalMs\": " << atlas.totalMs << ",\n";
             out << "  \"peakRssMB\": " << atlas.peakRssMB << "\n";
             out << "}\n";
+        }
+
+        // Files from an earlier run with more subjects or modes are not overwritten and would be mistaken for
+        // part of this bundle. They are reported, not deleted.
+        {
+            std::vector<std::string> stale;
+            std::error_code ec;
+            for (const auto& item : fs::directory_iterator(subjDir, ec))
+            {
+                const std::string fn = item.path().filename().string();
+                if (item.is_regular_file(ec) && fn.rfind(".", 0) != 0 && !writtenSubjectFiles.count(fn))
+                    stale.push_back("subjects/" + fn);
+            }
+            for (const auto& item : fs::directory_iterator(modesDir, ec))
+            {
+                const std::string fn = item.path().filename().string();
+                if (item.is_regular_file(ec) && fn.rfind(".", 0) != 0 && !writtenModeFiles.count(fn))
+                    stale.push_back("pca_modes/" + fn);
+            }
+            if (!stale.empty())
+            {
+                std::sort(stale.begin(), stale.end());
+                std::cerr << "[CohortAtlas] Warning: " << stale.size() << " file(s) in " << outputDir
+                          << " were not written by this run and belong to an earlier one:";
+                for (const auto& f : stale) std::cerr << " " << f;
+                std::cerr << std::endl;
+            }
         }
         return true;
     }
