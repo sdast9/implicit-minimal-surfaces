@@ -6,6 +6,9 @@
 #include <Eigen/Eigen>
 #include <cmath>
 #include <algorithm>
+#include <vector>
+#include "utilities/large_buffer.h"
+#include "utilities/parallel_for.h"
 
 namespace lbfgs
 {
@@ -128,6 +131,12 @@ namespace lbfgs
          *  estimate the machine precision.
          */
         double machine_prec = 1.0e-16;
+
+        /**
+         * Number of threads for dense L-BFGS vector operations.
+         *  1 = deterministic single-threaded, 0 = hardware concurrency.
+         */
+        int num_threads = 1;
     };
 
     /**
@@ -249,6 +258,20 @@ namespace lbfgs
                                     const int k,
                                     const int ls);
 
+    typedef double (*lbfgs_evaluate_raw_t)(void *instance,
+                                           const double *x,
+                                           double *g,
+                                           int n);
+
+    typedef int (*lbfgs_progress_raw_t)(void *instance,
+                                        const double *x,
+                                        const double *g,
+                                        int n,
+                                        const double fx,
+                                        const double step,
+                                        const int k,
+                                        const int ls);
+
     /**
      * Callback data struct
      */
@@ -259,6 +282,277 @@ namespace lbfgs
         lbfgs_stepbound_t proc_stepbound = nullptr;
         lbfgs_progress_t proc_progress = nullptr;
     };
+
+    struct callback_data_raw_t
+    {
+        void *instance = nullptr;
+        lbfgs_evaluate_raw_t proc_evaluate = nullptr;
+        lbfgs_progress_raw_t proc_progress = nullptr;
+    };
+
+    // ----------------------- Parallel Dense Vector Helpers -----------------------
+    namespace detail
+    {
+        static constexpr size_t kLbfgsParallelMinSize = 65536;
+        static constexpr size_t kLbfgsMinChunk = 32768;
+
+        inline bool useParallel(int n, int numThreads)
+        {
+            return numThreads != 1 && static_cast<size_t>(n) >= kLbfgsParallelMinSize;
+        }
+
+        inline double par_dot(const double* a, const double* b, int n, int nt)
+        {
+            const size_t N = static_cast<size_t>(n);
+            if (!useParallel(n, nt))
+            {
+                return Eigen::Map<const Eigen::VectorXd>(a, n).dot(Eigen::Map<const Eigen::VectorXd>(b, n));
+            }
+            const size_t nChunks = minimalmatching::computeParallelChunkCount(0, N, nt, kLbfgsMinChunk);
+            double partial[minimalmatching::detail::ParallelForPool::kMaxChunks];
+            minimalmatching::parallelForRange(
+                0, N, nt,
+                [a, b, &partial](size_t tid, size_t b0, size_t b1) {
+                    double s = 0.0;
+                    for (size_t i = b0; i < b1; ++i) s += a[i] * b[i];
+                    partial[tid] = s;
+                },
+                kLbfgsMinChunk, 16);
+            double sum = 0.0;
+            for (size_t tid = 0; tid < nChunks; ++tid) sum += partial[tid];
+            return sum;
+        }
+
+        inline void par_axpy_out(double* dst, const double* xp, double alpha, const double* s, int n, int nt)
+        {
+            const size_t N = static_cast<size_t>(n);
+            if (!useParallel(n, nt))
+            {
+                Eigen::Map<Eigen::VectorXd>(dst, n) =
+                    Eigen::Map<const Eigen::VectorXd>(xp, n) + alpha * Eigen::Map<const Eigen::VectorXd>(s, n);
+                return;
+            }
+            minimalmatching::parallelForRange(
+                0, N, nt,
+                [dst, xp, s, alpha](size_t, size_t b0, size_t b1) {
+                    for (size_t i = b0; i < b1; ++i) dst[i] = xp[i] + alpha * s[i];
+                },
+                kLbfgsMinChunk, 16);
+        }
+
+        inline void par_copy2(double* dst1, const double* src1, double* dst2, const double* src2, int n, int nt)
+        {
+            const size_t N = static_cast<size_t>(n);
+            if (!useParallel(n, nt))
+            {
+                std::copy(src1, src1 + N, dst1);
+                std::copy(src2, src2 + N, dst2);
+                return;
+            }
+            minimalmatching::parallelForRange(
+                0, N, nt,
+                [dst1, src1, dst2, src2](size_t, size_t b0, size_t b1) {
+                    std::copy(src1 + b0, src1 + b1, dst1 + b0);
+                    std::copy(src2 + b0, src2 + b1, dst2 + b0);
+                },
+                kLbfgsMinChunk, 16);
+        }
+
+        inline void par_neg(double* dst, const double* src, int n, int nt)
+        {
+            const size_t N = static_cast<size_t>(n);
+            if (!useParallel(n, nt))
+            {
+                Eigen::Map<Eigen::VectorXd>(dst, n) = -Eigen::Map<const Eigen::VectorXd>(src, n);
+                return;
+            }
+            minimalmatching::parallelForRange(
+                0, N, nt,
+                [dst, src](size_t, size_t b0, size_t b1) {
+                    for (size_t i = b0; i < b1; ++i) dst[i] = -src[i];
+                },
+                kLbfgsMinChunk, 16);
+        }
+
+        inline void par_infnorms(const double* g, const double* x, int n, int nt, double& gInf, double& xInf)
+        {
+            const size_t N = static_cast<size_t>(n);
+            if (!useParallel(n, nt))
+            {
+                gInf = Eigen::Map<const Eigen::VectorXd>(g, n).cwiseAbs().maxCoeff();
+                xInf = Eigen::Map<const Eigen::VectorXd>(x, n).cwiseAbs().maxCoeff();
+                return;
+            }
+            const size_t nChunks = minimalmatching::computeParallelChunkCount(0, N, nt, kLbfgsMinChunk);
+            double maxG[minimalmatching::detail::ParallelForPool::kMaxChunks];
+            double maxX[minimalmatching::detail::ParallelForPool::kMaxChunks];
+            minimalmatching::parallelForRange(
+                0, N, nt,
+                [g, x, &maxG, &maxX](size_t tid, size_t b0, size_t b1) {
+                    double mg = 0.0, mx = 0.0;
+                    for (size_t i = b0; i < b1; ++i)
+                    {
+                        double ag = std::fabs(g[i]);
+                        double ax = std::fabs(x[i]);
+                        if (ag > mg) mg = ag;
+                        if (ax > mx) mx = ax;
+                    }
+                    maxG[tid] = mg;
+                    maxX[tid] = mx;
+                },
+                kLbfgsMinChunk, 16);
+            gInf = 0.0;
+            xInf = 0.0;
+            for (size_t tid = 0; tid < nChunks; ++tid)
+            {
+                if (maxG[tid] > gInf) gInf = maxG[tid];
+                if (maxX[tid] > xInf) xInf = maxX[tid];
+            }
+        }
+
+        inline void par_update_sy_and_d(double* sCol,
+                                        double* yCol,
+                                        double* d,
+                                        const double* x,
+                                        const double* xp,
+                                        const double* g,
+                                        const double* gp,
+                                        int n,
+                                        int nt,
+                                        double& ys,
+                                        double& yy,
+                                        double& ss,
+                                        double& gpSqNorm)
+        {
+            const size_t N = static_cast<size_t>(n);
+            const size_t nChunks = useParallel(n, nt)
+                ? minimalmatching::computeParallelChunkCount(0, N, nt, kLbfgsMinChunk)
+                : 1;
+            double pYS[minimalmatching::detail::ParallelForPool::kMaxChunks];
+            double pYY[minimalmatching::detail::ParallelForPool::kMaxChunks];
+            double pSS[minimalmatching::detail::ParallelForPool::kMaxChunks];
+            double pGP[minimalmatching::detail::ParallelForPool::kMaxChunks];
+            auto body = [&](size_t tid, size_t b0, size_t b1) {
+                double lYS = 0.0, lYY = 0.0, lSS = 0.0, lGP = 0.0;
+                for (size_t i = b0; i < b1; ++i)
+                {
+                    const double si = x[i] - xp[i];
+                    const double gi = g[i];
+                    const double gpi = gp[i];
+                    const double yi = gi - gpi;
+                    sCol[i] = si;
+                    yCol[i] = yi;
+                    d[i] = -gi;
+                    lYS += yi * si;
+                    lYY += yi * yi;
+                    lSS += si * si;
+                    lGP += gpi * gpi;
+                }
+                pYS[tid] = lYS;
+                pYY[tid] = lYY;
+                pSS[tid] = lSS;
+                pGP[tid] = lGP;
+            };
+            if (nChunks > 1)
+            {
+                minimalmatching::parallelForRange(0, N, nt, body, kLbfgsMinChunk, 16);
+            }
+            else
+            {
+                body(0, 0, N);
+            }
+            ys = yy = ss = gpSqNorm = 0.0;
+            for (size_t tid = 0; tid < nChunks; ++tid)
+            {
+                ys += pYS[tid];
+                yy += pYY[tid];
+                ss += pSS[tid];
+                gpSqNorm += pGP[tid];
+            }
+        }
+
+        inline double par_axpy_dot(double* d, double alpha, const double* addVec, const double* dotVec, int n, int nt)
+        {
+            const size_t N = static_cast<size_t>(n);
+            const size_t nChunks = useParallel(n, nt)
+                ? minimalmatching::computeParallelChunkCount(0, N, nt, kLbfgsMinChunk)
+                : 1;
+            double partial[minimalmatching::detail::ParallelForPool::kMaxChunks];
+            auto body = [&](size_t tid, size_t b0, size_t b1) {
+                double acc = 0.0;
+                for (size_t i = b0; i < b1; ++i)
+                {
+                    const double di = d[i] + alpha * addVec[i];
+                    d[i] = di;
+                    acc += dotVec[i] * di;
+                }
+                partial[tid] = acc;
+            };
+            if (nChunks > 1)
+            {
+                minimalmatching::parallelForRange(0, N, nt, body, kLbfgsMinChunk, 16);
+            }
+            else
+            {
+                body(0, 0, N);
+            }
+            double sum = 0.0;
+            for (size_t tid = 0; tid < nChunks; ++tid) sum += partial[tid];
+            return sum;
+        }
+
+        inline double par_axpy_scale_dot(double* d,
+                                         double alpha,
+                                         const double* addVec,
+                                         double scale,
+                                         const double* dotVec,
+                                         int n,
+                                         int nt)
+        {
+            const size_t N = static_cast<size_t>(n);
+            const size_t nChunks = useParallel(n, nt)
+                ? minimalmatching::computeParallelChunkCount(0, N, nt, kLbfgsMinChunk)
+                : 1;
+            double partial[minimalmatching::detail::ParallelForPool::kMaxChunks];
+            auto body = [&](size_t tid, size_t b0, size_t b1) {
+                double acc = 0.0;
+                for (size_t i = b0; i < b1; ++i)
+                {
+                    const double di = scale * (d[i] + alpha * addVec[i]);
+                    d[i] = di;
+                    acc += dotVec[i] * di;
+                }
+                partial[tid] = acc;
+            };
+            if (nChunks > 1)
+            {
+                minimalmatching::parallelForRange(0, N, nt, body, kLbfgsMinChunk, 16);
+            }
+            else
+            {
+                body(0, 0, N);
+            }
+            double sum = 0.0;
+            for (size_t tid = 0; tid < nChunks; ++tid) sum += partial[tid];
+            return sum;
+        }
+
+        inline void par_axpy(double* d, double alpha, const double* addVec, int n, int nt)
+        {
+            const size_t N = static_cast<size_t>(n);
+            if (!useParallel(n, nt))
+            {
+                Eigen::Map<Eigen::VectorXd>(d, n) += alpha * Eigen::Map<const Eigen::VectorXd>(addVec, n);
+                return;
+            }
+            minimalmatching::parallelForRange(
+                0, N, nt,
+                [d, addVec, alpha](size_t, size_t b0, size_t b1) {
+                    for (size_t i = b0; i < b1; ++i) d[i] += alpha * addVec[i];
+                },
+                kLbfgsMinChunk, 16);
+        }
+    } // namespace detail
 
     // ----------------------- L-BFGS Part -----------------------
 
@@ -275,13 +569,266 @@ namespace lbfgs
      *      via quasi-Newton methods. Mathematical Programming, Vol 141,
      *      No 1, pp. 135-163, 2013.
      */
+    inline int line_search_lewisoverton_raw(double *x,
+                                            int n,
+                                            double &f,
+                                            double *g,
+                                            double &stp,
+                                            const double *s,
+                                            const double *xp,
+                                            const double *gp,
+                                            const double stpmin,
+                                            const double stpmax,
+                                            const callback_data_raw_t &cd,
+                                            const lbfgs_parameter_t &param)
+    {
+        int count = 0;
+        bool brackt = false, touched = false;
+        double finit, dginit, dgtest, dstest;
+        double mu = 0.0, nu = stpmax;
+
+        if (!(stp > 0.0)) return LBFGSERR_INVALIDPARAMETERS;
+
+        const int nt = param.num_threads;
+        dginit = detail::par_dot(gp, s, n, nt);
+        if (0.0 < dginit) return LBFGSERR_INCREASEGRADIENT;
+
+        finit = f;
+        dgtest = param.f_dec_coeff * dginit;
+        dstest = param.s_curv_coeff * dginit;
+
+        while (true)
+        {
+            detail::par_axpy_out(x, xp, stp, s, n, nt);
+            f = cd.proc_evaluate(cd.instance, x, g, n);
+            ++count;
+
+            if (std::isinf(f) || std::isnan(f)) return LBFGSERR_INVALID_FUNCVAL;
+            if (f > finit + stp * dgtest)
+            {
+                nu = stp;
+                brackt = true;
+            }
+            else
+            {
+                if (detail::par_dot(g, s, n, nt) < dstest) mu = stp;
+                else return count;
+            }
+            if (param.max_linesearch <= count) return LBFGSERR_MAXIMUMLINESEARCH;
+            if (brackt && (nu - mu) < param.machine_prec * nu) return LBFGSERR_WIDTHTOOSMALL;
+
+            if (brackt) stp = 0.5 * (mu + nu);
+            else stp *= 2.0;
+
+            if (stp < stpmin) return LBFGSERR_MINIMUMSTEP;
+            if (stp > stpmax)
+            {
+                if (touched) return LBFGSERR_MAXIMUMSTEP;
+                touched = true;
+                stp = stpmax;
+            }
+        }
+    }
+
+    inline int lbfgs_optimize_raw(double *x,
+                                  int n,
+                                  double &f,
+                                  lbfgs_evaluate_raw_t proc_evaluate,
+                                  lbfgs_progress_raw_t proc_progress,
+                                  void *instance,
+                                  const lbfgs_parameter_t &param)
+    {
+        int ret, i, j, k, ls, end, bound;
+        double step, step_min, step_max, fx, ys, yy;
+        double gnorm_inf, xnorm_inf, beta, rate, cau;
+
+        const int m = param.mem_size;
+        if (n <= 0) return LBFGSERR_INVALID_N;
+        if (m <= 0) return LBFGSERR_INVALID_MEMSIZE;
+        if (param.g_epsilon < 0.0) return LBFGSERR_INVALID_GEPSILON;
+        if (param.past < 0) return LBFGSERR_INVALID_TESTPERIOD;
+        if (param.delta < 0.0) return LBFGSERR_INVALID_DELTA;
+        if (param.min_step < 0.0) return LBFGSERR_INVALID_MINSTEP;
+        if (param.max_step < param.min_step) return LBFGSERR_INVALID_MAXSTEP;
+        if (!(param.f_dec_coeff > 0.0 && param.f_dec_coeff < 1.0)) return LBFGSERR_INVALID_FDECCOEFF;
+        if (!(param.s_curv_coeff < 1.0 && param.s_curv_coeff > param.f_dec_coeff)) return LBFGSERR_INVALID_SCURVCOEFF;
+        if (!(param.machine_prec > 0.0)) return LBFGSERR_INVALID_MACHINEPREC;
+        if (param.max_linesearch <= 0) return LBFGSERR_INVALID_MAXLINESEARCH;
+
+        // All internal vectors use LargeBuffer (mmap/munmap >= 4 MiB) for instant OS page reclamation
+        minimalmatching::LargeBuffer<double> xp(static_cast<size_t>(n), false);
+        minimalmatching::LargeBuffer<double> g(static_cast<size_t>(n), false);
+        minimalmatching::LargeBuffer<double> gp(static_cast<size_t>(n), false);
+        minimalmatching::LargeBuffer<double> d(static_cast<size_t>(n), false);
+        Eigen::VectorXd pf(std::max(1, param.past));
+
+        Eigen::VectorXd lm_alpha = Eigen::VectorXd::Zero(m);
+        std::vector<minimalmatching::LargeBuffer<double>> lm_s(static_cast<size_t>(m));
+        std::vector<minimalmatching::LargeBuffer<double>> lm_y(static_cast<size_t>(m));
+        for (int idx = 0; idx < m; ++idx)
+        {
+            lm_s[static_cast<size_t>(idx)].resize(static_cast<size_t>(n), true);
+            lm_y[static_cast<size_t>(idx)].resize(static_cast<size_t>(n), true);
+        }
+        Eigen::VectorXd lm_ys = Eigen::VectorXd::Zero(m);
+
+        callback_data_raw_t cd;
+        cd.instance = instance;
+        cd.proc_evaluate = proc_evaluate;
+        cd.proc_progress = proc_progress;
+
+        fx = cd.proc_evaluate(cd.instance, x, g.data(), n);
+        pf(0) = fx;
+
+        const int nt = param.num_threads;
+        detail::par_neg(d.data(), g.data(), n, nt);
+        detail::par_infnorms(g.data(), x, n, nt, gnorm_inf, xnorm_inf);
+
+        if (gnorm_inf / std::max(1.0, xnorm_inf) <= param.g_epsilon)
+        {
+            ret = LBFGS_CONVERGENCE;
+        }
+        else
+        {
+            step = 1.0 / std::sqrt(detail::par_dot(d.data(), d.data(), n, nt));
+            k = 1;
+            end = 0;
+            bound = 0;
+
+            while (true)
+            {
+                detail::par_copy2(xp.data(), x, gp.data(), g.data(), n, nt);
+                step_min = param.min_step;
+                step_max = param.max_step;
+                step = step < step_max ? step : 0.5 * step_max;
+
+                ls = line_search_lewisoverton_raw(x, n, fx, g.data(), step, d.data(), xp.data(), gp.data(),
+                                                  step_min, step_max, cd, param);
+                if (ls < 0)
+                {
+                    detail::par_copy2(x, xp.data(), g.data(), gp.data(), n, nt);
+                    ret = ls;
+                    break;
+                }
+
+                if (cd.proc_progress)
+                {
+                    if (cd.proc_progress(cd.instance, x, g.data(), n, fx, step, k, ls))
+                    {
+                        ret = LBFGS_CANCELED;
+                        break;
+                    }
+                }
+
+                detail::par_infnorms(g.data(), x, n, nt, gnorm_inf, xnorm_inf);
+                if (gnorm_inf / std::max(1.0, xnorm_inf) < param.g_epsilon)
+                {
+                    ret = LBFGS_CONVERGENCE;
+                    break;
+                }
+
+                if (0 < param.past)
+                {
+                    if (param.past <= k)
+                    {
+                        rate = std::fabs(pf(k % param.past) - fx) / std::max(1.0, std::fabs(fx));
+                        if (rate < param.delta)
+                        {
+                            ret = LBFGS_STOP;
+                            break;
+                        }
+                    }
+                    pf(k % param.past) = fx;
+                }
+
+                if (param.max_iterations != 0 && param.max_iterations <= k)
+                {
+                    ret = LBFGSERR_MAXIMUMITERATION;
+                    break;
+                }
+
+                ++k;
+
+                double ss = 0.0, gpSqNorm = 0.0;
+                detail::par_update_sy_and_d(
+                    lm_s[static_cast<size_t>(end)].data(),
+                    lm_y[static_cast<size_t>(end)].data(),
+                    d.data(),
+                    x,
+                    xp.data(),
+                    g.data(),
+                    gp.data(),
+                    n,
+                    nt,
+                    ys,
+                    yy,
+                    ss,
+                    gpSqNorm);
+                lm_ys(end) = ys;
+
+                cau = ss * std::sqrt(gpSqNorm) * param.cautious_factor;
+                if (ys > cau)
+                {
+                    ++bound;
+                    bound = m < bound ? m : bound;
+                    end = (end + 1) % m;
+
+                    j = (end + m - 1) % m;
+                    double curDot = detail::par_dot(lm_s[static_cast<size_t>(j)].data(), d.data(), n, nt);
+                    for (i = 0; i < bound; ++i)
+                    {
+                        lm_alpha(j) = curDot / lm_ys(j);
+                        const double negAlpha = -lm_alpha(j);
+                        if (i + 1 < bound)
+                        {
+                            const int jNext = (j + m - 1) % m;
+                            curDot = detail::par_axpy_dot(
+                                d.data(), negAlpha, lm_y[static_cast<size_t>(j)].data(),
+                                lm_s[static_cast<size_t>(jNext)].data(), n, nt);
+                            j = jNext;
+                        }
+                        else
+                        {
+                            curDot = detail::par_axpy_scale_dot(
+                                d.data(), negAlpha, lm_y[static_cast<size_t>(j)].data(),
+                                ys / yy, lm_y[static_cast<size_t>(j)].data(), n, nt);
+                        }
+                    }
+
+                    for (i = 0; i < bound; ++i)
+                    {
+                        beta = curDot / lm_ys(j);
+                        const double coeff = lm_alpha(j) - beta;
+                        if (i + 1 < bound)
+                        {
+                            const int jNext = (j + 1) % m;
+                            curDot = detail::par_axpy_dot(
+                                d.data(), coeff, lm_s[static_cast<size_t>(j)].data(),
+                                lm_y[static_cast<size_t>(jNext)].data(), n, nt);
+                            j = jNext;
+                        }
+                        else
+                        {
+                            detail::par_axpy(d.data(), coeff, lm_s[static_cast<size_t>(j)].data(), n, nt);
+                            j = (j + 1) % m;
+                        }
+                    }
+                }
+                step = 1.0;
+            }
+        }
+
+        f = fx;
+        return ret;
+    }
+
     inline int line_search_lewisoverton(Eigen::VectorXd &x,
                                         double &f,
                                         Eigen::VectorXd &g,
                                         double &stp,
-                                        const Eigen::VectorXd &s,
-                                        const Eigen::VectorXd &xp,
-                                        const Eigen::VectorXd &gp,
+                                        const double *s,
+                                        const double *xp,
+                                        const double *gp,
                                         const double stpmin,
                                         const double stpmax,
                                         const callback_data_t &cd,
@@ -298,8 +845,11 @@ namespace lbfgs
             return LBFGSERR_INVALIDPARAMETERS;
         }
 
+        const int n = static_cast<int>(x.size());
+        const int nt = param.num_threads;
+
         /* Compute the initial gradient in the search direction. */
-        dginit = gp.dot(s);
+        dginit = detail::par_dot(gp, s, n, nt);
 
         /* Make sure that s points to a descent direction. */
         if (0.0 < dginit)
@@ -314,7 +864,7 @@ namespace lbfgs
 
         while (true)
         {
-            x = xp + stp * s;
+            detail::par_axpy_out(x.data(), xp, stp, s, n, nt);
 
             /* Evaluate the function and gradient values. */
             f = cd.proc_evaluate(cd.instance, x, g);
@@ -334,7 +884,7 @@ namespace lbfgs
             else
             {
                 /* Check the weak Wolfe condition. */
-                if (g.dot(s) < dstest)
+                if (detail::par_dot(g.data(), s, n, nt) < dstest)
                 {
                     mu = stp;
                 }
@@ -496,17 +1046,22 @@ namespace lbfgs
             return LBFGSERR_INVALID_MAXLINESEARCH;
         }
 
-        /* Prepare intermediate variables. */
-        Eigen::VectorXd xp(n);
+        /* Prepare intermediate variables (mmap-backed for large n so pages return immediately on exit). */
+        minimalmatching::LargeBuffer<double> xp(static_cast<size_t>(n), false);
         Eigen::VectorXd g(n);
-        Eigen::VectorXd gp(n);
-        Eigen::VectorXd d(n);
+        minimalmatching::LargeBuffer<double> gp(static_cast<size_t>(n), false);
+        minimalmatching::LargeBuffer<double> d(static_cast<size_t>(n), false);
         Eigen::VectorXd pf(std::max(1, param.past));
 
         /* Initialize the limited memory. */
         Eigen::VectorXd lm_alpha = Eigen::VectorXd::Zero(m);
-        Eigen::MatrixXd lm_s = Eigen::MatrixXd::Zero(n, m);
-        Eigen::MatrixXd lm_y = Eigen::MatrixXd::Zero(n, m);
+        std::vector<minimalmatching::LargeBuffer<double>> lm_s(static_cast<size_t>(m));
+        std::vector<minimalmatching::LargeBuffer<double>> lm_y(static_cast<size_t>(m));
+        for (int idx = 0; idx < m; ++idx)
+        {
+            lm_s[static_cast<size_t>(idx)].resize(static_cast<size_t>(n), true);
+            lm_y[static_cast<size_t>(idx)].resize(static_cast<size_t>(n), true);
+        }
         Eigen::VectorXd lm_ys = Eigen::VectorXd::Zero(m);
 
         /* Construct a callback data. */
@@ -522,17 +1077,18 @@ namespace lbfgs
         /* Store the initial value of the cost function. */
         pf(0) = fx;
 
+        const int nt = param.num_threads;
+
         /*
         Compute the direction;
         we assume the initial hessian matrix H_0 as the identity matrix.
         */
-        d = -g;
+        detail::par_neg(d.data(), g.data(), n, nt);
 
         /*
         Make sure that the initial variables are not a stationary point.
         */
-        gnorm_inf = g.cwiseAbs().maxCoeff();
-        xnorm_inf = x.cwiseAbs().maxCoeff();
+        detail::par_infnorms(g.data(), x.data(), n, nt, gnorm_inf, xnorm_inf);
 
         if (gnorm_inf / std::max(1.0, xnorm_inf) <= param.g_epsilon)
         {
@@ -544,7 +1100,7 @@ namespace lbfgs
             /*
             Compute the initial step:
             */
-            step = 1.0 / d.norm();
+            step = 1.0 / std::sqrt(detail::par_dot(d.data(), d.data(), n, nt));
 
             k = 1;
             end = 0;
@@ -553,27 +1109,27 @@ namespace lbfgs
             while (true)
             {
                 /* Store the current position and gradient vectors. */
-                xp = x;
-                gp = g;
+                detail::par_copy2(xp.data(), x.data(), gp.data(), g.data(), n, nt);
 
                 /* If the step bound can be provided dynamically, then apply it. */
                 step_min = param.min_step;
                 step_max = param.max_step;
                 if (cd.proc_stepbound)
                 {
-                    step_max = cd.proc_stepbound(cd.instance, xp, d);
+                    Eigen::VectorXd xpVec = Eigen::Map<const Eigen::VectorXd>(xp.data(), n);
+                    Eigen::VectorXd dVec = Eigen::Map<const Eigen::VectorXd>(d.data(), n);
+                    step_max = cd.proc_stepbound(cd.instance, xpVec, dVec);
                     step_max = step_max < param.max_step ? step_max : param.max_step;
                 }
                 step = step < step_max ? step : 0.5 * step_max;
 
                 /* Search for an optimal step. */
-                ls = line_search_lewisoverton(x, fx, g, step, d, xp, gp, step_min, step_max, cd, param);
+                ls = line_search_lewisoverton(x, fx, g, step, d.data(), xp.data(), gp.data(), step_min, step_max, cd, param);
 
                 if (ls < 0)
                 {
                     /* Revert to the previous point. */
-                    x = xp;
-                    g = gp;
+                    detail::par_copy2(x.data(), xp.data(), g.data(), gp.data(), n, nt);
                     ret = ls;
                     break;
                 }
@@ -593,8 +1149,7 @@ namespace lbfgs
                 The criterion is given by the following formula:
                 ||g(x)||_inf / max(1, ||x||_inf) < g_epsilon
                 */
-                gnorm_inf = g.cwiseAbs().maxCoeff();
-                xnorm_inf = x.cwiseAbs().maxCoeff();
+                detail::par_infnorms(g.data(), x.data(), n, nt, gnorm_inf, xnorm_inf);
                 if (gnorm_inf / std::max(1.0, xnorm_inf) < param.g_epsilon)
                 {
                     /* Convergence. */
@@ -637,73 +1192,77 @@ namespace lbfgs
                 ++k;
 
                 /*
-                Update vectors s and y:
-                s_{k+1} = x_{k+1} - x_{k} = \step * d_{k}.
-                y_{k+1} = g_{k+1} - g_{k}.
+                Fused update of s_{k+1} = x - xp, y_{k+1} = g - gp, d = -g,
+                and inner products ys, yy, ss, ||gp||^2 in a single parallel pass.
                 */
-                lm_s.col(end) = x - xp;
-                lm_y.col(end) = g - gp;
-
-                /*
-                Compute scalars ys and yy:
-                ys = y^t \cdot s = 1 / \rho.
-                yy = y^t \cdot y.
-                Notice that yy is used for scaling the hessian matrix H_0 (Cholesky factor).
-                */
-                ys = lm_y.col(end).dot(lm_s.col(end));
-                yy = lm_y.col(end).squaredNorm();
+                double ss = 0.0, gpSqNorm = 0.0;
+                detail::par_update_sy_and_d(
+                    lm_s[static_cast<size_t>(end)].data(),
+                    lm_y[static_cast<size_t>(end)].data(),
+                    d.data(),
+                    x.data(),
+                    xp.data(),
+                    g.data(),
+                    gp.data(),
+                    n,
+                    nt,
+                    ys,
+                    yy,
+                    ss,
+                    gpSqNorm);
                 lm_ys(end) = ys;
 
-                /* Compute the negative of gradients. */
-                d = -g;
-
-                /*
-                Only cautious update is performed here as long as
-                (y^t \cdot s) / ||s_{k+1}||^2 > \epsilon * ||g_{k}||^\alpha,
-                where \epsilon is the cautious factor and a proposed value
-                for \alpha is 1.
-                This is not for enforcing the PD of the approxomated Hessian
-                since ys > 0 is already ensured by the weak Wolfe condition.
-                This is to ensure the global convergence as described in:
-                Dong-Hui Li and Masao Fukushima. On the global convergence of
-                the BFGS method for nonconvex unconstrained optimization problems.
-                SIAM Journal on Optimization, Vol 11, No 4, pp. 1054-1064, 2011.
-                */
-                cau = lm_s.col(end).squaredNorm() * gp.norm() * param.cautious_factor;
+                cau = ss * std::sqrt(gpSqNorm) * param.cautious_factor;
 
                 if (ys > cau)
                 {
                     /*
-                    Recursive formula to compute dir = -(H \cdot g).
-                    This is described in page 779 of:
-                    Jorge Nocedal.
-                    Updating Quasi-Newton Matrices with Limited Storage.
-                    Mathematics of Computation, Vol. 35, No. 151,
-                    pp. 773--782, 1980.
+                    Fused Nocedal two-loop recursion: algebraically identical to standard L-BFGS
+                    while halving memory passes and thread barriers.
                     */
                     ++bound;
                     bound = m < bound ? m : bound;
                     end = (end + 1) % m;
 
-                    j = end;
+                    j = (end + m - 1) % m;
+                    double curDot = detail::par_dot(lm_s[static_cast<size_t>(j)].data(), d.data(), n, nt);
                     for (i = 0; i < bound; ++i)
                     {
-                        j = (j + m - 1) % m; /* if (--j == -1) j = m-1; */
-                        /* \alpha_{j} = \rho_{j} s^{t}_{j} \cdot q_{k+1}. */
-                        lm_alpha(j) = lm_s.col(j).dot(d) / lm_ys(j);
-                        /* q_{i} = q_{i+1} - \alpha_{i} y_{i}. */
-                        d += (-lm_alpha(j)) * lm_y.col(j);
+                        lm_alpha(j) = curDot / lm_ys(j);
+                        const double negAlpha = -lm_alpha(j);
+                        if (i + 1 < bound)
+                        {
+                            const int jNext = (j + m - 1) % m;
+                            curDot = detail::par_axpy_dot(
+                                d.data(), negAlpha, lm_y[static_cast<size_t>(j)].data(),
+                                lm_s[static_cast<size_t>(jNext)].data(), n, nt);
+                            j = jNext;
+                        }
+                        else
+                        {
+                            curDot = detail::par_axpy_scale_dot(
+                                d.data(), negAlpha, lm_y[static_cast<size_t>(j)].data(),
+                                ys / yy, lm_y[static_cast<size_t>(j)].data(), n, nt);
+                        }
                     }
 
-                    d *= ys / yy;
-
                     for (i = 0; i < bound; ++i)
                     {
-                        /* \beta_{j} = \rho_{j} y^t_{j} \cdot \gamm_{i}. */
-                        beta = lm_y.col(j).dot(d) / lm_ys(j);
-                        /* \gamm_{i+1} = \gamm_{i} + (\alpha_{j} - \beta_{j}) s_{j}. */
-                        d += (lm_alpha(j) - beta) * lm_s.col(j);
-                        j = (j + 1) % m; /* if (++j == m) j = 0; */
+                        beta = curDot / lm_ys(j);
+                        const double coeff = lm_alpha(j) - beta;
+                        if (i + 1 < bound)
+                        {
+                            const int jNext = (j + 1) % m;
+                            curDot = detail::par_axpy_dot(
+                                d.data(), coeff, lm_s[static_cast<size_t>(j)].data(),
+                                lm_y[static_cast<size_t>(jNext)].data(), n, nt);
+                            j = jNext;
+                        }
+                        else
+                        {
+                            detail::par_axpy(d.data(), coeff, lm_s[static_cast<size_t>(j)].data(), n, nt);
+                            j = (j + 1) % m;
+                        }
                     }
                 }
 

@@ -10,7 +10,18 @@ endif()
 SET(IMPLICIT_MINIMAL_MATCHING_SRCS
         topology/product_mesh.h
         topology/product_mesh.cpp
+        topology/hole_capper.h
+        topology/hole_capper.cpp
+        topology/topology_preserving_decimator.h
+        topology/topology_preserving_decimator.cpp
+        topology/topology_preflight.h
+        topology/topology_preflight.cpp
 
+        linebundle/coexact_solver.h
+        linebundle/cohomology.h
+        linebundle/cohomology.cpp
+        linebundle/poincare_bundle.h
+        linebundle/poincare_bundle.cpp
         linebundle/connection_laplacian.h
         linebundle/connection_laplacian.cpp
         linebundle/singularity_locator.h
@@ -18,10 +29,27 @@ SET(IMPLICIT_MINIMAL_MATCHING_SRCS
 
         utilities/lbfgs.h
         utilities/blopex.h
+        utilities/large_buffer.h
+        utilities/parallel_for.h
+        utilities/vtk_io.h
+        utilities/landmark_io.h
 
         matching/minimal_matching.h
         matching/minimal_matching.cpp
+        matching/spectral_initializer.h
+        matching/spectral_initializer.cpp
+        matching/banded_poincare_solver.h
+        matching/banded_poincare_solver.cpp
+        matching/coarse_to_fine.h
+        matching/coarse_to_fine.cpp
+
+        atlas/shape_model.h
+        atlas/shape_model.cpp
+        atlas/cohort_atlas.h
+        atlas/cohort_atlas.cpp
 )
+
+find_package(Threads REQUIRED)
 
 # Create a single library for the project
 add_library(implicit-minimal-matching
@@ -53,7 +81,7 @@ endif()
 target_link_libraries(blopex PUBLIC ${LAPACK_LIBRARIES})
 
 # Add all includes and link libraries from dependencies
-target_link_libraries(implicit-minimal-matching geometry-central blopex::blopex)
+target_link_libraries(implicit-minimal-matching geometry-central blopex::blopex Threads::Threads)
 
 # Set compiler properties for the library
 target_compile_features(implicit-minimal-matching PUBLIC cxx_std_20)
@@ -72,3 +100,6 @@ endif()
 add_executable(implicit-minimal-matcher implicit-minimal-matcher.cpp)
 target_link_libraries(implicit-minimal-matcher polyscope geometry-central implicit-minimal-matching)
 target_include_directories(implicit-minimal-matcher PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../deps/polyscope/deps/args")
+
+add_executable(genus-validation tests/genus_validation.cpp)
+target_link_libraries(genus-validation geometry-central implicit-minimal-matching)

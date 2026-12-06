@@ -1,6 +1,9 @@
 #pragma once
 
 #include "topology/product_mesh.h"
+#include "linebundle/coexact_solver.h"
+#include "linebundle/cohomology.h"
+#include "linebundle/poincare_bundle.h"
 
 #include "geometrycentral/numerical/linear_solvers.h"
 #include "geometrycentral/surface/manifold_surface_mesh.h"
@@ -44,6 +47,18 @@ namespace minimalmatching
         AREA
     };
 
+    enum class InitMode
+    {
+        CLOSEST = 0,
+        SPECTRAL,
+        PROCRUSTES,
+        AUTO
+    };
+
+    struct SpectralInitOptions;
+    struct SpectralInitResult;
+    struct ProcrustesInitResult;
+
     struct Landmark {
         std::vector<SurfacePoint> pt_A;
         std::vector<SurfacePoint> pt_B;
@@ -69,6 +84,33 @@ namespace minimalmatching
         int maxIterations = 1000;
 
         bool vectorized = false;
+
+        // Genus > 0 options
+        bool optimizeFlatHolonomy = true;
+        bool initializeFlatHolonomyFromMap = true;
+        bool removeResidualSliceHolonomyOnInit = true;
+        bool useBfsWarmStart = true;
+        BaseCurvatureMode poincareBaseCurvature = BaseCurvatureMode::ARAKELOV;
+        int arakelovSmoothingSteps = 0;
+        double maxSafeFaceCurvature = 0.25 * M_PI;
+        int numThreads = 0; // 0 = std::thread::hardware_concurrency(), 1 = deterministic single-threaded
+        bool verbose = true;
+    };
+
+    struct ExtractionStats
+    {
+        size_t nSlicesA = 0;
+        size_t nSlicesB = 0;
+        size_t uniquePlusOneA = 0;
+        size_t uniquePlusOneB = 0;
+        size_t missingA = 0;
+        size_t extraVortexSlicesA = 0;
+        size_t missingB = 0;
+        size_t extraVortexSlicesB = 0;
+        int totalPosZerosA = 0;
+        int totalNegZerosA = 0;
+        int totalPosZerosB = 0;
+        int totalNegZerosB = 0;
     };
 
 
@@ -88,15 +130,87 @@ namespace minimalmatching
         void buildSpinConnections();
         void buildSkyscraperConnections();
 
-        void closestPointInitialization(VertexData<Vector3> &pos_A, VertexData<Vector3> &pos_B);
+        // Genus > 0 Poincare bundle configuration
+        void setHomologyMap(const Eigen::MatrixXi& Phi);
+        void rebuildPoincareBundle();
+        Eigen::MatrixXi inferAndSetHomologyMap(const VertexData<Vertex>& vertexMapAtoB);
+        PhiInferenceResult inferAndSetHomologyMapConsensus(const VertexData<Vertex>& vertexMapAtoB,
+                                                           const VertexData<Vertex>& vertexMapBtoA,
+                                                           bool requireReverseConsistent = false);
+        Eigen::MatrixXi inferAndSetHomologyMapFromPositions(VertexData<Vector3>& pos_A,
+                                                            VertexData<Vector3>& pos_B);
+        bool hasExplicitHomologyMap() const { return homologyMapExplicitlySet; }
+
+        void closestPointInitialization(VertexData<Vector3> &pos_A,
+                                        VertexData<Vector3> &pos_B,
+                                        bool allowAutoInferPhi = true);
+        void spectralInitialization(bool allowAutoInferPhi = true,
+                                    PhiInferenceResult* outPhiResult = nullptr);
+        SpectralInitResult spectralInitialization(const SpectralInitOptions& initOpts,
+                                                  bool allowAutoInferPhi = true,
+                                                  PhiInferenceResult* outPhiResult = nullptr);
+        ProcrustesInitResult procrustesInitialization(VertexData<Vector3>& pos_A,
+                                                      VertexData<Vector3>& pos_B,
+                                                      bool allowAutoInferPhi = true,
+                                                      PhiInferenceResult* outPhiResult = nullptr);
+        InitMode autoInitialization(VertexData<Vector3>& pos_A,
+                                    VertexData<Vector3>& pos_B,
+                                    bool allowAutoInferPhi = true,
+                                    PhiInferenceResult* outPhiResult = nullptr,
+                                    std::vector<Landmark>* outAutoAnchors = nullptr);
+        InitMode autoInitialization(VertexData<Vector3>& pos_A,
+                                    VertexData<Vector3>& pos_B,
+                                    const SpectralInitOptions& specOpts,
+                                    bool allowAutoInferPhi = true,
+                                    PhiInferenceResult* outPhiResult = nullptr,
+                                    std::vector<Landmark>* outAutoAnchors = nullptr);
+        void initializeFromTargetFaces(const VertexData<Face>& targetFaceAtoB,
+                                       const VertexData<Face>& targetFaceBtoA);
         void setLandmarks(const std::vector<Landmark> &landmarks);
 
-        std::pair<VertexData<SurfacePoint>, VertexData<SurfacePoint>> extractCorrespondence();
+        // Resolution-aware epsilon helpers calibrated to mesh edge length h and EPSILON0
+        double recommendedEpsilon(double targetCoreRadiusInEdges = 0.75) const;
+        std::vector<double> recommendedEpsilonSchedule() const;
+
+        // Verification helper: applies the g >= 1 matrix-free BLOPEX initialization operator to x
+        geometrycentral::Vector<std::complex<double>> applyMatrixFreeInitMatvec(
+            const VertexData<Face>& targetFaceAtoB,
+            const VertexData<Face>& targetFaceBtoA,
+            const geometrycentral::Vector<std::complex<double>>& x,
+            Vector<double>* outFlatHolA = nullptr,
+            Vector<double>* outFlatHolB = nullptr) const;
+
+        std::pair<VertexData<SurfacePoint>, VertexData<SurfacePoint>> extractCorrespondence(ExtractionStats* stats = nullptr);
         std::pair<EdgeData<std::vector<SurfacePoint>>, EdgeData<std::vector<SurfacePoint>>> extractEdgeCorrespondence();
+
+        // Diagnostics & genus > 0 accessors
+        int genus() const { return surfaceGenus; }
+        const CohomologyBasis& cohomologyA() const { return cohom_A; }
+        const CohomologyBasis& cohomologyB() const { return cohom_B; }
+        const PoincareBundleConnection& poincare() const { return poincareBundle; }
+        const Vector<double>& getFlatHolonomyA() const { return flatHolonomyA; }
+        const Vector<double>& getFlatHolonomyB() const { return flatHolonomyB; }
+        void setFlatHolonomy(const Vector<double>& cA, const Vector<double>& cB);
+
+        double evaluateDirichletEnergy() const;
+        double evaluateDoubleWellEnergy() const;
+        double evaluateGinzburgLandauEnergy(double epsilon) const;
 
         MinimalMatchingOptions options;
         double EPSILON = 0.001;
         double EPSILON0 = 1;
+
+        double lastFinalEnergy = 0.0;
+        int lastLbfgsRet = 0;
+        int lastLbfgsIters = 0;
+        int lastCostFnCalls = 0;
+        double lastCostFnMs = 0.0;
+        double lastDirichletMs = 0.0;
+        double lastInitBuildMs = 0.0;
+        double lastInitWarmStartMs = 0.0;
+        double lastInitBlopexMs = 0.0;
+        double lastInitMatvecMs = 0.0;
+        int lastInitMatvecCalls = 0;
 
         // Vectorized representation
         geometrycentral::Vector<std::complex<double>> initializationSection, currentSection;
@@ -141,8 +255,23 @@ namespace minimalmatching
         SparseMatrix<std::complex<double>> connectionLaplacian_AxB;
         SparseMatrix<std::complex<double>> massMatrix_AxB;
 
-        SparseMatrix<double> dδ_A, dδ_B;
-        std::unique_ptr<SquareSolver<double>> dδ_A_solver, dδ_B_solver;
+        PinnedCoexactSolver coexactSolver_A, coexactSolver_B;
+
+        // Genus > 0 cohomology bases, Poincare bundle, and flat-connection parameters (c^A, c^B)
+        int surfaceGenus = 0;
+        bool homologyMapExplicitlySet = false;
+        double cachedMeanEdgeLength = 1.0;
+        double cachedAreaA = 1.0;
+        double cachedAreaB = 1.0;
+        CohomologyBasis cohom_A, cohom_B;
+        PoincareBundleConnection poincareBundle;
+        Vector<double> flatHolonomyA, flatHolonomyB;
+        double flatHolonomyScale = 1.0;
+
+        // Reusable L-BFGS workspaces (eliminates per-iteration heap allocations for g >= 1)
+        DenseMatrix<std::complex<double>> workZ, workGradZ;
+
+        void buildPoincareBundleInternal(const Eigen::MatrixXi& Phi);
 
         HalfedgeData<Vector2> leviCivita_A, leviCivita_B;
         HalfedgeData<Vector2> spinConnection_A, spinConnection_B;
@@ -174,6 +303,10 @@ namespace minimalmatching
         static double costFunction(void *instance,
                            const geometrycentral::Vector<double> &x,
                            geometrycentral::Vector<double> &g);
+        static double costFunctionRaw(void *instance,
+                           const double *x,
+                           double *g,
+                           int n);
 
         // Landmarks via Singularity Pinning
         std::vector<Landmark> landmarks;
@@ -270,29 +403,26 @@ namespace minimalmatching
         Vector3 v1 = C - A;
         Vector3 v2 = P - A;
 
-        // Compute dot products
-        float dot00 = dot(v0, v0); // length squared of v0
-        float dot01 = dot(v0, v1);
-        float dot11 = dot(v1, v1); // length squared of v1
-        float dot20 = dot(v2, v0);
-        float dot21 = dot(v2, v1);
+        // Compute dot products in double precision
+        const double dot00 = dot(v0, v0);
+        const double dot01 = dot(v0, v1);
+        const double dot11 = dot(v1, v1);
+        const double dot20 = dot(v2, v0);
+        const double dot21 = dot(v2, v1);
 
         // Compute denominator
-        float denom = dot00 * dot11 - dot01 * dot01;
+        const double denom = dot00 * dot11 - dot01 * dot01;
 
         // Check if the triangle is degenerate (denominator is zero or close to zero)
-        if (std::abs(denom) < 1e-6) {
-            // Handle degenerate triangle case (e.g., return invalid coordinates or an error)
-            return Vector3(-1.0f, -1.0f, -1.0f); // Example error return
+        if (std::abs(denom) < 1e-12) {
+            return Vector3(-1.0, -1.0, -1.0);
         }
 
         // Compute barycentric coordinates (u, v, w)
-        // Here, u corresponds to beta, v corresponds to gamma, and w corresponds to alpha.
-        float beta_u = (dot11 * dot20 - dot01 * dot21) / denom;
-        float gamma_v = (dot00 * dot21 - dot01 * dot20) / denom;
-        float alpha_w = 1.0f - beta_u - gamma_v;
+        const double beta_u = (dot11 * dot20 - dot01 * dot21) / denom;
+        const double gamma_v = (dot00 * dot21 - dot01 * dot20) / denom;
+        const double alpha_w = 1.0 - beta_u - gamma_v;
 
-        // The result is a vec3 with (alpha, beta, gamma)
         return Vector3(alpha_w, beta_u, gamma_v);
     }
 

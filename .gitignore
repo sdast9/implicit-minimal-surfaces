@@ -1,0 +1,12 @@
+# Build output
+build/
+
+# Generated correspondence exports
+examples/*/export/
+
+# OS and editor noise
+.DS_Store
+
+# Python bytecode
+__pycache__/
+*.pyc

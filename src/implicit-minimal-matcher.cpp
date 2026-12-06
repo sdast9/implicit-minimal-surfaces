@@ -9,7 +9,13 @@
 #include "polyscope/curve_network.h"
 #include "polyscope/point_cloud.h"
 
+#include "atlas/cohort_atlas.h"
+#include "atlas/shape_model.h"
+#include "matching/coarse_to_fine.h"
 #include "matching/minimal_matching.h"
+#include "matching/spectral_initializer.h"
+#include "topology/hole_capper.h"
+#include "topology/topology_preflight.h"
 
 #include <iterator>
 
@@ -18,6 +24,8 @@
 
 #include "utilities/hsl2rgb.h"
 #include "utilities/IO.h"
+#include "utilities/landmark_io.h"
+#include "utilities/vtk_io.h"
 
 template <typename T>
 std::istream& operator>>(std::istream& is, std::vector<T>& v)
@@ -29,9 +37,15 @@ std::istream& operator>>(std::istream& is, std::vector<T>& v)
 #include "args/args.hxx"
 #include "imgui.h"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
 #include <limits>
 #include <memory>
+#include <sstream>
 using std::chrono::duration;
 using std::chrono::duration_cast;
 using std::chrono::high_resolution_clock;
@@ -47,7 +61,12 @@ using namespace minimalmatching;
 // == geometry-central data
 std::unique_ptr<ManifoldSurfaceMesh> mesh_A, mesh_B;
 std::unique_ptr<VertexPositionGeometry> extrinsic_geometry_A, extrinsic_geometry_B;
+CappedMeshData capped_A, capped_B;
+bool OPEN_SURFACE_CAPPED = false;
+ManifoldSurfaceMesh *solve_mesh_A = nullptr, *solve_mesh_B = nullptr;
+VertexPositionGeometry *solve_geometry_A = nullptr, *solve_geometry_B = nullptr;
 std::unique_ptr<IntegerCoordinatesIntrinsicTriangulation> intrinsic_geometry_A, intrinsic_geometry_B;
+UncapStats LAST_UNCAP_STATS_A, LAST_UNCAP_STATS_B;
 
 VertexData<Vector3> embedding_A, embedding_B;
 VertexData<Vector2> uvA, uvB;
@@ -71,6 +90,91 @@ int DOUBLE_WELL_MODE = DoubleWellDiscretizationType::EDGE;
 int CURVATURE_FORM_A = CurvatureType::GAUSSIAN;
 int CURVATURE_FORM_B = CurvatureType::GAUSSIAN;
 
+// Genus >= 1 solver & CLI state
+int POINCARE_BASE_CURVATURE_MODE = static_cast<int>(BaseCurvatureMode::ARAKELOV);
+int INIT_MODE = static_cast<int>(InitMode::AUTO);
+bool INIT_MODE_EXPLICIT = false;
+bool OPTIMIZE_FLAT_HOLONOMY = true;
+bool INIT_FLAT_HOLONOMY_FROM_MAP = true;
+std::vector<double> EPS_SCHEDULE;
+bool EPS_OVERRIDDEN = false;
+std::string PHI_INPUT_PATH = "";
+std::string PHI_OUTPUT_PATH = "";
+std::string METRICS_JSON_PATH = "";
+std::string PHI_STATUS_MSG = "";
+ExtractionStats LAST_EXTRACTION_STATS;
+
+// Phase 3 Pairwise Pre-Flight, Curve Landmarks, Morphing & Unified GUI state
+bool HAVE_PAIRWISE_MESHES = false;
+bool KEEP_LARGEST_COMPONENT = false;
+MeshTopologyReport TOPO_REPORT_A, TOPO_REPORT_B;
+CohortTopologyCheck PAIRWISE_TOPO_CHECK;
+bool HAVE_PAIRWISE_CORR = false;
+int EXPORT_MORPH_FRAMES = 0;
+int MORPH_MODE = static_cast<int>(MorphMode::LINEAR);
+bool MORPH_PROCRUSTES_ALIGN = true;
+float MORPH_T = 0.0f;
+int GUI_MORPH_EXPORT_FRAMES = 11;
+SurfaceMorpher PAIRWISE_MORPHER;
+polyscope::SurfaceMesh* psMesh_Morph = nullptr;
+std::vector<size_t> pendingCurveWaypointsA, pendingCurveWaypointsB;
+char PAIR_MESH_A_PATH_BUF[512] = "";
+char PAIR_MESH_B_PATH_BUF[512] = "";
+std::string PAIR_LOAD_STATUS_MSG = "";
+char LM_PATH_BUF_A[512] = "";
+char LM_PATH_BUF_B[512] = "";
+std::string LANDMARK_STATUS_MSG = "";
+std::string MORPH_STATUS_MSG = "";
+
+// Phase 3 Cohort Atlas & SSM GUI state
+bool LAUNCH_ATLAS_TAB = false;
+char ATLAS_COHORT_PATH_BUF[512] = "";
+char ATLAS_OUTPUT_DIR_BUF[512] = "atlas_export";
+char ATLAS_LOAD_DIR_BUF[512] = "";
+char PROJ_SUBJECT_PATH_BUF[512] = "";
+int ATLAS_OUTER_ITERS = 2;
+int ATLAS_SPACE_MODE = 0; // 0 = Shape Space, 1 = Form Space
+int ATLAS_INIT_MODE = static_cast<int>(InitMode::AUTO);
+int ATLAS_PCA_EXPORT_MODES = 5;
+bool ATLAS_KEEP_LARGEST = false;
+std::vector<SubjectEntry> atlasEntries;
+std::vector<std::unique_ptr<ManifoldSurfaceMesh>> atlasLoadedMeshes;
+std::vector<std::unique_ptr<VertexPositionGeometry>> atlasLoadedGeoms;
+CohortTopologyCheck atlasPreflight;
+bool HAVE_ATLAS_PREFLIGHT = false;
+CohortAtlasResult ATLAS_RESULT;
+std::unique_ptr<ManifoldSurfaceMesh> loadedAtlasTemplateMesh;
+std::unique_ptr<VertexPositionGeometry> loadedAtlasTemplateGeom;
+ManifoldSurfaceMesh* activeAtlasTemplateMesh = nullptr;
+VertexPositionGeometry* activeAtlasTemplateGeom = nullptr;
+ShapeModel activeShapeModel;
+bool HAVE_ATLAS_MODEL = false;
+std::vector<float> pcaSliderSigmas;
+int activeAtlasColorMode = 0; // 0 = Pointwise Variance, 1 = RMS Displacement
+int selectedAtlasSubject = 0;
+bool overlaySelectedSubject = false;
+float subjectMorphT = 0.0f;
+SurfaceMorpher atlasSubjectMorpher;
+int atlasSubjectMorpherIdx = -1;
+polyscope::SurfaceMesh* psAtlasTemplate = nullptr;
+polyscope::SurfaceMesh* psAtlasSubjectOverlay = nullptr;
+polyscope::SurfaceMesh* psAtlasProjected = nullptr;
+std::string ATLAS_STATUS_MSG = "";
+std::string PROJECTION_STATUS_MSG = "";
+
+// Phase 2B Coarse-to-Fine & Banded Solver state
+bool USE_COARSE_TO_FINE = false;
+bool COARSE_TO_FINE_AUTO = false;
+size_t COARSE_TARGET_VERTS = 1600;
+int BAND_RINGS = 0; // 0 = auto clamp(ceil(2.5 * h_c / h_f), 5, 8)
+int CLI_MAX_ITERS = -1;
+int CLI_NUM_THREADS = 0;
+bool HAVE_C2F_RESULT = false;
+CoarseToFineResult LAST_C2F_RESULT;
+VertexData<SurfacePoint> C2F_EXT_POS_A, C2F_EXT_POS_B;
+bool HAS_EXPLICIT_FINE_PHI = false;
+Eigen::MatrixXi EXPLICIT_FINE_PHI;
+
 std::unique_ptr<MinimalMatchingSolver> minimalMatcher;
 
 // Directory load variables
@@ -93,7 +197,70 @@ bool MULTIRESOLUTION = false;
 
 // Manage a list of landmarks
 std::vector<Landmark> landmarks;
+std::vector<Landmark> boundaryLandmarks;
 bool useSingularityPinning = true;
+
+std::vector<Landmark> reindexLandmarksForIntrinsic(const std::vector<Landmark>& srcLms)
+{
+    std::vector<Landmark> out;
+    out.reserve(srcLms.size());
+    if (!intrinsic_geometry_A || !intrinsic_geometry_B) return out;
+    for (const Landmark& lm : srcLms)
+    {
+        Landmark conv;
+        conv.weight = lm.weight;
+        auto nearestVertIdxOf = [](const SurfacePoint& sp) -> size_t {
+            if (sp.type == SurfacePointType::Vertex) return sp.vertex.getIndex();
+            if (sp.type == SurfacePointType::Edge)
+                return (sp.tEdge < 0.5) ? sp.edge.firstVertex().getIndex() : sp.edge.secondVertex().getIndex();
+            if (sp.type == SurfacePointType::Face)
+            {
+                Halfedge h0 = sp.face.halfedge();
+                Vertex verts[3] = {h0.tailVertex(), h0.next().tailVertex(), h0.next().next().tailVertex()};
+                double b[3] = {sp.faceCoords.x, sp.faceCoords.y, sp.faceCoords.z};
+                int best = 0;
+                if (b[1] > b[best]) best = 1;
+                if (b[2] > b[best]) best = 2;
+                return verts[best].getIndex();
+            }
+            return 0;
+        };
+        for (const SurfacePoint& sp : lm.pt_A)
+        {
+            if (sp != SurfacePoint())
+            {
+                conv.pt_A.emplace_back(intrinsic_geometry_A->intrinsicMesh->vertex(nearestVertIdxOf(sp)));
+            }
+        }
+        for (const SurfacePoint& sp : lm.pt_B)
+        {
+            if (sp != SurfacePoint())
+            {
+                conv.pt_B.emplace_back(intrinsic_geometry_B->intrinsicMesh->vertex(nearestVertIdxOf(sp)));
+            }
+        }
+        if (!conv.pt_A.empty() && !conv.pt_B.empty())
+        {
+            out.push_back(std::move(conv));
+        }
+    }
+    return out;
+}
+
+void applyLandmarksToDenseSolver(bool includeUserLandmarks)
+{
+    if (!minimalMatcher) return;
+    std::vector<Landmark> combined;
+    if (includeUserLandmarks)
+    {
+        combined.insert(combined.end(), landmarks.begin(), landmarks.end());
+    }
+    if (OPEN_SURFACE_CAPPED)
+    {
+        combined.insert(combined.end(), boundaryLandmarks.begin(), boundaryLandmarks.end());
+    }
+    minimalMatcher->setLandmarks(reindexLandmarksForIntrinsic(combined));
+}
 
 VertexData<Vector3> domainColoring(VertexData<Vector3>& z)
 {
@@ -157,17 +324,116 @@ void visualizeSlice(Vertex v_A, Vertex v_B)
     psMesh_B->addVertexScalarQuantity("Section norm slice", norm_vA);
 }
 
+void runInitialization()
+{
+    const auto mode = static_cast<InitMode>(INIT_MODE);
+    if (mode == InitMode::AUTO)
+    {
+        PhiInferenceResult phiRes;
+        InitMode chosen = minimalMatcher->autoInitialization(
+            solve_geometry_A->vertexPositions, solve_geometry_B->vertexPositions, true, &phiRes);
+        std::cout << "[AutoInit] Selected "
+                  << (chosen == InitMode::PROCRUSTES ? "PROCRUSTES" : "SPECTRAL");
+        if (minimalMatcher->genus() >= 1)
+        {
+            std::cout << " | Consensus Phi: symplectic=" << (phiRes.symplecticAtoB ? "YES" : "NO")
+                      << ", reverseConsistent=" << (phiRes.reverseConsistent ? "YES" : "NO")
+                      << ", unanimous=" << phiRes.unanimousColsAtoB << "/" << (2 * minimalMatcher->genus())
+                      << ", repaired=" << phiRes.repairedColsAtoB;
+        }
+        std::cout << std::endl;
+    }
+    else if (mode == InitMode::SPECTRAL)
+    {
+        PhiInferenceResult phiRes;
+        minimalMatcher->spectralInitialization(true, &phiRes);
+        if (minimalMatcher->genus() >= 1)
+        {
+            std::cout << "[SpectralInit] Consensus Phi: symplectic=" << (phiRes.symplecticAtoB ? "YES" : "NO")
+                      << ", reverseConsistent=" << (phiRes.reverseConsistent ? "YES" : "NO")
+                      << ", unanimous=" << phiRes.unanimousColsAtoB << "/" << (2 * minimalMatcher->genus())
+                      << ", repaired=" << phiRes.repairedColsAtoB << std::endl;
+        }
+    }
+    else if (mode == InitMode::PROCRUSTES)
+    {
+        PhiInferenceResult phiRes;
+        auto proc = minimalMatcher->procrustesInitialization(
+            solve_geometry_A->vertexPositions, solve_geometry_B->vertexPositions, true, &phiRes);
+        std::cout << "[ProcrustesInit] scale=" << proc.scale << ", rmsSurfaceErr=" << proc.rmsSurfaceErr;
+        if (minimalMatcher->genus() >= 1)
+        {
+            std::cout << ", symplectic=" << (phiRes.symplecticAtoB ? "YES" : "NO")
+                      << ", reverseConsistent=" << (phiRes.reverseConsistent ? "YES" : "NO");
+        }
+        std::cout << std::endl;
+    }
+    else
+    {
+        minimalMatcher->closestPointInitialization(solve_geometry_A->vertexPositions,
+                                                   solve_geometry_B->vertexPositions);
+    }
+}
+
 void solve()
 {
+    if (minimalMatcher->genus() >= 1)
+    {
+        minimalMatcher->options.poincareBaseCurvature =
+            static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
+        minimalMatcher->options.optimizeFlatHolonomy = OPTIMIZE_FLAT_HOLONOMY;
+        minimalMatcher->options.initializeFlatHolonomyFromMap = INIT_FLAT_HOLONOMY_FROM_MAP;
+        if (!EPS_SCHEDULE.empty())
+        {
+            for (double eps : EPS_SCHEDULE)
+            {
+                minimalMatcher->optimize(eps);
+            }
+        }
+        else
+        {
+            minimalMatcher->optimize(EPSCOEF);
+        }
+        return;
+    }
+
     minimalMatcher->options.bundleType = static_cast<BundleType>(BUNDLE_MODE);
     minimalMatcher->options.laplacianType = static_cast<DiscretizationType>(LAPLACIAN_DISCRETIZATION_MODE);
     minimalMatcher->options.massMatrixType = static_cast<DiscretizationType>(MASS_DISCRETIZATION_MODE);
     minimalMatcher->options.doubleWellType = static_cast<DoubleWellDiscretizationType>(DOUBLE_WELL_MODE);
-    minimalMatcher->optimize(EPSCOEF);
+    if (!EPS_SCHEDULE.empty())
+    {
+        for (double eps : EPS_SCHEDULE)
+        {
+            minimalMatcher->optimize(eps);
+        }
+    }
+    else
+    {
+        minimalMatcher->optimize(EPSCOEF);
+    }
 }
 
 void refreshSolver()
 {
+    if (minimalMatcher->genus() >= 1)
+    {
+        const BaseCurvatureMode desiredMode = static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
+        const bool curvChanged = (minimalMatcher->options.poincareBaseCurvature != desiredMode);
+        minimalMatcher->options.poincareBaseCurvature = desiredMode;
+        minimalMatcher->options.optimizeFlatHolonomy = OPTIMIZE_FLAT_HOLONOMY;
+        minimalMatcher->options.initializeFlatHolonomyFromMap = INIT_FLAT_HOLONOMY_FROM_MAP;
+        minimalMatcher->options.laplacianType = DiscretizationType::DEC;
+        minimalMatcher->options.massMatrixType = DiscretizationType::DEC;
+        minimalMatcher->options.doubleWellType = DoubleWellDiscretizationType::VERTEX;
+
+        if (curvChanged && minimalMatcher->poincare().isBuilt())
+        {
+            minimalMatcher->rebuildPoincareBundle();
+        }
+        return;
+    }
+
     bool anyChanged = false;
     if (minimalMatcher->options.bundleType != BUNDLE_MODE)
         anyChanged = true;
@@ -199,27 +465,170 @@ void refreshSolver()
     }
 }
 
-void saveOBJ()
+bool ensureDirectoryExists(const std::filesystem::path& dirPath)
 {
+    if (dirPath.empty()) return true;
     std::error_code error;
-    if (std::filesystem::exists(OUTPUT_DIR, error))
+    if (std::filesystem::exists(dirPath, error))
     {
-        if (!std::filesystem::is_directory(OUTPUT_DIR))
-        {
-            std::cerr << OUTPUT_DIR << " is not a directory!" << std::endl;
-            return;
-        }
-    } else if (std::filesystem::create_directory(OUTPUT_DIR)) {}
-    else
+        return std::filesystem::is_directory(dirPath, error);
+    }
+    return std::filesystem::create_directories(dirPath, error);
+}
+
+bool loadRawPhiMatrix(const std::string& path, int g, Eigen::MatrixXi& outPhi, std::string& errMsg)
+{
+    const int twoG = 2 * g;
+    if (g < 1)
     {
-        std::cerr << "Failed to create the directory: " + OUTPUT_DIR +"!" << std::endl;
+        errMsg = "Phi files are only applicable for genus >= 1 meshes.";
+        return false;
     }
 
-    VertexPositionGeometry embedding_A_geom(*mesh_A, embedding_A);
-    writeSurfaceMesh(*mesh_A, embedding_A_geom, OUTPUT_FILENAME_A);
+    std::ifstream in(path);
+    if (!in)
+    {
+        errMsg = "Could not open Phi file: " + path;
+        return false;
+    }
 
-    VertexPositionGeometry embedding_B_geom(*mesh_B, embedding_B);
-    writeSurfaceMesh(*mesh_B, embedding_B_geom, OUTPUT_FILENAME_B);
+    std::vector<int> vals;
+    std::string line;
+    while (std::getline(in, line))
+    {
+        const size_t hashPos = line.find('#');
+        if (hashPos != std::string::npos) line = line.substr(0, hashPos);
+        std::istringstream iss(line);
+        int v = 0;
+        while (iss >> v)
+        {
+            vals.push_back(v);
+        }
+    }
+
+    const size_t expected = static_cast<size_t>(twoG * twoG);
+    if (vals.size() != expected)
+    {
+        errMsg = "Phi file " + path + " contains " + std::to_string(vals.size()) +
+                 " integers, expected " + std::to_string(expected) + " (" +
+                 std::to_string(twoG) + "x" + std::to_string(twoG) + ").";
+        return false;
+    }
+
+    outPhi.resize(twoG, twoG);
+    for (int r = 0; r < twoG; ++r)
+    {
+        for (int c = 0; c < twoG; ++c)
+        {
+            outPhi(r, c) = vals[static_cast<size_t>(r * twoG + c)];
+        }
+    }
+    return true;
+}
+
+bool loadPhiFile(const std::string& path, Eigen::MatrixXi& outPhi, std::string& errMsg)
+{
+    const int g = minimalMatcher->genus();
+    if (!loadRawPhiMatrix(path, g, outPhi, errMsg))
+    {
+        return false;
+    }
+
+    const auto& J_A = minimalMatcher->cohomologyA().J;
+    const auto& J_B = minimalMatcher->cohomologyB().J;
+    if (!CohomologyBasis::isSymplectic(outPhi, J_A, J_B))
+    {
+        Eigen::MatrixXi res = outPhi.transpose() * J_B * outPhi - J_A;
+        std::ostringstream oss;
+        oss << "Phi loaded from " << path << " is NOT symplectic (Phi^T * J_B * Phi != J_A).\n"
+            << "Phi:\n" << outPhi << "\nResidual:\n" << res;
+        errMsg = oss.str();
+        return false;
+    }
+    return true;
+}
+
+bool savePhiFile(const std::string& path, const Eigen::MatrixXi& Phi, std::string& errMsg)
+{
+    const std::filesystem::path p(path);
+    if (p.has_parent_path() && !ensureDirectoryExists(p.parent_path()))
+    {
+        errMsg = "Failed to create directory for Phi file: " + p.parent_path().string();
+        return false;
+    }
+
+    std::ofstream out(path);
+    if (!out)
+    {
+        errMsg = "Could not open Phi file for writing: " + path;
+        return false;
+    }
+
+    for (Eigen::Index r = 0; r < Phi.rows(); ++r)
+    {
+        for (Eigen::Index c = 0; c < Phi.cols(); ++c)
+        {
+            if (c > 0) out << ' ';
+            out << Phi(r, c);
+        }
+        out << '\n';
+    }
+    return static_cast<bool>(out);
+}
+
+void extractOpenSafeSurfacePoints(VertexData<SurfacePoint>& outExtPosA,
+                                  VertexData<SurfacePoint>& outExtPosB);
+
+void saveOBJ()
+{
+    if (!mesh_A || !mesh_B) return;
+    if (!ensureDirectoryExists(OUTPUT_DIR))
+    {
+        std::cerr << "Failed to create the directory: " << OUTPUT_DIR << "!" << std::endl;
+        return;
+    }
+
+    // Export in unshifted physical coordinates with VTK POINT_DATA displacement fields for 3D Slicer
+    VertexData<SurfacePoint> extPosA, extPosB;
+    extractOpenSafeSurfacePoints(extPosA, extPosB);
+
+    VertexData<Vector3> rawEmbA(*mesh_A, Vector3{0, 0, 0});
+    VTKPointData pdA;
+    VTKScalarField dispMagA{"displacement_mm", std::vector<double>(mesh_A->nVertices(), 0.0)};
+    VTKVectorField dispVecA{"displacement_vec", std::vector<Vector3>(mesh_A->nVertices(), Vector3{0, 0, 0})};
+    for (Vertex v_A : mesh_A->vertices())
+    {
+        if (extPosA[v_A] == SurfacePoint()) continue;
+        const Vector3 pMapped = extPosA[v_A].interpolate(extrinsic_geometry_B->vertexPositions);
+        rawEmbA[v_A] = pMapped;
+        const Vector3 d = pMapped - extrinsic_geometry_A->vertexPositions[v_A];
+        dispMagA.values[v_A.getIndex()] = d.norm();
+        dispVecA.values[v_A.getIndex()] = d;
+    }
+    pdA.scalars.push_back(std::move(dispMagA));
+    pdA.vectors.push_back(std::move(dispVecA));
+
+    VertexPositionGeometry embedding_A_geom(*mesh_A, rawEmbA);
+    writeSurfaceMeshAuto(*mesh_A, embedding_A_geom, OUTPUT_FILENAME_A, true, false, &pdA);
+
+    VertexData<Vector3> rawEmbB(*mesh_B, Vector3{0, 0, 0});
+    VTKPointData pdB;
+    VTKScalarField dispMagB{"displacement_mm", std::vector<double>(mesh_B->nVertices(), 0.0)};
+    VTKVectorField dispVecB{"displacement_vec", std::vector<Vector3>(mesh_B->nVertices(), Vector3{0, 0, 0})};
+    for (Vertex v_B : mesh_B->vertices())
+    {
+        if (extPosB[v_B] == SurfacePoint()) continue;
+        const Vector3 pMapped = extPosB[v_B].interpolate(extrinsic_geometry_A->vertexPositions);
+        rawEmbB[v_B] = pMapped;
+        const Vector3 d = pMapped - extrinsic_geometry_B->vertexPositions[v_B];
+        dispMagB.values[v_B.getIndex()] = d.norm();
+        dispVecB.values[v_B.getIndex()] = d;
+    }
+    pdB.scalars.push_back(std::move(dispMagB));
+    pdB.vectors.push_back(std::move(dispVecB));
+
+    VertexPositionGeometry embedding_B_geom(*mesh_B, rawEmbB);
+    writeSurfaceMeshAuto(*mesh_B, embedding_B_geom, OUTPUT_FILENAME_B, true, false, &pdB);
 }
 
 bool vizFirstRun = true;
@@ -283,69 +692,54 @@ Vector3 targetMeshInterpolatedPositions(const SurfacePoint& point)
     return point.interpolate(extrinsic_geometry_B->vertexPositions) + targetMeshBBoxShift();
 }
 
+void extractOpenSafeSurfacePoints(VertexData<SurfacePoint>& outExtPosA,
+                                  VertexData<SurfacePoint>& outExtPosB);
+
 void updateTargetMeshVisualization()
 {
     if (psMesh_B != nullptr)
         psMesh_B->updateVertexPositions(targetMeshVertexPositions());
     if (psMesh_A_embedding != nullptr)
     {
-        embedding_A = VertexData<Vector3>(*mesh_A);
+        VertexData<SurfacePoint> extPosA, extPosB;
+        extractOpenSafeSurfacePoints(extPosA, extPosB);
+        embedding_A = VertexData<Vector3>(*mesh_A, Vector3{0, 0, 0});
         for (Vertex v_A : mesh_A->vertices())
         {
-            Vertex v_A_intrinsic = intrinsic_geometry_A->intrinsicMesh->vertex(v_A.getIndex());
-            SurfacePoint pos = intrinsic_pos_A[v_A_intrinsic];
-            SurfacePoint pos_extrinsic = intrinsic_geometry_B->equivalentPointOnInput(pos);
-            embedding_A[v_A] = pos_extrinsic.interpolate(extrinsic_geometry_B->vertexPositions) + targetMeshBBoxShift();
+            if (extPosA[v_A] == SurfacePoint()) continue;
+            embedding_A[v_A] = extPosA[v_A].interpolate(extrinsic_geometry_B->vertexPositions) + targetMeshBBoxShift();
         }
         psMesh_A_embedding->updateVertexPositions(embedding_A);
     }
 }
 
-bool loadLandmarks()
+bool loadLandmarks(bool applyToSolver = true)
 {
-    std::ifstream inputStreamA(LANDMARKS_FILENAME_A);
-    if (!inputStreamA) return false;
-
-    std::ifstream inputStreamB(LANDMARKS_FILENAME_B);
-    if (!inputStreamB) return false;
-    landmarks.clear();
-
-    std::string line;
-
-    while (getline(inputStreamA, line))
+    if (!mesh_A || !mesh_B || LANDMARKS_FILENAME_A.empty() || LANDMARKS_FILENAME_B.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(LANDMARKS_FILENAME_A, ec) ||
+        !std::filesystem::exists(LANDMARKS_FILENAME_B, ec))
     {
-        std::stringstream ss(line);
-
-        std::vector<int> idx;
-        ss >> idx;
-
-        std::vector<SurfacePoint> p_A;
-        for (auto i : idx)
-        {
-            Vertex v_A = mesh_A->vertex(std::rint(i));
-            SurfacePoint pt_A(v_A);
-            p_A.emplace_back(pt_A);
-        }
-
-        getline(inputStreamB, line);
-        ss = std::stringstream(line);
-
-        idx.clear();
-        ss >> idx;
-
-        std::vector<SurfacePoint> p_B;
-        for (auto i : idx)
-        {
-            Vertex v_B = mesh_B->vertex(std::rint(i));
-            SurfacePoint pt_B(v_B);
-            p_B.emplace_back(pt_B);
-        }
-
-        landmarks.push_back({p_A, p_B, 1.});
+        return false;
     }
-
-    minimalMatcher->setLandmarks(landmarks);
-    return true;
+    try
+    {
+        landmarks = loadLandmarksPairAuto(
+            LANDMARKS_FILENAME_A, LANDMARKS_FILENAME_B,
+            *mesh_A, *extrinsic_geometry_A,
+            *mesh_B, *extrinsic_geometry_B, 1.0);
+        if (applyToSolver)
+        {
+            applyLandmarksToDenseSolver(true);
+        }
+        LANDMARK_STATUS_MSG = "Loaded " + std::to_string(landmarks.size()) + " landmark(s).";
+        return !landmarks.empty();
+    }
+    catch (const std::exception& e)
+    {
+        LANDMARK_STATUS_MSG = std::string("Load error: ") + e.what();
+        return false;
+    }
 }
 
 void updateLandmarkViz()
@@ -447,43 +841,83 @@ void addLandmark(size_t ind_A, size_t ind_B)
 }
 
 
+void updatePendingCurveViz()
+{
+    polyscope::removeCurveNetwork("Pending Curve (A)", false);
+    polyscope::removeCurveNetwork("Pending Curve (B)", false);
+    if (mesh_A && !pendingCurveWaypointsA.empty())
+    {
+        auto pts = traceVertexCurveOnMesh(*mesh_A, *extrinsic_geometry_A, pendingCurveWaypointsA, false);
+        if (pts.size() >= 2)
+        {
+            std::vector<glm::vec3> nodes;
+            std::vector<std::array<size_t, 2>> edges;
+            for (const auto& sp : pts)
+            {
+                Vector3 p = sp.interpolate(extrinsic_geometry_A->vertexPositions);
+                nodes.emplace_back(p.x, p.y, p.z);
+            }
+            for (size_t i = 0; i + 1 < nodes.size(); ++i) edges.push_back({i, i + 1});
+            auto cn = polyscope::registerCurveNetwork("Pending Curve (A)", nodes, edges);
+            cn->setRadius(0.006, false);
+        }
+    }
+    if (mesh_B && !pendingCurveWaypointsB.empty())
+    {
+        auto pts = traceVertexCurveOnMesh(*mesh_B, *extrinsic_geometry_B, pendingCurveWaypointsB, false);
+        if (pts.size() >= 2)
+        {
+            std::vector<glm::vec3> nodes;
+            std::vector<std::array<size_t, 2>> edges;
+            const Vector3 shift = targetMeshBBoxShift();
+            for (const auto& sp : pts)
+            {
+                Vector3 p = sp.interpolate(extrinsic_geometry_B->vertexPositions) + shift;
+                nodes.emplace_back(p.x, p.y, p.z);
+            }
+            for (size_t i = 0; i + 1 < nodes.size(); ++i) edges.push_back({i, i + 1});
+            auto cn = polyscope::registerCurveNetwork("Pending Curve (B)", nodes, edges);
+            cn->setRadius(0.006, false);
+        }
+    }
+}
+
 void landmarksMenu()
 {
     bool anyChanged = false;
 
     ImGui::PushItemWidth(200);
-
     int id = -1;
     int eraseInd = -1;
     for (Landmark& l : landmarks)
     {
-        std::stringstream ss;
-        ss << "\tLandmark " << ++id;
+        ++id;
+        const bool isCurve = (l.pt_A.size() > 1 || l.pt_B.size() > 1);
+        std::ostringstream ss;
+        ss << "  #" << id << (isCurve ? " [Curve " : " [Point ");
+        if (isCurve)
+            ss << l.pt_A.size() << "->" << l.pt_B.size() << " pts]";
+        else
+            ss << "v" << l.pt_A.front().vertex.getIndex() << "->v" << l.pt_B.front().vertex.getIndex() << "]";
         std::string vStr = ss.str();
-        ImGui::PushID(vStr.c_str());
-
+        ImGui::PushID(id);
         ImGui::TextUnformatted(vStr.c_str());
-
         ImGui::SameLine();
-        if (ImGui::Button("delete"))
+        if (ImGui::SmallButton("delete"))
         {
             eraseInd = id;
             anyChanged = true;
         }
-        ImGui::Indent();
-
-        ImGui::Unindent();
         ImGui::PopID();
     }
     ImGui::PopItemWidth();
 
-    // actually do erase, if requested
     if (eraseInd != -1)
     {
         landmarks.erase(landmarks.begin() + eraseInd);
     }
 
-    if (ImGui::Button("Add Landmark"))
+    if (ImGui::Button("Add Point Landmark") && psMesh_A && psMesh_B)
     {
         long long int pickVert_A = psMesh_A->selectVertex();
         if (pickVert_A >= 0)
@@ -491,10 +925,91 @@ void landmarksMenu()
             long long int pickVert_B = psMesh_B->selectVertex();
             if (pickVert_B >= 0)
             {
-                addLandmark(pickVert_A, pickVert_B);
+                addLandmark(static_cast<size_t>(pickVert_A), static_cast<size_t>(pickVert_B));
                 anyChanged = true;
             }
         }
+    }
+
+    // Interactive Geodesic / Shortest-Path Curve Landmark Builder
+    ImGui::Separator();
+    ImGui::Text("Curve Landmark Builder (A: %zu wps, B: %zu wps)",
+                pendingCurveWaypointsA.size(), pendingCurveWaypointsB.size());
+    if (ImGui::Button("Pick Curve Pt A") && psMesh_A)
+    {
+        long long int v = psMesh_A->selectVertex();
+        if (v >= 0)
+        {
+            pendingCurveWaypointsA.push_back(static_cast<size_t>(v));
+            updatePendingCurveViz();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Pick Curve Pt B") && psMesh_B)
+    {
+        long long int v = psMesh_B->selectVertex();
+        if (v >= 0)
+        {
+            pendingCurveWaypointsB.push_back(static_cast<size_t>(v));
+            updatePendingCurveViz();
+        }
+    }
+    if (ImGui::Button("Finish Curve") && pendingCurveWaypointsA.size() >= 2 && pendingCurveWaypointsB.size() >= 2)
+    {
+        Landmark clm;
+        clm.pt_A = traceVertexCurveOnMesh(*mesh_A, *extrinsic_geometry_A, pendingCurveWaypointsA, false);
+        clm.pt_B = traceVertexCurveOnMesh(*mesh_B, *extrinsic_geometry_B, pendingCurveWaypointsB, false);
+        clm.weight = 1.0;
+        landmarks.push_back(std::move(clm));
+        pendingCurveWaypointsA.clear();
+        pendingCurveWaypointsB.clear();
+        updatePendingCurveViz();
+        anyChanged = true;
+        LANDMARK_STATUS_MSG = "Added shortest-path curve landmark.";
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear Curve Draft"))
+    {
+        pendingCurveWaypointsA.clear();
+        pendingCurveWaypointsB.clear();
+        updatePendingCurveViz();
+    }
+
+    ImGui::Separator();
+    ImGui::Text("Slicer / Pinned Landmark I/O (.mrk.json, .fcsv, .pinned)");
+    ImGui::InputText("Path A##lmA", LM_PATH_BUF_A, sizeof(LM_PATH_BUF_A));
+    ImGui::InputText("Path B##lmB", LM_PATH_BUF_B, sizeof(LM_PATH_BUF_B));
+    if (ImGui::Button("Load Landmarks"))
+    {
+        LANDMARKS_FILENAME_A = LM_PATH_BUF_A;
+        LANDMARKS_FILENAME_B = LM_PATH_BUF_B;
+        if (loadLandmarks(!USE_COARSE_TO_FINE))
+        {
+            updateLandmarkViz();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Save Landmarks"))
+    {
+        try
+        {
+            std::string pA = LM_PATH_BUF_A;
+            std::string pB = LM_PATH_BUF_B;
+            if (pA.empty()) pA = OUTPUT_DIR + "/" + MESHNAME_A + ".mrk.json";
+            if (pB.empty()) pB = OUTPUT_DIR + "/" + MESHNAME_B + ".mrk.json";
+            ensureDirectoryExists(std::filesystem::path(pA).parent_path());
+            ensureDirectoryExists(std::filesystem::path(pB).parent_path());
+            saveLandmarksPairAuto(pA, pB, landmarks, *mesh_A, *extrinsic_geometry_A, *mesh_B, *extrinsic_geometry_B);
+            LANDMARK_STATUS_MSG = "Saved " + std::to_string(landmarks.size()) + " landmark(s) to " + pA;
+        }
+        catch (const std::exception& e)
+        {
+            LANDMARK_STATUS_MSG = std::string("Save error: ") + e.what();
+        }
+    }
+    if (!LANDMARK_STATUS_MSG.empty())
+    {
+        ImGui::TextWrapped("%s", LANDMARK_STATUS_MSG.c_str());
     }
 
     if (anyChanged)
@@ -605,348 +1120,1842 @@ void visualizeVertexCorrespondence()
 
 }
 
+void extractOpenSafeSurfacePoints(VertexData<SurfacePoint>& outExtPosA,
+                                  VertexData<SurfacePoint>& outExtPosB)
+{
+    if (USE_COARSE_TO_FINE && HAVE_C2F_RESULT)
+    {
+        outExtPosA = C2F_EXT_POS_A;
+        outExtPosB = C2F_EXT_POS_B;
+        return;
+    }
+    if (OPEN_SURFACE_CAPPED)
+    {
+        VertexData<SurfacePoint> cappedExtA(*solve_mesh_A);
+        for (Vertex v_A : solve_mesh_A->vertices())
+        {
+            Vertex v_A_intr = intrinsic_geometry_A->intrinsicMesh->vertex(v_A.getIndex());
+            SurfacePoint pos = intrinsic_pos_A[v_A_intr];
+            if (pos != SurfacePoint()) cappedExtA[v_A] = intrinsic_geometry_B->equivalentPointOnInput(pos);
+        }
+        VertexData<SurfacePoint> cappedExtB(*solve_mesh_B);
+        for (Vertex v_B : solve_mesh_B->vertices())
+        {
+            Vertex v_B_intr = intrinsic_geometry_B->intrinsicMesh->vertex(v_B.getIndex());
+            SurfacePoint pos = intrinsic_pos_B[v_B_intr];
+            if (pos != SurfacePoint()) cappedExtB[v_B] = intrinsic_geometry_A->equivalentPointOnInput(pos);
+        }
+        outExtPosA = uncapCorrespondence(*mesh_A, *mesh_B, *extrinsic_geometry_B, capped_A, capped_B, cappedExtA, &LAST_UNCAP_STATS_A);
+        outExtPosB = uncapCorrespondence(*mesh_B, *mesh_A, *extrinsic_geometry_A, capped_B, capped_A, cappedExtB, &LAST_UNCAP_STATS_B);
+    }
+    else
+    {
+        outExtPosA = VertexData<SurfacePoint>(*mesh_A);
+        for (Vertex v_A : mesh_A->vertices())
+        {
+            Vertex v_A_intr = intrinsic_geometry_A->intrinsicMesh->vertex(v_A.getIndex());
+            SurfacePoint pos = intrinsic_pos_A[v_A_intr];
+            if (pos != SurfacePoint()) outExtPosA[v_A] = intrinsic_geometry_B->equivalentPointOnInput(pos);
+        }
+        outExtPosB = VertexData<SurfacePoint>(*mesh_B);
+        for (Vertex v_B : mesh_B->vertices())
+        {
+            Vertex v_B_intr = intrinsic_geometry_B->intrinsicMesh->vertex(v_B.getIndex());
+            SurfacePoint pos = intrinsic_pos_B[v_B_intr];
+            if (pos != SurfacePoint()) outExtPosB[v_B] = intrinsic_geometry_A->equivalentPointOnInput(pos);
+        }
+    }
+}
+
+void refreshPairwiseMorpherAndHeatmaps()
+{
+    if (!mesh_A || !mesh_B) return;
+    VertexData<SurfacePoint> extPosA, extPosB;
+    extractOpenSafeSurfacePoints(extPosA, extPosB);
+
+    const size_t nVA = mesh_A->nVertices();
+    const size_t nVB = mesh_B->nVertices();
+    Eigen::MatrixXd posA = positionsToMatrix(*mesh_A, extrinsic_geometry_A->vertexPositions);
+    Eigen::MatrixXd mappedA(static_cast<Eigen::Index>(nVA), 3);
+    for (Vertex vA : mesh_A->vertices())
+    {
+        Vector3 p = (extPosA[vA] != SurfacePoint())
+                        ? extPosA[vA].interpolate(extrinsic_geometry_B->vertexPositions)
+                        : extrinsic_geometry_A->vertexPositions[vA];
+        mappedA.row(static_cast<Eigen::Index>(vA.getIndex())) = Eigen::RowVector3d(p.x, p.y, p.z);
+    }
+
+    PAIRWISE_MORPHER.initialize(*mesh_A, posA, mappedA, MORPH_PROCRUSTES_ALIGN, false);
+    HAVE_PAIRWISE_CORR = true;
+
+    if (!HEADLESS)
+    {
+        // Attach Procrustes-aligned shape displacement heatmap (mm) on A and B
+        std::vector<double> dispA(nVA, 0.0);
+        const Eigen::MatrixXd& alignedB_on_A = PAIRWISE_MORPHER.endPositions();
+        for (size_t i = 0; i < nVA; ++i)
+        {
+            dispA[i] = (alignedB_on_A.row(static_cast<Eigen::Index>(i)) -
+                        posA.row(static_cast<Eigen::Index>(i))).norm();
+        }
+        if (psMesh_A) psMesh_A->addVertexScalarQuantity("Displacement (mm)", dispA);
+
+        Eigen::MatrixXd posB = positionsToMatrix(*mesh_B, extrinsic_geometry_B->vertexPositions);
+        Eigen::MatrixXd mappedB(static_cast<Eigen::Index>(nVB), 3);
+        for (Vertex vB : mesh_B->vertices())
+        {
+            Vector3 p = (extPosB[vB] != SurfacePoint())
+                            ? extPosB[vB].interpolate(extrinsic_geometry_A->vertexPositions)
+                            : extrinsic_geometry_B->vertexPositions[vB];
+            mappedB.row(static_cast<Eigen::Index>(vB.getIndex())) = Eigen::RowVector3d(p.x, p.y, p.z);
+        }
+        Eigen::MatrixXd alignedA_on_B;
+        alignProcrustesToReference(mappedB, posB, false, &alignedA_on_B);
+        std::vector<double> dispB(nVB, 0.0);
+        for (size_t j = 0; j < nVB; ++j)
+        {
+            dispB[j] = (alignedA_on_B.row(static_cast<Eigen::Index>(j)) -
+                        posB.row(static_cast<Eigen::Index>(j))).norm();
+        }
+        if (psMesh_B) psMesh_B->addVertexScalarQuantity("Displacement (mm)", dispB);
+    }
+}
+
+void updatePairwiseMorphMeshViz()
+{
+    if (HEADLESS || !mesh_A || !PAIRWISE_MORPHER.isInitialized()) return;
+    const Eigen::MatrixXd Xt = PAIRWISE_MORPHER.evaluate(static_cast<double>(MORPH_T), static_cast<MorphMode>(MORPH_MODE));
+    VertexData<Vector3> posT = matrixToPositions(*mesh_A, Xt);
+    if (psMesh_Morph == nullptr)
+    {
+        psMesh_Morph = polyscope::registerSurfaceMesh("Morph (A -> B)", posT, mesh_A->getFaceVertexList());
+        psMesh_Morph->setEnabled(true);
+    }
+    else
+    {
+        psMesh_Morph->updateVertexPositions(posT);
+    }
+}
+
 void extractVertexCorrespondence()
 {
-    std::tie(intrinsic_pos_A, intrinsic_pos_B) = minimalMatcher->extractCorrespondence();
+    std::tie(intrinsic_pos_A, intrinsic_pos_B) = minimalMatcher->extractCorrespondence(&LAST_EXTRACTION_STATS);
 
-    embedding_A = VertexData<Vector3>(*mesh_A);
+    VertexData<SurfacePoint> extPosA, extPosB;
+    extractOpenSafeSurfacePoints(extPosA, extPosB);
+
+    embedding_A = VertexData<Vector3>(*mesh_A, Vector3{0, 0, 0});
     for (Vertex v_A : mesh_A->vertices())
     {
-        Vertex v_A_intrinsic = intrinsic_geometry_A->intrinsicMesh->vertex(v_A.getIndex());
-        SurfacePoint pos = intrinsic_pos_A[v_A_intrinsic];
-        SurfacePoint pos_extrinsic = intrinsic_geometry_B->equivalentPointOnInput(pos);
-        embedding_A[v_A] = pos_extrinsic.interpolate(extrinsic_geometry_B->vertexPositions) + targetMeshBBoxShift();
+        if (extPosA[v_A] == SurfacePoint()) continue;
+        embedding_A[v_A] = extPosA[v_A].interpolate(extrinsic_geometry_B->vertexPositions) + targetMeshBBoxShift();
     }
 
-    embedding_B = VertexData<Vector3>(*mesh_B);
+    embedding_B = VertexData<Vector3>(*mesh_B, Vector3{0, 0, 0});
     for (Vertex v_B : mesh_B->vertices())
     {
-        Vertex v_B_intrinsic = intrinsic_geometry_B->intrinsicMesh->vertex(v_B.getIndex());
-        SurfacePoint pos = intrinsic_pos_B[v_B_intrinsic];
-        if (pos == SurfacePoint()) continue;
-        SurfacePoint pos_extrinsic = intrinsic_geometry_A->equivalentPointOnInput(pos);
-        embedding_B[v_B] = pos_extrinsic.interpolate(extrinsic_geometry_A->vertexPositions);
+        if (extPosB[v_B] == SurfacePoint()) continue;
+        embedding_B[v_B] = extPosB[v_B].interpolate(extrinsic_geometry_A->vertexPositions);
     }
 
+    std::cout << "[ExtractionStats] slicesA=" << LAST_EXTRACTION_STATS.uniquePlusOneA << "/"
+              << LAST_EXTRACTION_STATS.nSlicesA
+              << " (missing=" << LAST_EXTRACTION_STATS.missingA
+              << ", extra=" << LAST_EXTRACTION_STATS.extraVortexSlicesA << ")"
+              << " | slicesB=" << LAST_EXTRACTION_STATS.uniquePlusOneB << "/"
+              << LAST_EXTRACTION_STATS.nSlicesB
+              << " (missing=" << LAST_EXTRACTION_STATS.missingB
+              << ", extra=" << LAST_EXTRACTION_STATS.extraVortexSlicesB << ")" << std::endl;
+    if (OPEN_SURFACE_CAPPED)
+    {
+        std::cout << "[UncapStats] A->B direct=" << LAST_UNCAP_STATS_A.mappedDirectly
+                  << ", clamped=" << LAST_UNCAP_STATS_A.clampedFromCap
+                  << ", missing=" << LAST_UNCAP_STATS_A.missing
+                  << " | B->A direct=" << LAST_UNCAP_STATS_B.mappedDirectly
+                  << ", clamped=" << LAST_UNCAP_STATS_B.clampedFromCap
+                  << ", missing=" << LAST_UNCAP_STATS_B.missing << std::endl;
+    }
+
+    refreshPairwiseMorpherAndHeatmaps();
     if (!HEADLESS)
         visualizeVertexCorrespondence();
 }
 
-
-void callback()
+void runCoarseToFinePipeline()
 {
+    std::vector<Landmark> combined;
+    if (useSingularityPinning)
+    {
+        combined.insert(combined.end(), landmarks.begin(), landmarks.end());
+    }
+    if (OPEN_SURFACE_CAPPED)
+    {
+        combined.insert(combined.end(), boundaryLandmarks.begin(), boundaryLandmarks.end());
+    }
+
+    CoarseToFineOptions c2fOpts;
+    c2fOpts.targetCoarseVertices = COARSE_TARGET_VERTS;
+    c2fOpts.bandRings = BAND_RINGS;
+    c2fOpts.initMode = static_cast<InitMode>(INIT_MODE);
+    c2fOpts.baseCurvature = static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
+    c2fOpts.optimizeFlatHolonomy = OPTIMIZE_FLAT_HOLONOMY;
+    c2fOpts.initializeFlatHolonomyFromMap = INIT_FLAT_HOLONOMY_FROM_MAP;
+    c2fOpts.doubleWellCoeff = (DOUBLE_WELL_COEF > 1.0f) ? static_cast<double>(DOUBLE_WELL_COEF) : 20.0;
+    if (CLI_MAX_ITERS > 0)
+    {
+        c2fOpts.coarseMaxIterations = CLI_MAX_ITERS;
+        c2fOpts.fineMaxIterations = CLI_MAX_ITERS;
+    }
+    if (!EPS_SCHEDULE.empty())
+    {
+        c2fOpts.fineEpsSchedule = EPS_SCHEDULE;
+    }
+    else if (EPS_OVERRIDDEN)
+    {
+        c2fOpts.fineEpsSchedule = {static_cast<double>(EPSCOEF)};
+    }
+    c2fOpts.numThreads = CLI_NUM_THREADS;
+    c2fOpts.verbose = VERBOSE;
+    c2fOpts.explicitFinePhi = HAS_EXPLICIT_FINE_PHI ? &EXPLICIT_FINE_PHI : nullptr;
+
+    LAST_C2F_RESULT = runCoarseToFineMatching(
+        *solve_mesh_A, *solve_geometry_A, *solve_mesh_B, *solve_geometry_B, combined, c2fOpts);
+    HAVE_C2F_RESULT = true;
+    LAST_EXTRACTION_STATS = LAST_C2F_RESULT.stats.extractionStats;
+
+    if (OPEN_SURFACE_CAPPED)
+    {
+        C2F_EXT_POS_A = uncapCorrespondence(
+            *mesh_A, *mesh_B, *extrinsic_geometry_B, capped_A, capped_B,
+            LAST_C2F_RESULT.extPosA, &LAST_UNCAP_STATS_A);
+        C2F_EXT_POS_B = uncapCorrespondence(
+            *mesh_B, *mesh_A, *extrinsic_geometry_A, capped_B, capped_A,
+            LAST_C2F_RESULT.extPosB, &LAST_UNCAP_STATS_B);
+    }
+    else
+    {
+        C2F_EXT_POS_A = LAST_C2F_RESULT.extPosA;
+        C2F_EXT_POS_B = LAST_C2F_RESULT.extPosB;
+    }
+
+    embedding_A = VertexData<Vector3>(*mesh_A, Vector3{0, 0, 0});
+    for (Vertex v_A : mesh_A->vertices())
+    {
+        if (C2F_EXT_POS_A[v_A] == SurfacePoint()) continue;
+        embedding_A[v_A] = C2F_EXT_POS_A[v_A].interpolate(extrinsic_geometry_B->vertexPositions) + targetMeshBBoxShift();
+    }
+
+    embedding_B = VertexData<Vector3>(*mesh_B, Vector3{0, 0, 0});
+    for (Vertex v_B : mesh_B->vertices())
+    {
+        if (C2F_EXT_POS_B[v_B] == SurfacePoint()) continue;
+        embedding_B[v_B] = C2F_EXT_POS_B[v_B].interpolate(extrinsic_geometry_A->vertexPositions);
+    }
+
+    const auto& cs = LAST_C2F_RESULT.stats;
+    std::cout << "[CoarseToFine] Complete: coarse=(" << cs.coarseVA << "," << cs.coarseVB
+              << ") -> fine=(" << cs.fineVA << "," << cs.fineVB << "), k=" << cs.bandRings
+              << ", N_int=" << cs.bandEntriesInterior << ", N_tot=" << cs.bandEntriesTotal
+              << " | Stokes=(" << cs.collarDegOkA << "/" << cs.fineVA
+              << "," << cs.collarDegOkB << "/" << cs.fineVB << ")"
+              << " | collarTouch=(" << cs.collarTouchA << "," << cs.collarTouchB << ")"
+              << " | PeakRSS=" << std::fixed << std::setprecision(1) << cs.peakRssMB << "MB" << std::endl;
+    std::cout << "[ExtractionStats] slicesA=" << LAST_EXTRACTION_STATS.uniquePlusOneA << "/"
+              << LAST_EXTRACTION_STATS.nSlicesA
+              << " (missing=" << LAST_EXTRACTION_STATS.missingA
+              << ", extra=" << LAST_EXTRACTION_STATS.extraVortexSlicesA << ")"
+              << " | slicesB=" << LAST_EXTRACTION_STATS.uniquePlusOneB << "/"
+              << LAST_EXTRACTION_STATS.nSlicesB
+              << " (missing=" << LAST_EXTRACTION_STATS.missingB
+              << ", extra=" << LAST_EXTRACTION_STATS.extraVortexSlicesB << ")" << std::endl;
+    if (OPEN_SURFACE_CAPPED)
+    {
+        std::cout << "[UncapStats] A->B direct=" << LAST_UNCAP_STATS_A.mappedDirectly
+                  << ", clamped=" << LAST_UNCAP_STATS_A.clampedFromCap
+                  << ", missing=" << LAST_UNCAP_STATS_A.missing
+                  << " | B->A direct=" << LAST_UNCAP_STATS_B.mappedDirectly
+                  << ", clamped=" << LAST_UNCAP_STATS_B.clampedFromCap
+                  << ", missing=" << LAST_UNCAP_STATS_B.missing << std::endl;
+    }
+
+    refreshPairwiseMorpherAndHeatmaps();
+    if (!HEADLESS)
+        visualizeVertexCorrespondence();
+}
+
+struct MatcherMetricsSummary
+{
+    double symDirichletA = 0.0;
+    double symDirichletB = 0.0;
+    double symDirichletAvg = 0.0;
+    size_t invertedFacesA = 0;
+    size_t invertedFacesB = 0;
+    double roundTripMeanA = 0.0;
+    double roundTripMaxA = 0.0;
+    double roundTripMeanB = 0.0;
+    double roundTripMaxB = 0.0;
+    double meanEdgeA = 0.0;
+    double meanEdgeB = 0.0;
+    Eigen::MatrixXi inducedPhi;
+    bool phiExact = false;
+    bool phiSymplectic = false;
+};
+
+double computeDirectionalSymDirAndInversions(ManifoldSurfaceMesh& meshSrc,
+                                             VertexPositionGeometry& geomSrc,
+                                             VertexPositionGeometry& geomDst,
+                                             const VertexData<SurfacePoint>& mapSrcToDst,
+                                             size_t& invertedCount)
+{
+    geomSrc.requireFaceAreas();
+    geomDst.requireVertexNormals();
+
+    VertexData<Vector3> mappedPos(meshSrc, Vector3{0, 0, 0});
+    for (Vertex v : meshSrc.vertices())
+    {
+        if (mapSrcToDst[v] != SurfacePoint())
+        {
+            mappedPos[v] = mapSrcToDst[v].interpolate(geomDst.vertexPositions);
+        }
+    }
+
+    invertedCount = 0;
+    double weightedSD = 0.0;
+    double totalArea = 0.0;
+
+    for (Face f : meshSrc.faces())
+    {
+        Halfedge ij = f.halfedge();
+        Halfedge jk = ij.next();
+        Halfedge ki = jk.next();
+        Vertex i = ij.tailVertex();
+        Vertex j = jk.tailVertex();
+        Vertex k = ki.tailVertex();
+
+        Vector3 u1 = geomSrc.vertexPositions[j] - geomSrc.vertexPositions[i];
+        Vector3 u2 = geomSrc.vertexPositions[k] - geomSrc.vertexPositions[i];
+        double A = 0.5 * cross(u1, u2).norm();
+        if (A < 1e-14) continue;
+        totalArea += A;
+
+        Vector3 v1 = mappedPos[j] - mappedPos[i];
+        Vector3 v2 = mappedPos[k] - mappedPos[i];
+
+        Vector3 refNormal{0, 0, 0};
+        auto addNormal = [&](const SurfacePoint& sp) {
+            if (sp != SurfacePoint())
+            {
+                refNormal += sp.interpolate(geomDst.vertexNormals);
+            }
+        };
+        addNormal(mapSrcToDst[i]);
+        addNormal(mapSrcToDst[j]);
+        addNormal(mapSrcToDst[k]);
+
+        Vector3 mappedCross = cross(v1, v2);
+        double mappedArea = 0.5 * mappedCross.norm();
+        if (mappedArea < 1e-14 || dot(mappedCross, refNormal) <= 0.0)
+        {
+            invertedCount++;
+        }
+
+        if (mappedArea < 1e-14 || v1.norm() < 1e-14)
+        {
+            weightedSD += 1e6 * A;
+            continue;
+        }
+
+        Vector3 e1 = unit(u1);
+        Vector3 e2 = unit(u2 - dot(u2, e1) * e1);
+        Vector3 f1 = unit(v1);
+        Vector3 f2 = unit(v2 - dot(v2, f1) * f1);
+
+        Vector3 p0{0, 0, 0};
+        Vector3 p1{dot(u1, e1), dot(u1, e2), 0};
+        Vector3 p2{dot(u2, e1), dot(u2, e2), 0};
+        Vector3 q0{0, 0, 0};
+        Vector3 q1{dot(v1, f1), dot(v1, f2), 0};
+        Vector3 q2{dot(v2, f1), dot(v2, f2), 0};
+
+        Vector3 Ss = (q0 * (p1.y - p2.y) + q1 * (p2.y - p0.y) + q2 * (p0.y - p1.y)) / (2.0 * A);
+        Vector3 St = (q0 * (p2.x - p1.x) + q1 * (p0.x - p2.x) + q2 * (p1.x - p0.x)) / (2.0 * A);
+
+        double a = dot(Ss, Ss);
+        double b = dot(Ss, St);
+        double c = dot(St, St);
+        double disc = std::sqrt(std::max(0.0, (a - c) * (a - c) + 4.0 * b * b));
+        double s1Sq = std::max(1e-12, 0.5 * (a + c + disc));
+        double s2Sq = std::max(1e-12, 0.5 * (a + c - disc));
+
+        double sd = 0.5 * (s1Sq + s2Sq + 1.0 / s1Sq + 1.0 / s2Sq);
+        weightedSD += sd * A;
+    }
+
+    return weightedSD / std::max(totalArea, 1e-15);
+}
+
+MatcherMetricsSummary computeCorrespondenceMetrics()
+{
+    MatcherMetricsSummary m;
+    extrinsic_geometry_A->requireMeshLengthScale();
+    extrinsic_geometry_B->requireMeshLengthScale();
+    m.meanEdgeA = extrinsic_geometry_A->meshLengthScale;
+    m.meanEdgeB = extrinsic_geometry_B->meshLengthScale;
+
+    VertexData<SurfacePoint> extPosA, extPosB;
+    extractOpenSafeSurfacePoints(extPosA, extPosB);
+
+    VertexData<Vector3> mappedAtoB(*mesh_A, Vector3{0, 0, 0});
+    for (Vertex v_A : mesh_A->vertices())
+    {
+        if (extPosA[v_A] == SurfacePoint()) continue;
+        mappedAtoB[v_A] = extPosA[v_A].interpolate(extrinsic_geometry_B->vertexPositions);
+    }
+
+    VertexData<Vector3> mappedBtoA(*mesh_B, Vector3{0, 0, 0});
+    for (Vertex v_B : mesh_B->vertices())
+    {
+        if (extPosB[v_B] == SurfacePoint()) continue;
+        mappedBtoA[v_B] = extPosB[v_B].interpolate(extrinsic_geometry_A->vertexPositions);
+    }
+
+    m.symDirichletA = computeDirectionalSymDirAndInversions(
+        *mesh_A, *extrinsic_geometry_A, *extrinsic_geometry_B, extPosA, m.invertedFacesA);
+    m.symDirichletB = computeDirectionalSymDirAndInversions(
+        *mesh_B, *extrinsic_geometry_B, *extrinsic_geometry_A, extPosB, m.invertedFacesB);
+    m.symDirichletAvg = 0.5 * (m.symDirichletA + m.symDirichletB);
+
+    double sumRTA = 0.0, maxRTA = 0.0;
+    for (Vertex v_A : mesh_A->vertices())
+    {
+        if (extPosA[v_A] == SurfacePoint()) continue;
+        Vector3 backA = extPosA[v_A].interpolate(mappedBtoA);
+        double err = (backA - extrinsic_geometry_A->vertexPositions[v_A]).norm();
+        sumRTA += err;
+        maxRTA = std::max(maxRTA, err);
+    }
+    m.roundTripMeanA = sumRTA / static_cast<double>(std::max<size_t>(1, mesh_A->nVertices()));
+    m.roundTripMaxA = maxRTA;
+
+    double sumRTB = 0.0, maxRTB = 0.0;
+    for (Vertex v_B : mesh_B->vertices())
+    {
+        if (extPosB[v_B] == SurfacePoint()) continue;
+        Vector3 backB = extPosB[v_B].interpolate(mappedAtoB);
+        double err = (backB - extrinsic_geometry_B->vertexPositions[v_B]).norm();
+        sumRTB += err;
+        maxRTB = std::max(maxRTB, err);
+    }
+    m.roundTripMeanB = sumRTB / static_cast<double>(std::max<size_t>(1, mesh_B->nVertices()));
+    m.roundTripMaxB = maxRTB;
+
+    if (USE_COARSE_TO_FINE && HAVE_C2F_RESULT)
+    {
+        m.phiSymplectic = LAST_C2F_RESULT.stats.finePhiSymplectic;
+        m.inducedPhi = LAST_C2F_RESULT.inducedFinePhi;
+        m.phiExact = LAST_C2F_RESULT.finePhiExact;
+    }
+    else if (minimalMatcher && minimalMatcher->genus() >= 1 && minimalMatcher->poincare().isBuilt())
+    {
+        const Eigen::MatrixXi& activePhi = minimalMatcher->poincare().homologyMap();
+        m.phiSymplectic = CohomologyBasis::isSymplectic(
+            activePhi, minimalMatcher->cohomologyA().J, minimalMatcher->cohomologyB().J);
+
+        if (LAST_EXTRACTION_STATS.missingA == 0)
+        {
+            ManifoldSurfaceMesh& intrMeshA = *intrinsic_geometry_A->intrinsicMesh;
+            ManifoldSurfaceMesh& intrMeshB = *intrinsic_geometry_B->intrinsicMesh;
+            auto toNearestVerts = [](ManifoldSurfaceMesh& srcMesh, const VertexData<SurfacePoint>& spMap) {
+                VertexData<Vertex> vMap(srcMesh);
+                for (Vertex v : srcMesh.vertices())
+                {
+                    SurfacePoint sp = spMap[v];
+                    if (sp.type == SurfacePointType::Vertex)
+                    {
+                        vMap[v] = sp.vertex;
+                    }
+                    else if (sp.type == SurfacePointType::Face)
+                    {
+                        Halfedge h0 = sp.face.halfedge();
+                        Vertex verts[3] = {h0.tailVertex(), h0.next().tailVertex(), h0.next().next().tailVertex()};
+                        double b[3] = {sp.faceCoords.x, sp.faceCoords.y, sp.faceCoords.z};
+                        int best = 0;
+                        if (b[1] > b[best]) best = 1;
+                        if (b[2] > b[best]) best = 2;
+                        vMap[v] = verts[best];
+                    }
+                    else if (sp.type == SurfacePointType::Edge)
+                    {
+                        vMap[v] = (sp.tEdge < 0.5) ? sp.edge.firstVertex() : sp.edge.secondVertex();
+                    }
+                }
+                return vMap;
+            };
+
+            VertexData<Vertex> vMapAtoB = toNearestVerts(intrMeshA, intrinsic_pos_A);
+            if (LAST_EXTRACTION_STATS.missingB == 0)
+            {
+                VertexData<Vertex> vMapBtoA = toNearestVerts(intrMeshB, intrinsic_pos_B);
+                PhiInferenceResult phiRes = CohomologyBasis::inferHomologyMapConsensus(
+                    intrMeshA, *intrinsic_geometry_A, minimalMatcher->cohomologyA(),
+                    intrMeshB, *intrinsic_geometry_B, minimalMatcher->cohomologyB(),
+                    vMapAtoB, vMapBtoA);
+                m.inducedPhi = phiRes.PhiAtoB;
+            }
+            else
+            {
+                m.inducedPhi = CohomologyBasis::inferHomologyMapConsensusOneWay(
+                    intrMeshA, *intrinsic_geometry_A, minimalMatcher->cohomologyA(),
+                    intrMeshB, *intrinsic_geometry_B, minimalMatcher->cohomologyB(),
+                    vMapAtoB);
+            }
+            m.phiExact = (m.inducedPhi == activePhi);
+        }
+    }
+
+    return m;
+}
+
+bool writeMetricsJson(const std::string& path,
+                      const MatcherMetricsSummary& m,
+                      double initMs,
+                      double solveMs,
+                      double extractMs,
+                      double totalMs)
+{
+    const std::filesystem::path p(path);
+    if (p.has_parent_path() && !ensureDirectoryExists(p.parent_path()))
+    {
+        std::cerr << "Failed to create directory for metrics JSON: " << p.parent_path() << std::endl;
+        return false;
+    }
+
+    std::ofstream out(path);
+    if (!out)
+    {
+        std::cerr << "Failed to open metrics JSON file for writing: " << path << std::endl;
+        return false;
+    }
+
+    auto fmtNum = [](double v) -> std::string {
+        if (!std::isfinite(v)) return "null";
+        std::ostringstream oss;
+        oss << std::setprecision(10) << v;
+        return oss.str();
+    };
+    auto writeIntMat = [&](const Eigen::MatrixXi& mat) {
+        out << "[";
+        for (Eigen::Index r = 0; r < mat.rows(); ++r)
+        {
+            if (r > 0) out << ", ";
+            out << "[";
+            for (Eigen::Index c = 0; c < mat.cols(); ++c)
+            {
+                if (c > 0) out << ", ";
+                out << mat(r, c);
+            }
+            out << "]";
+        }
+        out << "]";
+    };
+    auto writeDoubleVec = [&](const Vector<double>& vec) {
+        out << "[";
+        for (Eigen::Index i = 0; i < vec.size(); ++i)
+        {
+            if (i > 0) out << ", ";
+            out << fmtNum(vec(i));
+        }
+        out << "]";
+    };
+
+    const int g = (USE_COARSE_TO_FINE && HAVE_C2F_RESULT) ? LAST_C2F_RESULT.stats.genus
+                : (minimalMatcher ? minimalMatcher->genus() : solve_mesh_A->genus());
+    out << "{\n";
+    out << "  \"genus\": " << g << ",\n";
+    out << "  \"nVerticesA\": " << mesh_A->nVertices() << ",\n";
+    out << "  \"nFacesA\": " << mesh_A->nFaces() << ",\n";
+    out << "  \"nVerticesB\": " << mesh_B->nVertices() << ",\n";
+    out << "  \"nFacesB\": " << mesh_B->nFaces() << ",\n";
+    out << "  \"epsSchedule\": [";
+    if (USE_COARSE_TO_FINE && HAVE_C2F_RESULT && !LAST_C2F_RESULT.stats.fineEpsScheduleUsed.empty())
+    {
+        const auto& sched = LAST_C2F_RESULT.stats.fineEpsScheduleUsed;
+        for (size_t i = 0; i < sched.size(); ++i)
+        {
+            if (i > 0) out << ", ";
+            out << fmtNum(sched[i]);
+        }
+    }
+    else if (!EPS_SCHEDULE.empty())
+    {
+        for (size_t i = 0; i < EPS_SCHEDULE.size(); ++i)
+        {
+            if (i > 0) out << ", ";
+            out << fmtNum(EPS_SCHEDULE[i]);
+        }
+    }
+    else
+    {
+        out << fmtNum(EPSCOEF);
+    }
+    out << "],\n";
+    const int effMaxIters = minimalMatcher ? minimalMatcher->options.maxIterations
+                          : (CLI_MAX_ITERS > 0 ? CLI_MAX_ITERS : 300);
+    const int effNumThreads = minimalMatcher ? minimalMatcher->options.numThreads : CLI_NUM_THREADS;
+    out << "  \"maxIterations\": " << effMaxIters << ",\n";
+    out << "  \"numThreads\": " << effNumThreads << ",\n";
+    const char* initModeStr = (INIT_MODE == static_cast<int>(InitMode::AUTO)) ? "auto"
+                            : (INIT_MODE == static_cast<int>(InitMode::SPECTRAL)) ? "spectral"
+                            : (INIT_MODE == static_cast<int>(InitMode::PROCRUSTES)) ? "procrustes"
+                            : "closest";
+    out << "  \"initMode\": \"" << initModeStr << "\",\n";
+    if (g >= 1)
+    {
+        const BaseCurvatureMode bMode = minimalMatcher ? minimalMatcher->options.poincareBaseCurvature
+                                                       : static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
+        const bool optFlat = minimalMatcher ? minimalMatcher->options.optimizeFlatHolonomy : OPTIMIZE_FLAT_HOLONOMY;
+        out << "  \"baseCurvature\": \"" << (bMode == BaseCurvatureMode::ARAKELOV ? "arakelov" : "area") << "\",\n";
+        out << "  \"optimizeFlatHolonomy\": " << (optFlat ? "true" : "false") << ",\n";
+    }
+    else
+    {
+        out << "  \"baseCurvature\": null,\n";
+        out << "  \"optimizeFlatHolonomy\": null,\n";
+    }
+    out << "  \"sliceStats\": {\n";
+    out << "    \"nSlicesA\": " << LAST_EXTRACTION_STATS.nSlicesA << ",\n";
+    out << "    \"uniquePlusOneA\": " << LAST_EXTRACTION_STATS.uniquePlusOneA << ",\n";
+    out << "    \"missingA\": " << LAST_EXTRACTION_STATS.missingA << ",\n";
+    out << "    \"extraVortexSlicesA\": " << LAST_EXTRACTION_STATS.extraVortexSlicesA << ",\n";
+    out << "    \"totalPosZerosA\": " << LAST_EXTRACTION_STATS.totalPosZerosA << ",\n";
+    out << "    \"totalNegZerosA\": " << LAST_EXTRACTION_STATS.totalNegZerosA << ",\n";
+    out << "    \"nSlicesB\": " << LAST_EXTRACTION_STATS.nSlicesB << ",\n";
+    out << "    \"uniquePlusOneB\": " << LAST_EXTRACTION_STATS.uniquePlusOneB << ",\n";
+    out << "    \"missingB\": " << LAST_EXTRACTION_STATS.missingB << ",\n";
+    out << "    \"extraVortexSlicesB\": " << LAST_EXTRACTION_STATS.extraVortexSlicesB << ",\n";
+    out << "    \"totalPosZerosB\": " << LAST_EXTRACTION_STATS.totalPosZerosB << ",\n";
+    out << "    \"totalNegZerosB\": " << LAST_EXTRACTION_STATS.totalNegZerosB << "\n";
+    out << "  },\n";
+    out << "  \"symDirichletA\": " << fmtNum(m.symDirichletA) << ",\n";
+    out << "  \"symDirichletB\": " << fmtNum(m.symDirichletB) << ",\n";
+    out << "  \"symDirichletAvg\": " << fmtNum(m.symDirichletAvg) << ",\n";
+    out << "  \"invertedFacesA\": " << m.invertedFacesA << ",\n";
+    out << "  \"totalFacesA\": " << mesh_A->nFaces() << ",\n";
+    out << "  \"invertedFacesB\": " << m.invertedFacesB << ",\n";
+    out << "  \"totalFacesB\": " << mesh_B->nFaces() << ",\n";
+    out << "  \"meanEdgeA\": " << fmtNum(m.meanEdgeA) << ",\n";
+    out << "  \"meanEdgeB\": " << fmtNum(m.meanEdgeB) << ",\n";
+    out << "  \"roundTripMeanA\": " << fmtNum(m.roundTripMeanA) << ",\n";
+    out << "  \"roundTripMaxA\": " << fmtNum(m.roundTripMaxA) << ",\n";
+    out << "  \"roundTripMeanB\": " << fmtNum(m.roundTripMeanB) << ",\n";
+    out << "  \"roundTripMaxB\": " << fmtNum(m.roundTripMaxB) << ",\n";
+    out << "  \"roundTripMeanA_over_h\": " << fmtNum(m.roundTripMeanA / std::max(m.meanEdgeA, 1e-15)) << ",\n";
+    out << "  \"roundTripMeanB_over_h\": " << fmtNum(m.roundTripMeanB / std::max(m.meanEdgeB, 1e-15)) << ",\n";
+    const double finalEnergyVal = (USE_COARSE_TO_FINE && HAVE_C2F_RESULT)
+        ? LAST_C2F_RESULT.stats.finalEnergy
+        : (minimalMatcher ? minimalMatcher->lastFinalEnergy : 0.0);
+    const int lbfgsRetVal = (USE_COARSE_TO_FINE && HAVE_C2F_RESULT)
+        ? LAST_C2F_RESULT.stats.lbfgsRet
+        : (minimalMatcher ? minimalMatcher->lastLbfgsRet : 0);
+    const int lbfgsItersVal = (USE_COARSE_TO_FINE && HAVE_C2F_RESULT)
+        ? LAST_C2F_RESULT.stats.lbfgsIters
+        : (minimalMatcher ? minimalMatcher->lastLbfgsIters : 0);
+    out << "  \"finalEnergy\": " << fmtNum(finalEnergyVal) << ",\n";
+    out << "  \"lbfgsRet\": " << lbfgsRetVal << ",\n";
+    out << "  \"lbfgsIters\": " << lbfgsItersVal << ",\n";
+    if (USE_COARSE_TO_FINE && HAVE_C2F_RESULT && g >= 1)
+    {
+        out << "  \"phi\": ";
+        writeIntMat(LAST_C2F_RESULT.finePhi);
+        out << ",\n";
+        out << "  \"inducedPhi\": ";
+        writeIntMat(m.inducedPhi);
+        out << ",\n";
+        out << "  \"phiSymplectic\": " << (m.phiSymplectic ? "true" : "false") << ",\n";
+        out << "  \"phiExact\": " << (m.phiExact ? "true" : "false") << ",\n";
+        out << "  \"flatHolonomyA\": ";
+        writeDoubleVec(LAST_C2F_RESULT.flatHolonomyA);
+        out << ",\n";
+        out << "  \"flatHolonomyB\": ";
+        writeDoubleVec(LAST_C2F_RESULT.flatHolonomyB);
+        out << ",\n";
+        const auto& cA = LAST_C2F_RESULT.stats.arakelovGuardA;
+        const auto& cB = LAST_C2F_RESULT.stats.arakelovGuardB;
+        out << "  \"arakelovGuard\": {\n";
+        out << "    \"triggeredA\": " << (cA.triggered ? "true" : "false") << ",\n";
+        out << "    \"diffusionStepsA\": " << cA.diffusionSteps << ",\n";
+        out << "    \"rawMaxAbsA\": " << fmtNum(cA.rawMaxAbs) << ",\n";
+        out << "    \"finalMaxAbsA\": " << fmtNum(cA.finalMaxAbs) << ",\n";
+        out << "    \"sumA\": " << fmtNum(cA.totalSum) << ",\n";
+        out << "    \"triggeredB\": " << (cB.triggered ? "true" : "false") << ",\n";
+        out << "    \"diffusionStepsB\": " << cB.diffusionSteps << ",\n";
+        out << "    \"rawMaxAbsB\": " << fmtNum(cB.rawMaxAbs) << ",\n";
+        out << "    \"finalMaxAbsB\": " << fmtNum(cB.finalMaxAbs) << ",\n";
+        out << "    \"sumB\": " << fmtNum(cB.totalSum) << "\n";
+        out << "  },\n";
+    }
+    else if (g >= 1 && minimalMatcher && minimalMatcher->poincare().isBuilt())
+    {
+        out << "  \"phi\": ";
+        writeIntMat(minimalMatcher->poincare().homologyMap());
+        out << ",\n";
+        out << "  \"inducedPhi\": ";
+        writeIntMat(m.inducedPhi);
+        out << ",\n";
+        out << "  \"phiSymplectic\": " << (m.phiSymplectic ? "true" : "false") << ",\n";
+        out << "  \"phiExact\": " << (m.phiExact ? "true" : "false") << ",\n";
+        out << "  \"flatHolonomyA\": ";
+        writeDoubleVec(minimalMatcher->getFlatHolonomyA());
+        out << ",\n";
+        out << "  \"flatHolonomyB\": ";
+        writeDoubleVec(minimalMatcher->getFlatHolonomyB());
+        out << ",\n";
+        const auto& cA = minimalMatcher->poincare().curvatureGuardStatsA();
+        const auto& cB = minimalMatcher->poincare().curvatureGuardStatsB();
+        out << "  \"arakelovGuard\": {\n";
+        out << "    \"triggeredA\": " << (cA.triggered ? "true" : "false") << ",\n";
+        out << "    \"diffusionStepsA\": " << cA.diffusionSteps << ",\n";
+        out << "    \"rawMaxAbsA\": " << fmtNum(cA.rawMaxAbs) << ",\n";
+        out << "    \"finalMaxAbsA\": " << fmtNum(cA.finalMaxAbs) << ",\n";
+        out << "    \"sumA\": " << fmtNum(cA.totalSum) << ",\n";
+        out << "    \"triggeredB\": " << (cB.triggered ? "true" : "false") << ",\n";
+        out << "    \"diffusionStepsB\": " << cB.diffusionSteps << ",\n";
+        out << "    \"rawMaxAbsB\": " << fmtNum(cB.rawMaxAbs) << ",\n";
+        out << "    \"finalMaxAbsB\": " << fmtNum(cB.finalMaxAbs) << ",\n";
+        out << "    \"sumB\": " << fmtNum(cB.totalSum) << "\n";
+        out << "  },\n";
+    }
+    out << "  \"coarseToFine\": {\n";
+    out << "    \"enabled\": " << (USE_COARSE_TO_FINE ? "true" : "false") << ",\n";
+    out << "    \"autoEnabled\": " << (COARSE_TO_FINE_AUTO ? "true" : "false") << ",\n";
+    if (USE_COARSE_TO_FINE && HAVE_C2F_RESULT)
+    {
+        const auto& cs = LAST_C2F_RESULT.stats;
+        out << "    \"coarseVA\": " << cs.coarseVA << ",\n";
+        out << "    \"coarseVB\": " << cs.coarseVB << ",\n";
+        out << "    \"bandRings\": " << cs.bandRings << ",\n";
+        out << "    \"bandEntriesInterior\": " << cs.bandEntriesInterior << ",\n";
+        out << "    \"bandEntriesTotal\": " << cs.bandEntriesTotal << ",\n";
+        out << "    \"collarDegOkA\": " << cs.collarDegOkA << ",\n";
+        out << "    \"collarDegOkB\": " << cs.collarDegOkB << ",\n";
+        out << "    \"collarTouchA\": " << cs.collarTouchA << ",\n";
+        out << "    \"collarTouchB\": " << cs.collarTouchB << ",\n";
+        out << "    \"recenterPasses\": " << cs.recenterPasses << ",\n";
+        out << "    \"blopexMatvecs\": " << cs.blopexMatvecs << ",\n";
+        out << "    \"coarseDecimateMs\": " << fmtNum(cs.coarseDecimateMs) << ",\n";
+        out << "    \"coarseMs\": " << fmtNum(cs.coarseSolveMs) << ",\n";
+        out << "    \"upsampleMs\": " << fmtNum(cs.upsampleMs) << ",\n";
+        out << "    \"fineSetupMs\": " << fmtNum(cs.fineSetupMs) << ",\n";
+        out << "    \"fineInitMs\": " << fmtNum(cs.fineInitMs) << ",\n";
+        out << "    \"fineSolveMs\": " << fmtNum(cs.fineSolveMs) << ",\n";
+        out << "    \"fineExtractMs\": " << fmtNum(cs.fineExtractMs) << ",\n";
+        out << "    \"peakRssMB\": " << fmtNum(cs.peakRssMB) << "\n";
+    }
+    else
+    {
+        out << "    \"peakRssMB\": " << fmtNum(getProcessPeakRssMB()) << "\n";
+    }
+    out << "  },\n";
+    out << "  \"openSurfaceCapped\": " << (OPEN_SURFACE_CAPPED ? "true" : "false") << ",\n";
+    if (OPEN_SURFACE_CAPPED)
+    {
+        out << "  \"uncapStats\": {\n";
+        out << "    \"numBoundaryLoops\": " << capped_A.numBoundaryLoops << ",\n";
+        out << "    \"mappedDirectlyA\": " << LAST_UNCAP_STATS_A.mappedDirectly << ",\n";
+        out << "    \"clampedFromCapA\": " << LAST_UNCAP_STATS_A.clampedFromCap << ",\n";
+        out << "    \"missingA\": " << LAST_UNCAP_STATS_A.missing << ",\n";
+        out << "    \"meanClampDistA\": " << fmtNum(LAST_UNCAP_STATS_A.meanClampDist) << ",\n";
+        out << "    \"maxClampDistA\": " << fmtNum(LAST_UNCAP_STATS_A.maxClampDist) << ",\n";
+        out << "    \"mappedDirectlyB\": " << LAST_UNCAP_STATS_B.mappedDirectly << ",\n";
+        out << "    \"clampedFromCapB\": " << LAST_UNCAP_STATS_B.clampedFromCap << ",\n";
+        out << "    \"missingB\": " << LAST_UNCAP_STATS_B.missing << ",\n";
+        out << "    \"meanClampDistB\": " << fmtNum(LAST_UNCAP_STATS_B.meanClampDist) << ",\n";
+        out << "    \"maxClampDistB\": " << fmtNum(LAST_UNCAP_STATS_B.maxClampDist) << "\n";
+        out << "  },\n";
+    }
+    out << "  \"runtimeMs\": {\n";
+    out << "    \"initMs\": " << fmtNum(initMs) << ",\n";
+    out << "    \"solveMs\": " << fmtNum(solveMs) << ",\n";
+    out << "    \"extractMs\": " << fmtNum(extractMs) << ",\n";
+    out << "    \"totalMs\": " << fmtNum(totalMs) << "\n";
+    out << "  }\n";
+    out << "}\n";
+    return static_cast<bool>(out);
+}
+
+
+void highlightMeshShortestLoops(ManifoldSurfaceMesh& mesh,
+                                VertexPositionGeometry& geom,
+                                const MeshTopologyReport& rep,
+                                const std::string& netName,
+                                const Vector3& shift)
+{
+    polyscope::removeCurveNetwork(netName, false);
+    geom.requireVertexPositions();
+    std::vector<glm::vec3> nodes;
+    std::vector<std::array<size_t, 2>> edges;
+
+    auto addClosedLoop = [&](const std::vector<size_t>& verts) {
+        if (verts.size() < 2) return;
+        const size_t base = nodes.size();
+        for (size_t vi : verts)
+        {
+            if (vi >= mesh.nVertices()) continue;
+            const Vector3 p = geom.vertexPositions[mesh.vertex(vi)] + shift;
+            nodes.emplace_back(p.x, p.y, p.z);
+        }
+        const size_t m = nodes.size() - base;
+        for (size_t i = 0; i < m; ++i)
+        {
+            edges.push_back({base + i, base + ((i + 1) % m)});
+        }
+    };
+
+    for (const auto& lp : rep.shortestLoops) addClosedLoop(lp.vertices);
+    for (const auto& bnd : rep.boundaryLoopVerts) addClosedLoop(bnd);
+
+    if (!edges.empty())
+    {
+        auto cn = polyscope::registerCurveNetwork(netName, nodes, edges);
+        cn->setRadius(0.006, false);
+    }
+}
+
+void ensureDenseSolverInitialized()
+{
+    if (minimalMatcher || !solve_mesh_A || !solve_mesh_B || !PAIRWISE_TOPO_CHECK.compatible) return;
+
+    intrinsic_geometry_A.reset(new IntegerCoordinatesIntrinsicTriangulation(*solve_mesh_A, *solve_geometry_A, 1e-3));
+    intrinsic_geometry_B.reset(new IntegerCoordinatesIntrinsicTriangulation(*solve_mesh_B, *solve_geometry_B, 1e-3));
+    intrinsic_geometry_A->requireFaceAreas();
+    intrinsic_geometry_B->requireFaceAreas();
+    intrinsic_geometry_A->inputEdgeLengths *= std::sqrt(1.0 / intrinsic_geometry_A->faceAreas.raw().sum());
+    intrinsic_geometry_B->inputEdgeLengths *= std::sqrt(1.0 / intrinsic_geometry_B->faceAreas.raw().sum());
+    intrinsic_geometry_A->flipToDelaunay();
+    intrinsic_geometry_B->flipToDelaunay();
+    intrinsic_geometry_A->refreshQuantities();
+    intrinsic_geometry_B->refreshQuantities();
+    intrinsic_geometry_A->requireMeshLengthScale();
+    intrinsic_geometry_B->requireMeshLengthScale();
+
+    minimalMatcher = std::make_unique<MinimalMatchingSolver>(
+        *intrinsic_geometry_A->intrinsicMesh, *intrinsic_geometry_B->intrinsicMesh,
+        *intrinsic_geometry_A, *intrinsic_geometry_B, *solve_geometry_A, *solve_geometry_B);
+    if (CLI_MAX_ITERS > 0) minimalMatcher->options.maxIterations = CLI_MAX_ITERS;
+    if (CLI_NUM_THREADS > 0) minimalMatcher->options.numThreads = CLI_NUM_THREADS;
+    minimalMatcher->options.verbose = VERBOSE;
+    refreshSolver();
+    if (OPEN_SURFACE_CAPPED && minimalMatcher->options.doubleWellCoeff < 15.0)
+    {
+        minimalMatcher->options.doubleWellCoeff = 15.0;
+        DOUBLE_WELL_COEF = 15.0f;
+    }
+    applyLandmarksToDenseSolver(useSingularityPinning);
+}
+
+void updateAtlasPCAMesh()
+{
+    if (!HAVE_ATLAS_MODEL || !activeAtlasTemplateMesh || !psAtlasTemplate) return;
+    Eigen::VectorXd scores = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(pcaSliderSigmas.size()));
+    for (size_t k = 0; k < pcaSliderSigmas.size(); ++k)
+    {
+        scores(static_cast<Eigen::Index>(k)) = static_cast<double>(pcaSliderSigmas[k]);
+    }
+    const Eigen::MatrixXd posMat = reconstructShapeFromScores(activeShapeModel, scores, true);
+    psAtlasTemplate->updateVertexPositions(matrixToPositions(*activeAtlasTemplateMesh, posMat));
+}
+
+void registerAtlasInPolyscope()
+{
+    if (HEADLESS || !HAVE_ATLAS_MODEL || !activeAtlasTemplateMesh || !activeAtlasTemplateGeom) return;
+
+    polyscope::removeSurfaceMesh("Atlas Mean Template", false);
+    psAtlasTemplate = polyscope::registerSurfaceMesh(
+        "Atlas Mean Template", activeAtlasTemplateGeom->vertexPositions,
+        activeAtlasTemplateMesh->getFaceVertexList());
+    psAtlasTemplate->setEnabled(true);
+
+    if (activeShapeModel.pointwiseVariance.size() == activeAtlasTemplateMesh->nVertices())
+    {
+        auto qVar = psAtlasTemplate->addVertexScalarQuantity("Pointwise Variance", activeShapeModel.pointwiseVariance);
+        auto qRms = psAtlasTemplate->addVertexScalarQuantity("RMS Displacement (mm)", activeShapeModel.pointwiseRmsDisp);
+        qVar->setEnabled(activeAtlasColorMode == 0);
+        qRms->setEnabled(activeAtlasColorMode == 1);
+    }
+
+    const int nSliders = std::min(6, activeShapeModel.nModes);
+    pcaSliderSigmas.assign(static_cast<size_t>(nSliders), 0.0f);
+    selectedAtlasSubject = 0;
+    overlaySelectedSubject = false;
+    subjectMorphT = 0.0f;
+    atlasSubjectMorpherIdx = -1;
+}
+
+void loadCohortForGui(const std::string& pathStr)
+{
+    try
+    {
+        atlasEntries = discoverCohortSubjects(pathStr);
+        atlasLoadedMeshes.clear();
+        atlasLoadedGeoms.clear();
+        std::vector<MeshTopologyReport> reps;
+        reps.reserve(atlasEntries.size());
+        for (const auto& se : atlasEntries)
+        {
+            auto [m, g] = readManifoldSurfaceMeshAuto(se.meshPath);
+            if (ATLAS_KEEP_LARGEST && m->nConnectedComponents() > 1)
+            {
+                keepLargestConnectedComponent(m, g);
+            }
+            reps.push_back(inspectMeshTopology(*m, *g, se.name, true, 6));
+            atlasLoadedMeshes.push_back(std::move(m));
+            atlasLoadedGeoms.push_back(std::move(g));
+        }
+        atlasPreflight = validateCohortTopology(reps);
+        HAVE_ATLAS_PREFLIGHT = true;
+        ATLAS_STATUS_MSG = atlasPreflight.diagnosticSummary;
+    }
+    catch (const std::exception& e)
+    {
+        HAVE_ATLAS_PREFLIGHT = false;
+        ATLAS_STATUS_MSG = std::string("Cohort load error: ") + e.what();
+    }
+}
+
+void refreshAtlasSubjectOverlay()
+{
+    if (!HAVE_ATLAS_MODEL || !activeAtlasTemplateMesh || !ATLAS_RESULT.success ||
+        ATLAS_RESULT.resampledAlignedShapes.empty())
+    {
+        return;
+    }
+    if (overlaySelectedSubject)
+    {
+        const size_t idx = static_cast<size_t>(std::clamp(
+            selectedAtlasSubject, 0, static_cast<int>(ATLAS_RESULT.resampledAlignedShapes.size()) - 1));
+        VertexData<Vector3> sp = matrixToPositions(
+            *activeAtlasTemplateMesh,
+            ATLAS_RESULT.resampledAlignedShapes[idx]);
+        if (psAtlasSubjectOverlay != nullptr &&
+            psAtlasSubjectOverlay->nVertices() == activeAtlasTemplateMesh->nVertices())
+        {
+            psAtlasSubjectOverlay->updateVertexPositions(sp);
+        }
+        else
+        {
+            psAtlasSubjectOverlay = polyscope::registerSurfaceMesh(
+                "Atlas Subject Overlay", sp, activeAtlasTemplateMesh->getFaceVertexList());
+        }
+        psAtlasSubjectOverlay->setEnabled(true);
+    }
+    else if (psAtlasSubjectOverlay != nullptr)
+    {
+        psAtlasSubjectOverlay->setEnabled(false);
+    }
+}
+
+void loadPairwiseMeshesForGui(const std::string& pathA, const std::string& pathB)
+{
+    try
+    {
+        namespace fs = std::filesystem;
+        if (pathA.empty() || pathB.empty())
+        {
+            PAIR_LOAD_STATUS_MSG = "Please enter both Mesh A and Mesh B paths.";
+            return;
+        }
+        std::error_code ec;
+        if (!fs::exists(pathA, ec))
+        {
+            PAIR_LOAD_STATUS_MSG = "Mesh A not found: " + pathA;
+            return;
+        }
+        if (!fs::exists(pathB, ec))
+        {
+            PAIR_LOAD_STATUS_MSG = "Mesh B not found: " + pathB;
+            return;
+        }
+
+        // Remove any previous pairwise Polyscope structures cleanly
+        if (!MESHNAME_A.empty()) polyscope::removeSurfaceMesh(MESHNAME_A, false);
+        if (!MESHNAME_B.empty()) polyscope::removeSurfaceMesh(MESHNAME_B, false);
+        polyscope::removeSurfaceMesh("Source Mesh (A) -> Target Mesh (B)", false);
+        polyscope::removeSurfaceMesh("Target Mesh (B) -> Source Mesh (A)", false);
+        polyscope::removeSurfaceMesh("Morph (A -> B)", false);
+        polyscope::removeCurveNetwork("Shortest/Boundary Loops (A)", false);
+        polyscope::removeCurveNetwork("Shortest/Boundary Loops (B)", false);
+        psMesh_A = nullptr;
+        psMesh_B = nullptr;
+        psMesh_A_embedding = nullptr;
+        psMesh_B_embedding = nullptr;
+        psMesh_Morph = nullptr;
+
+        // Reset pairwise solver & correspondence state
+        minimalMatcher.reset();
+        intrinsic_geometry_A.reset();
+        intrinsic_geometry_B.reset();
+        capped_A = CappedMeshData{};
+        capped_B = CappedMeshData{};
+        OPEN_SURFACE_CAPPED = false;
+        HAVE_C2F_RESULT = false;
+        HAVE_PAIRWISE_CORR = false;
+        HAS_EXPLICIT_FINE_PHI = false;
+        EXPLICIT_FINE_PHI.resize(0, 0);
+        landmarks.clear();
+        boundaryLandmarks.clear();
+        pendingCurveWaypointsA.clear();
+        pendingCurveWaypointsB.clear();
+        PAIRWISE_MORPHER.reset();
+        MORPH_T = 0.0f;
+        PHI_STATUS_MSG.clear();
+        LANDMARK_STATUS_MSG.clear();
+        MORPH_STATUS_MSG.clear();
+
+        const fs::path pA(pathA);
+        const fs::path pB(pathB);
+        INPUT_DIR = pA.has_parent_path() ? pA.parent_path().string() : ".";
+        OUTPUT_DIR = INPUT_DIR + "/export";
+
+        MESHNAME_A = polyscope::guessNiceNameFromPath(pathA);
+        MESHNAME_B = polyscope::guessNiceNameFromPath(pathB);
+        if (MESHNAME_A == MESHNAME_B)
+        {
+            MESHNAME_A += " (A)";
+            MESHNAME_B += " (B)";
+        }
+        const std::string extOutA = isVTKFilename(pathA) ? ".vtk" : ".obj";
+        const std::string extOutB = isVTKFilename(pathB) ? ".vtk" : ".obj";
+        OUTPUT_FILENAME_A = OUTPUT_DIR + "/" + MESHNAME_A + "_mapped" + extOutA;
+        OUTPUT_FILENAME_B = OUTPUT_DIR + "/" + MESHNAME_B + "_mapped" + extOutB;
+
+        auto resolveSidecarLm = [&](const fs::path& mp) -> std::string {
+            const fs::path dir = mp.has_parent_path() ? mp.parent_path() : fs::path(".");
+            const std::string stem = mp.stem().string();
+            const char* exts[] = {".pinned", ".mrk.json", ".fcsv"};
+            for (const char* ext : exts)
+            {
+                const fs::path cand = dir / (stem + ext);
+                if (fs::exists(cand, ec)) return cand.string();
+            }
+            return (dir / (stem + LANDMARKS_EXTENSION)).string();
+        };
+        LANDMARKS_FILENAME_A = resolveSidecarLm(pA);
+        LANDMARKS_FILENAME_B = resolveSidecarLm(pB);
+        std::snprintf(LM_PATH_BUF_A, sizeof(LM_PATH_BUF_A), "%s", LANDMARKS_FILENAME_A.c_str());
+        std::snprintf(LM_PATH_BUF_B, sizeof(LM_PATH_BUF_B), "%s", LANDMARKS_FILENAME_B.c_str());
+
+        PHI_INPUT_PATH = INPUT_DIR + "/" + MESHNAME_A + "x" + MESHNAME_B + ".phi";
+        PHI_OUTPUT_PATH = OUTPUT_DIR + "/" + MESHNAME_A + "x" + MESHNAME_B + ".phi";
+
+        std::tie(mesh_A, extrinsic_geometry_A) = readManifoldSurfaceMeshAuto(pathA);
+        std::tie(mesh_B, extrinsic_geometry_B) = readManifoldSurfaceMeshAuto(pathB);
+        HAVE_PAIRWISE_MESHES = true;
+
+        if (KEEP_LARGEST_COMPONENT)
+        {
+            keepLargestConnectedComponent(mesh_A, extrinsic_geometry_A);
+            keepLargestConnectedComponent(mesh_B, extrinsic_geometry_B);
+        }
+
+        TOPO_REPORT_A = inspectMeshTopology(*mesh_A, *extrinsic_geometry_A, MESHNAME_A, true, 6);
+        TOPO_REPORT_B = inspectMeshTopology(*mesh_B, *extrinsic_geometry_B, MESHNAME_B, true, 6);
+        PAIRWISE_TOPO_CHECK = validateCohortTopology({TOPO_REPORT_A, TOPO_REPORT_B});
+
+        const size_t bA = mesh_A->nBoundaryLoops();
+        const size_t bB = mesh_B->nBoundaryLoops();
+        if (PAIRWISE_TOPO_CHECK.compatible && bA > 0 && bA == bB)
+        {
+            OPEN_SURFACE_CAPPED = true;
+            capped_A = capOpenSurfaceMesh(*mesh_A, *extrinsic_geometry_A);
+            capped_B = capOpenSurfaceMesh(*mesh_B, *extrinsic_geometry_B);
+            solve_mesh_A = capped_A.mesh.get();
+            solve_geometry_A = capped_A.geom.get();
+            solve_mesh_B = capped_B.mesh.get();
+            solve_geometry_B = capped_B.geom.get();
+        }
+        else
+        {
+            solve_mesh_A = mesh_A.get();
+            solve_geometry_A = extrinsic_geometry_A.get();
+            solve_mesh_B = mesh_B.get();
+            solve_geometry_B = extrinsic_geometry_B.get();
+        }
+
+        const int closedGenus = PAIRWISE_TOPO_CHECK.compatible ? solve_mesh_A->genus() : TOPO_REPORT_A.genus;
+        INIT_MODE = (closedGenus >= 1) ? static_cast<int>(InitMode::AUTO) : static_cast<int>(InitMode::CLOSEST);
+        const size_t maxSolveVerts = std::max(solve_mesh_A->nVertices(), solve_mesh_B->nVertices());
+        USE_COARSE_TO_FINE = (PAIRWISE_TOPO_CHECK.compatible && closedGenus >= 1 && maxSolveVerts > 2500);
+        COARSE_TO_FINE_AUTO = USE_COARSE_TO_FINE;
+
+        const bool haveLms = loadLandmarks(false);
+        if (PAIRWISE_TOPO_CHECK.compatible && OPEN_SURFACE_CAPPED)
+        {
+            auto loopPerm = matchBoundaryLoops(
+                capped_A, capped_B, landmarks,
+                INIT_MODE == static_cast<int>(InitMode::CLOSEST),
+                CLI_NUM_THREADS);
+            boundaryLandmarks = buildBoundaryCurveLandmarks(capped_A, capped_B, loopPerm, true, 1.0);
+            if (DOUBLE_WELL_COEF < 15.0f) DOUBLE_WELL_COEF = 15.0f;
+        }
+
+        psMesh_A = polyscope::registerSurfaceMesh(MESHNAME_A, extrinsic_geometry_A->vertexPositions,
+                                                  mesh_A->getFaceVertexList());
+        psMesh_B = polyscope::registerSurfaceMesh(MESHNAME_B, extrinsic_geometry_B->vertexPositions,
+                                                  mesh_B->getFaceVertexList());
+        computeTargetMeshBBoxShift();
+        updateTargetMeshVisualization();
+
+        uvA = VertexData<Vector2>(*mesh_A);
+        uvB = VertexData<Vector2>(*mesh_B);
+        for (Vertex v : mesh_A->vertices())
+            uvA[v] = Vector2{
+                extrinsic_geometry_A->vertexPositions[v].x + extrinsic_geometry_A->vertexPositions[v].z,
+                extrinsic_geometry_A->vertexPositions[v].y};
+        for (Vertex v : mesh_B->vertices())
+            uvB[v] = Vector2{
+                extrinsic_geometry_B->vertexPositions[v].x + extrinsic_geometry_B->vertexPositions[v].z,
+                extrinsic_geometry_B->vertexPositions[v].y};
+
+        auto uvA_viz = psMesh_A->addVertexParameterizationQuantity("Source Texture", uvA);
+        auto uvB_viz = psMesh_B->addVertexParameterizationQuantity("Source Texture", uvB);
+        uvA_viz->setEnabled(true);
+        uvA_viz->setStyle(polyscope::ParamVizStyle::LOCAL_RAD);
+        uvA_viz->setCheckerSize(0.1);
+        uvB_viz->setEnabled(true);
+        uvB_viz->setStyle(polyscope::ParamVizStyle::LOCAL_CHECK);
+        uvB_viz->setCheckerSize(0.1);
+
+        if (mesh_A->isTriangular()) psMesh_A->setAllPermutations(polyscopePermutations(*mesh_A));
+        if (mesh_B->isTriangular()) psMesh_B->setAllPermutations(polyscopePermutations(*mesh_B));
+        if (haveLms) updateLandmarkViz();
+
+        PAIR_LOAD_STATUS_MSG = "Loaded " + MESHNAME_A + " & " + MESHNAME_B +
+                               (haveLms ? (" (" + std::to_string(landmarks.size()) + " sidecar landmarks)") : "");
+    }
+    catch (const std::exception& e)
+    {
+        PAIR_LOAD_STATUS_MSG = std::string("Load pair error: ") + e.what();
+    }
+}
+
+void drawPairwiseTab()
+{
+    const ImGuiTreeNodeFlags pairLoadFlags = HAVE_PAIRWISE_MESHES ? 0 : ImGuiTreeNodeFlags_DefaultOpen;
+    if (ImGui::TreeNodeEx("Load / Switch Mesh Pair", pairLoadFlags))
+    {
+        ImGui::InputText("Mesh A Path##pl", PAIR_MESH_A_PATH_BUF, sizeof(PAIR_MESH_A_PATH_BUF));
+        ImGui::InputText("Mesh B Path##pl", PAIR_MESH_B_PATH_BUF, sizeof(PAIR_MESH_B_PATH_BUF));
+        ImGui::Checkbox("Keep Largest Component##pl", &KEEP_LARGEST_COMPONENT);
+        if (ImGui::Button("Load Pair"))
+        {
+            loadPairwiseMeshesForGui(PAIR_MESH_A_PATH_BUF, PAIR_MESH_B_PATH_BUF);
+        }
+        if (!PAIR_LOAD_STATUS_MSG.empty())
+        {
+            ImGui::TextWrapped("%s", PAIR_LOAD_STATUS_MSG.c_str());
+        }
+        ImGui::TreePop();
+    }
+
+    if (!HAVE_PAIRWISE_MESHES || !mesh_A || !mesh_B)
+    {
+        ImGui::TextWrapped("Enter paths to Mesh A and Mesh B above and click 'Load Pair' (or use the Cohort Atlas & SSM tab).");
+        return;
+    }
+    ImGui::Separator();
+
+    // 1. Topology Pre-Flight Status Box
+    {
+        const bool ok = PAIRWISE_TOPO_CHECK.compatible;
+        const ImVec4 col = ok ? ImVec4(0.2f, 0.85f, 0.3f, 1.0f) : ImVec4(0.95f, 0.28f, 0.25f, 1.0f);
+        ImGui::TextColored(col, "Topology Pre-Flight: %s", ok ? "COMPATIBLE" : "MISMATCH");
+        ImGui::Text("  A (%s): V=%zu, F=%zu, C=%zu, g=%d, b=%zu",
+                    MESHNAME_A.c_str(), TOPO_REPORT_A.nVertices, TOPO_REPORT_A.nFaces,
+                    TOPO_REPORT_A.nComponents, TOPO_REPORT_A.genus, TOPO_REPORT_A.nBoundaryLoops);
+        ImGui::Text("  B (%s): V=%zu, F=%zu, C=%zu, g=%d, b=%zu",
+                    MESHNAME_B.c_str(), TOPO_REPORT_B.nVertices, TOPO_REPORT_B.nFaces,
+                    TOPO_REPORT_B.nComponents, TOPO_REPORT_B.genus, TOPO_REPORT_B.nBoundaryLoops);
+        if (!ok)
+        {
+            ImGui::TextWrapped("%s", PAIRWISE_TOPO_CHECK.diagnosticSummary.c_str());
+        }
+        if (ImGui::Button("Highlight Shortest Loops"))
+        {
+            highlightMeshShortestLoops(*mesh_A, *extrinsic_geometry_A, TOPO_REPORT_A,
+                                       "Shortest/Boundary Loops (A)", Vector3{0, 0, 0});
+            highlightMeshShortestLoops(*mesh_B, *extrinsic_geometry_B, TOPO_REPORT_B,
+                                       "Shortest/Boundary Loops (B)", targetMeshBBoxShift());
+        }
+    }
+
+    if (!PAIRWISE_TOPO_CHECK.compatible)
+    {
+        ImGui::Separator();
+        ImGui::TextWrapped("Fix the topology mismatch above (or re-launch with --keep-largest-component if detached islands exist) before solving.");
+        return;
+    }
+
+    ImGui::Separator();
+
+    // 2. Primary Compute & Export Action Row (works identically for Coarse-to-Fine AND Dense!)
     if (ImGui::Button("Compute Correspondence"))
     {
-        START_TIMING(SOLVE)
-        minimalMatcher->closestPointInitialization(extrinsic_geometry_A->vertexPositions,
-                                                   extrinsic_geometry_B->vertexPositions);
-        solve();
-        FINISH_TIMING_PRINT(SOLVE)
-        extractVertexCorrespondence();
-        saveOBJ();
-    }
-
-    ImGui::Separator();
-    if (ImGui::Button("Initialize"))
-    {
-        START_TIMING(INITIALIZE)
-        minimalMatcher->closestPointInitialization(extrinsic_geometry_A->vertexPositions,
-                                                   extrinsic_geometry_B->vertexPositions);
-        FINISH_TIMING_PRINT(INITIALIZE)
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Refine"))
-    {
-        START_TIMING(SOLVE)
-        solve();
-        FINISH_TIMING_PRINT(SOLVE)
-    }
-
-    ImGui::SameLine();
-
-    if (ImGui::Button("Reset"))
-    {
-        minimalMatcher->currentSection = minimalMatcher->initializationSection;
-    }
-
-    ImGui::Spacing();
-
-    if (ImGui::Button("Extract Vertex Correspondence"))
-    {
-        extractVertexCorrespondence();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Export Vertex Correspondence"))
-    {
-        saveOBJ();
-    }
-
-    if (ImGui::Button("Extract Mesh Correspondence"))
-    {
-        auto [paths_A, paths_B] = minimalMatcher->extractEdgeCorrespondence();
-
-        std::vector<glm::vec3> edge_paths_pos;
-        std::vector<std::array<size_t, 2>> edge_paths;
-        std::vector<std::vector<size_t>> edge_path_full;
-        for (Edge e : intrinsic_geometry_A->intrinsicMesh->edges())
+        try
         {
-            auto gamma = paths_A[e];
-
-            if (gamma.size() < 2) continue;
-
-            for (size_t i = 0; i < gamma.size() - 1; i++)
+            START_TIMING(SOLVE)
+            if (USE_COARSE_TO_FINE)
             {
-                SurfacePoint p0 = gamma[i];
-                SurfacePoint p1 = gamma[i + 1];
-
-                Vector3 v0{0, 0, 0}, v1{0, 0, 0};
-                if (p0.type == SurfacePointType::Face)
+                runCoarseToFinePipeline();
+                saveOBJ();
+                if (HAVE_C2F_RESULT && LAST_C2F_RESULT.finePhi.size() > 0)
                 {
-                    SurfacePoint p0_ext = intrinsic_geometry_B->equivalentPointOnInput(p0);
-                    v0 = targetMeshInterpolatedPositions(p0_ext);
+                    std::string phiErr;
+                    savePhiFile(PHI_OUTPUT_PATH, LAST_C2F_RESULT.finePhi, phiErr);
                 }
-                else if (p0.type == SurfacePointType::Edge)
-                {
-                    v0 = targetMeshInterpolatedPositions(p0);
-                }
-
-                if (p1.type == SurfacePointType::Face)
-                {
-                    SurfacePoint p1_ext = intrinsic_geometry_B->equivalentPointOnInput(p1);
-                    v1 = targetMeshInterpolatedPositions(p1_ext);
-                }
-                else if (p1.type == SurfacePointType::Edge)
-                {
-                    v1 = targetMeshInterpolatedPositions(p1);
-                }
-
-                edge_paths.push_back({edge_paths_pos.size(), edge_paths_pos.size() + 1});
-                edge_paths_pos.push_back(
-                    glm::vec3(v0.x, v0.y, v0.z)
-                );
-                edge_paths_pos.push_back(
-                    glm::vec3(v1.x, v1.y, v1.z)
-                );
             }
+            else
+            {
+                ensureDenseSolverInitialized();
+                applyLandmarksToDenseSolver(useSingularityPinning);
+                runInitialization();
+                if (minimalMatcher->genus() >= 1 && minimalMatcher->poincare().isBuilt() && !EPS_OVERRIDDEN)
+                {
+                    EPSCOEF = static_cast<float>(minimalMatcher->recommendedEpsilon());
+                }
+                solve();
+                extractVertexCorrespondence();
+                saveOBJ();
+                if (minimalMatcher->genus() >= 1 && minimalMatcher->poincare().isBuilt())
+                {
+                    std::string phiErr;
+                    savePhiFile(PHI_OUTPUT_PATH, minimalMatcher->poincare().homologyMap(), phiErr);
+                }
+            }
+            FINISH_TIMING_PRINT(SOLVE)
+            PHI_STATUS_MSG = "Correspondence computed & exported with VTK POINT_DATA.";
         }
-
-        polyscope::registerCurveNetwork("E_A in B", edge_paths_pos, edge_paths);
+        catch (const std::exception& e)
+        {
+            PHI_STATUS_MSG = std::string("Error: ") + e.what();
+            std::cerr << PHI_STATUS_MSG << std::endl;
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Export Correspondence (.vtk)"))
+    {
+        try
+        {
+            saveOBJ();
+            PHI_STATUS_MSG = "Exported to " + OUTPUT_FILENAME_A + " & " + OUTPUT_FILENAME_B;
+        }
+        catch (const std::exception& e)
+        {
+            PHI_STATUS_MSG = std::string("Export error: ") + e.what();
+        }
     }
 
-
-    if (ImGui::TreeNode("Section I/O"))
+    if (!USE_COARSE_TO_FINE && minimalMatcher)
     {
-        if (ImGui::Button("Export Section"))
+        if (ImGui::Button("Initialize"))
         {
-                std::string section_filename = OUTPUT_DIR + "/" + MESHNAME_A + "x" + MESHNAME_B + ".section";
-                std::ofstream outStream(section_filename);
-                if (!outStream) throw std::runtime_error("couldn't open output file " + section_filename);
-                outStream << minimalMatcher->currentSection;
-                outStream.close();
+            try
+            {
+                START_TIMING(INITIALIZE)
+                applyLandmarksToDenseSolver(useSingularityPinning);
+                runInitialization();
+                if (minimalMatcher->genus() >= 1 && minimalMatcher->poincare().isBuilt() && !EPS_OVERRIDDEN)
+                {
+                    EPSCOEF = static_cast<float>(minimalMatcher->recommendedEpsilon());
+                }
+                FINISH_TIMING_PRINT(INITIALIZE)
+                PHI_STATUS_MSG.clear();
+            }
+            catch (const std::exception& e)
+            {
+                PHI_STATUS_MSG = std::string("Error: ") + e.what();
+                std::cerr << PHI_STATUS_MSG << std::endl;
+            }
         }
         ImGui::SameLine();
-        if (ImGui::Button("Import Section"))
+        if (ImGui::Button("Refine"))
         {
-            // Warning: There are no safety checks
-            std::string section_filename = OUTPUT_DIR + "/" + MESHNAME_A + "x" + MESHNAME_B + ".section";
-            std::ifstream inStream(section_filename);
-            if (!inStream) throw std::runtime_error("couldn't open output file " + section_filename);
+            START_TIMING(SOLVE)
+            solve();
+            FINISH_TIMING_PRINT(SOLVE)
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reset"))
+        {
+            minimalMatcher->currentSection = minimalMatcher->initializationSection;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Extract"))
+        {
+            extractVertexCorrespondence();
+        }
+    }
 
-            std::string line;
+    if (!PHI_STATUS_MSG.empty())
+    {
+        ImGui::TextWrapped("%s", PHI_STATUS_MSG.c_str());
+    }
 
-            minimalMatcher->initializationSection.resize(mesh_A->nVertices() * mesh_B->nVertices());
-
-            size_t iV = 0;
-            while (getline(inStream, line))
+    // 3. Live Interactive Morphing Panel
+    if (HAVE_PAIRWISE_CORR && PAIRWISE_MORPHER.isInitialized())
+    {
+        ImGui::Separator();
+        if (ImGui::TreeNodeEx("Continuous Morph (A -> B)", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            bool morphChanged = false;
+            morphChanged |= ImGui::SliderFloat("Morph t", &MORPH_T, 0.0f, 1.0f, "%.3f");
+            morphChanged |= ImGui::RadioButton("Linear##pm", &MORPH_MODE, static_cast<int>(MorphMode::LINEAR));
+            ImGui::SameLine();
+            morphChanged |= ImGui::RadioButton("ARAP##pm", &MORPH_MODE, static_cast<int>(MorphMode::ARAP));
+            if (ImGui::Checkbox("Procrustes Align B -> A", &MORPH_PROCRUSTES_ALIGN))
             {
-                std::stringstream ss(line);
-
-                std::complex<double> zi;
-                ss >> zi;
-
-                minimalMatcher->initializationSection(iV++) = zi;
+                refreshPairwiseMorpherAndHeatmaps();
+                morphChanged = true;
+            }
+            if (morphChanged)
+            {
+                updatePairwiseMorphMeshViz();
             }
 
-            minimalMatcher->currentSection = minimalMatcher->initializationSection;
-            inStream.close();
+            ImGui::PushItemWidth(100);
+            ImGui::InputInt("Frames##pm", &GUI_MORPH_EXPORT_FRAMES);
+            ImGui::PopItemWidth();
+            GUI_MORPH_EXPORT_FRAMES = std::clamp(GUI_MORPH_EXPORT_FRAMES, 2, 200);
+            ImGui::SameLine();
+            if (ImGui::Button("Export Morph Sequence (.vtk)"))
+            {
+                try
+                {
+                    const std::string morphDir = OUTPUT_DIR + "/morph";
+                    exportMorphSequenceVTK(*mesh_A, PAIRWISE_MORPHER, morphDir,
+                                           GUI_MORPH_EXPORT_FRAMES, static_cast<MorphMode>(MORPH_MODE));
+                    MORPH_STATUS_MSG = "Exported " + std::to_string(GUI_MORPH_EXPORT_FRAMES) +
+                                       " frames to " + morphDir;
+                }
+                catch (const std::exception& e)
+                {
+                    MORPH_STATUS_MSG = std::string("Morph export error: ") + e.what();
+                }
+            }
+            if (!MORPH_STATUS_MSG.empty())
+            {
+                ImGui::TextWrapped("%s", MORPH_STATUS_MSG.c_str());
+            }
+            ImGui::TreePop();
+        }
+    }
+
+    // 4. Unified Solver Settings (Coarse-to-Fine & Dense)
+    ImGui::Separator();
+    if (ImGui::TreeNodeEx("Solver Settings", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        const int gClosed = solve_mesh_A ? solve_mesh_A->genus() : 0;
+        if (gClosed >= 1)
+        {
+            int solverMode = USE_COARSE_TO_FINE ? 0 : 1;
+            if (ImGui::RadioButton("Coarse-to-Fine (Banded)", &solverMode, 0))
+            {
+                USE_COARSE_TO_FINE = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::RadioButton("Dense", &solverMode, 1))
+            {
+                USE_COARSE_TO_FINE = false;
+                ensureDenseSolverInitialized();
+            }
         }
 
+        ImGui::Text("Initialization Mode:");
+        ImGui::RadioButton("Auto##im", &INIT_MODE, static_cast<int>(InitMode::AUTO));
+        ImGui::SameLine();
+        ImGui::RadioButton("Spectral##im", &INIT_MODE, static_cast<int>(InitMode::SPECTRAL));
+        ImGui::SameLine();
+        ImGui::RadioButton("Procrustes##im", &INIT_MODE, static_cast<int>(InitMode::PROCRUSTES));
+        ImGui::SameLine();
+        ImGui::RadioButton("Closest##im", &INIT_MODE, static_cast<int>(InitMode::CLOSEST));
+
+        if (USE_COARSE_TO_FINE)
+        {
+            int ct = static_cast<int>(COARSE_TARGET_VERTS);
+            if (ImGui::InputInt("Coarse Target V", &ct))
+            {
+                COARSE_TARGET_VERTS = static_cast<size_t>(std::max(200, ct));
+            }
+            ImGui::InputInt("Band Rings (0=auto)", &BAND_RINGS);
+            if (BAND_RINGS < 0) BAND_RINGS = 0;
+            int maxIt = (CLI_MAX_ITERS > 0) ? CLI_MAX_ITERS : 300;
+            if (ImGui::InputInt("Max Iterations", &maxIt))
+            {
+                CLI_MAX_ITERS = std::max(10, maxIt);
+            }
+        }
+        else if (minimalMatcher)
+        {
+            ImGui::InputFloat("Unit Norm Penalty", &EPSCOEF);
+            ImGui::InputInt("Max Iterations", &minimalMatcher->options.maxIterations);
+        }
+
+        if (gClosed >= 1)
+        {
+            ImGui::Text("Base Curvature:");
+            if (ImGui::RadioButton("Arakelov", &POINCARE_BASE_CURVATURE_MODE, static_cast<int>(BaseCurvatureMode::ARAKELOV)))
+            {
+                if (minimalMatcher) refreshSolver();
+            }
+            ImGui::SameLine();
+            if (ImGui::RadioButton("Area", &POINCARE_BASE_CURVATURE_MODE, static_cast<int>(BaseCurvatureMode::AREA)))
+            {
+                if (minimalMatcher) refreshSolver();
+            }
+            if (ImGui::Checkbox("Optimize Flat Holonomy (4g)", &OPTIMIZE_FLAT_HOLONOMY) && minimalMatcher)
+            {
+                minimalMatcher->options.optimizeFlatHolonomy = OPTIMIZE_FLAT_HOLONOMY;
+            }
+            if (ImGui::Button("Save Phi"))
+            {
+                std::string err;
+                if (USE_COARSE_TO_FINE && HAVE_C2F_RESULT && LAST_C2F_RESULT.finePhi.size() > 0)
+                {
+                    PHI_STATUS_MSG = savePhiFile(PHI_OUTPUT_PATH, LAST_C2F_RESULT.finePhi, err)
+                                         ? ("Saved Phi to " + PHI_OUTPUT_PATH)
+                                         : err;
+                }
+                else if (minimalMatcher && minimalMatcher->poincare().isBuilt())
+                {
+                    PHI_STATUS_MSG = savePhiFile(PHI_OUTPUT_PATH, minimalMatcher->poincare().homologyMap(), err)
+                                         ? ("Saved Phi to " + PHI_OUTPUT_PATH)
+                                         : err;
+                }
+                else
+                {
+                    PHI_STATUS_MSG = "Compute correspondence first before saving Phi.";
+                }
+            }
+        }
+        else if (minimalMatcher)
+        {
+            ImGui::InputInt("Curvature Smoothing Iterations", &minimalMatcher->options.smoothingIterations);
+            if (ImGui::RadioButton("Spin Bundle", &BUNDLE_MODE, BundleType::SPIN)) refreshSolver();
+            ImGui::SameLine();
+            if (ImGui::RadioButton("Skyscraper Bundle", &BUNDLE_MODE, BundleType::SKYSCRAPER)) refreshSolver();
+        }
         ImGui::TreePop();
     }
 
+    // 5. Unified Point + Curve Landmarks & Slicer I/O
     ImGui::Separator();
-    ImGui::Text("Solve options");
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::InputFloat("Unit Norm Penalty", &EPSCOEF);
-    ImGui::InputInt("Max Iterations", &minimalMatcher->options.maxIterations);
-    ImGui::InputInt("Curvature Smoothing Iterations", &minimalMatcher->options.smoothingIterations);
-
-    if (ImGui::RadioButton("Spin Bundle", &BUNDLE_MODE, BundleType::SPIN))
-    {
-        refreshSolver();
-    }
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Skyscraper Bundle", &BUNDLE_MODE, BundleType::SKYSCRAPER))
-    {
-        refreshSolver();
-    }
-    if (ImGui::RadioButton("FEM Laplacian", &LAPLACIAN_DISCRETIZATION_MODE, DiscretizationType::FEM))
-    {
-        refreshSolver();
-    }
-    ImGui::SameLine();
-    if (ImGui::RadioButton("DEC Laplacian", &LAPLACIAN_DISCRETIZATION_MODE, DiscretizationType::DEC))
-    {
-        refreshSolver();
-    }
-    if (ImGui::RadioButton("FEM Mass", &MASS_DISCRETIZATION_MODE, DiscretizationType::FEM))
-    {
-        refreshSolver();
-    }
-    ImGui::SameLine();
-    if (ImGui::RadioButton("DEC Mass", &MASS_DISCRETIZATION_MODE, DiscretizationType::DEC))
-    {
-        refreshSolver();
-    }
-
-    if (ImGui::RadioButton("K (A)", &CURVATURE_FORM_A, CurvatureType::GAUSSIAN))
-    {
-        refreshSolver();
-    }
-    ImGui::SameLine();
-    if (ImGui::RadioButton("dA (A)", &CURVATURE_FORM_A, CurvatureType::AREA))
-    {
-        refreshSolver();
-    }
-    if (ImGui::RadioButton("K (B)", &CURVATURE_FORM_B, CurvatureType::GAUSSIAN))
-    {
-        refreshSolver();
-    }
-    ImGui::SameLine();
-    if (ImGui::RadioButton("dA (B)", &CURVATURE_FORM_B, CurvatureType::AREA))
-    {
-        refreshSolver();
-    }
-
-    if (ImGui::InputFloat("Double Well Coefficient", &DOUBLE_WELL_COEF))
-    {
-        minimalMatcher->options.doubleWellCoeff = DOUBLE_WELL_COEF;
-    }
-
-    ImGui::Text("Double Well Discretization");
-    ImGui::SameLine();
-    ImGui::RadioButton("Vertex", &DOUBLE_WELL_MODE, DoubleWellDiscretizationType::VERTEX);
-    ImGui::SameLine();
-    ImGui::RadioButton("Edge", &DOUBLE_WELL_MODE, DoubleWellDiscretizationType::EDGE);
-
-    ImGui::Separator();
-    if (ImGui::TreeNode("Landmarks"))
+    if (ImGui::TreeNode("Landmarks (Point, Curve & Slicer I/O)"))
     {
         landmarksMenu();
-
         ImGui::Checkbox("Singularity Pinning", &useSingularityPinning);
-        ImGui::SameLine();
-        if (ImGui::Button("Setup Landmarks"))
+        if (!USE_COARSE_TO_FINE && minimalMatcher)
         {
-            if (!useSingularityPinning)
-                minimalMatcher->setLandmarks({});
-            else
-                minimalMatcher->setLandmarks(landmarks);
-        }
-
-        if (ImGui::Button("Save Landmarks"))
-        {
-            std::string landmarks_filename = OUTPUT_DIR + +"/" + MESHNAME_A + ".landmarks";
-            std::ofstream outStream(landmarks_filename);
-            if (!outStream) throw std::runtime_error("couldn't open output file " + landmarks_filename);
-            for (Landmark& l : landmarks)
+            ImGui::SameLine();
+            if (ImGui::Button("Apply to Dense Solver"))
             {
-                for (auto& p_A : l.pt_A)
-                    outStream << p_A.vertex.getIndex() << " ";
-                outStream << std::endl;
-                for (auto& p_B : l.pt_B)
-                    outStream << p_B.vertex.getIndex() << " ";
-                outStream << std::endl;
+                applyLandmarksToDenseSolver(useSingularityPinning);
             }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Load Landmarks"))
-        {
-            if (loadLandmarks())
-                updateLandmarkViz();
         }
         ImGui::TreePop();
     }
 
+    // 6. Visualization options
     ImGui::Separator();
-
-    if (ImGui::TreeNode("Experiments"))
-    {
-        if (ImGui::Button("Optimal Epsilon Test"))
-        {
-            int maxIterations = minimalMatcher->options.maxIterations;
-            minimalMatcher->options.maxIterations = 100;
-
-            std::string epsilon_test_filename = OUTPUT_DIR + +"/" + MESHNAME_A + "_" + MESHNAME_B + ".epsTest";
-            std::ofstream outStream(epsilon_test_filename);
-            if (!outStream) throw std::runtime_error("couldn't open output file " + epsilon_test_filename);
-
-            int maxEpsIters = 100;
-            float minEpsCoefficient = 10;
-            float maxEpsCoefficient = 200;
-            float epsCoefficient = 1;
-            for (size_t i = 0; i < maxEpsIters; i++)
-            {
-                epsCoefficient = minEpsCoefficient + (maxEpsCoefficient - minEpsCoefficient) * ((float)i) / ((float)(
-                    maxEpsIters - 1));
-                // minimalMatcher->currentSection = minimalMatcher->initializationSection;
-                minimalMatcher->optimize(epsCoefficient);
-                auto [intrinsic_pos_A, intrinsic_pos_B] = minimalMatcher->extractCorrespondence();
-
-                embedding_A = VertexData<Vector3>(*mesh_A);
-                for (Vertex v_A : mesh_A->vertices())
-                {
-                    SurfacePoint pos = intrinsic_pos_A[v_A];
-                    SurfacePoint pos_extrinsic = intrinsic_geometry_B->equivalentPointOnInput(pos);
-                    embedding_A[v_A] = pos_extrinsic.interpolate(extrinsic_geometry_B->vertexPositions);
-                }
-
-                embedding_B = VertexData<Vector3>(*mesh_B);
-                for (Vertex v_B : mesh_B->vertices())
-                {
-                    SurfacePoint pos = intrinsic_pos_B[v_B];
-                    SurfacePoint pos_extrinsic = intrinsic_geometry_A->equivalentPointOnInput(pos);
-                    embedding_B[v_B] = pos_extrinsic.interpolate(extrinsic_geometry_A->vertexPositions);
-                }
-
-                double distortion = symmetricDirichletEnergy(embedding_A, embedding_B);
-                outStream << epsCoefficient << ", " << distortion << std::endl;
-            }
-            outStream.close();
-            minimalMatcher->options.maxIterations = maxIterations;
-        }
-
-        ImGui::TreePop();
-    }
-
-    ImGui::Separator();
-    ImGui::Text("Visualization options");
-    ImGui::Separator();
-
     if (ImGui::Checkbox("Make Embeddings Disjoint", &ensureTargetMeshDisjoint))
     {
         updateTargetMeshVisualization();
         updateLandmarkViz();
     }
-
-    if (ImGui::Button("Visualize Slice"))
+    if (!USE_COARSE_TO_FINE && minimalMatcher && ImGui::Button("Visualize Slice"))
     {
         long long int pickVert_A = psMesh_A->selectVertex();
         long long int pickVert_B = psMesh_B->selectVertex();
+        if (pickVert_A >= 0 && pickVert_B >= 0)
+        {
+            visualizeSlice(mesh_A->vertex(static_cast<size_t>(pickVert_A)),
+                           mesh_B->vertex(static_cast<size_t>(pickVert_B)));
+        }
+    }
+}
 
-        visualizeSlice(mesh_A->vertex(pickVert_A), mesh_B->vertex(pickVert_B));
+void drawCohortAtlasTab()
+{
+    ImGui::Text("Cohort Directory or Manifest:");
+    ImGui::InputText("##cohortDir", ATLAS_COHORT_PATH_BUF, sizeof(ATLAS_COHORT_PATH_BUF));
+    ImGui::Checkbox("Keep Largest Component (strip islands)", &ATLAS_KEEP_LARGEST);
+    if (ImGui::Button("Load Cohort & Run Pre-Flight"))
+    {
+        loadCohortForGui(ATLAS_COHORT_PATH_BUF);
+    }
+
+    // Topology Pre-Flight Table
+    if (HAVE_ATLAS_PREFLIGHT)
+    {
+        const ImVec4 col = atlasPreflight.compatible ? ImVec4(0.2f, 0.85f, 0.3f, 1.0f)
+                                                     : ImVec4(0.95f, 0.28f, 0.25f, 1.0f);
+        ImGui::TextColored(col, "Pre-Flight: %s (%zu subjects, expected g=%d, b=%zu)",
+                           atlasPreflight.compatible ? "PASS" : "MISMATCH",
+                           atlasPreflight.reports.size(),
+                           atlasPreflight.expectedGenus,
+                           atlasPreflight.expectedBoundaryLoops);
+
+        if (ImGui::BeginTable("CohortTopoTable", 8,
+                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+        {
+            ImGui::TableSetupColumn("Subject");
+            ImGui::TableSetupColumn("V");
+            ImGui::TableSetupColumn("F");
+            ImGui::TableSetupColumn("C");
+            ImGui::TableSetupColumn("g");
+            ImGui::TableSetupColumn("b");
+            ImGui::TableSetupColumn("Landmarks");
+            ImGui::TableSetupColumn("Status");
+            ImGui::TableHeadersRow();
+
+            for (size_t i = 0; i < atlasPreflight.reports.size(); ++i)
+            {
+                const auto& r = atlasPreflight.reports[i];
+                const bool isBad = std::find(atlasPreflight.mismatchedIndices.begin(),
+                                             atlasPreflight.mismatchedIndices.end(), i) !=
+                                   atlasPreflight.mismatchedIndices.end();
+                const std::string lmLabel = (i < atlasEntries.size() && !atlasEntries[i].landmarkPath.empty())
+                                                ? std::filesystem::path(atlasEntries[i].landmarkPath).filename().string()
+                                                : "-";
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(r.label.c_str());
+                ImGui::TableNextColumn();
+                ImGui::Text("%zu", r.nVertices);
+                ImGui::TableNextColumn();
+                ImGui::Text("%zu", r.nFaces);
+                ImGui::TableNextColumn();
+                ImGui::Text("%zu", r.nComponents);
+                ImGui::TableNextColumn();
+                ImGui::Text("%d", r.genus);
+                ImGui::TableNextColumn();
+                ImGui::Text("%zu", r.nBoundaryLoops);
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(lmLabel.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextColored(isBad ? ImVec4(0.95f, 0.28f, 0.25f, 1.0f) : ImVec4(0.2f, 0.85f, 0.3f, 1.0f),
+                                   "%s", isBad ? "DIFF" : "OK");
+            }
+            ImGui::EndTable();
+        }
+
+        if (!atlasPreflight.compatible && !atlasPreflight.mismatchedIndices.empty() &&
+            ImGui::Button("Highlight First Mismatched Subject & Loops"))
+        {
+            const size_t idx = atlasPreflight.mismatchedIndices.front();
+            if (idx < atlasLoadedMeshes.size() && atlasLoadedMeshes[idx])
+            {
+                polyscope::registerSurfaceMesh("Mismatched Subject: " + atlasPreflight.reports[idx].label,
+                                               atlasLoadedGeoms[idx]->vertexPositions,
+                                               atlasLoadedMeshes[idx]->getFaceVertexList());
+                highlightMeshShortestLoops(*atlasLoadedMeshes[idx], *atlasLoadedGeoms[idx],
+                                           atlasPreflight.reports[idx], "Mismatched Subject Loops", Vector3{0, 0, 0});
+            }
+        }
+    }
+
+    ImGui::Separator();
+    ImGui::Text("Atlas & GPA Settings:");
+    ImGui::SliderInt("Outer Iterations", &ATLAS_OUTER_ITERS, 1, 5);
+    ImGui::RadioButton("Shape Space (scale-norm)", &ATLAS_SPACE_MODE, 0);
+    ImGui::SameLine();
+    ImGui::RadioButton("Form Space (rigid mm)", &ATLAS_SPACE_MODE, 1);
+
+    ImGui::Text("Init Mode:");
+    ImGui::RadioButton("Auto##aim", &ATLAS_INIT_MODE, static_cast<int>(InitMode::AUTO));
+    ImGui::SameLine();
+    ImGui::RadioButton("Spectral##aim", &ATLAS_INIT_MODE, static_cast<int>(InitMode::SPECTRAL));
+    ImGui::SameLine();
+    ImGui::RadioButton("Procrustes##aim", &ATLAS_INIT_MODE, static_cast<int>(InitMode::PROCRUSTES));
+
+    ImGui::InputText("Output Dir##aout", ATLAS_OUTPUT_DIR_BUF, sizeof(ATLAS_OUTPUT_DIR_BUF));
+
+    if (ImGui::Button("Build Atlas & SSM"))
+    {
+        try
+        {
+            if (!HAVE_ATLAS_PREFLIGHT)
+            {
+                loadCohortForGui(ATLAS_COHORT_PATH_BUF);
+            }
+            if (HAVE_ATLAS_PREFLIGHT && atlasPreflight.compatible && atlasLoadedMeshes.size() >= 2)
+            {
+                CohortAtlasOptions aOpts;
+                aOpts.outerIterations = ATLAS_OUTER_ITERS;
+                aOpts.shapeSpace = (ATLAS_SPACE_MODE == 0);
+                aOpts.keepLargestComponent = ATLAS_KEEP_LARGEST;
+                aOpts.initMode = static_cast<InitMode>(ATLAS_INIT_MODE);
+                aOpts.targetCoarseVertices = COARSE_TARGET_VERTS;
+                aOpts.bandRings = BAND_RINGS;
+                aOpts.exportPcaModes = ATLAS_PCA_EXPORT_MODES;
+                aOpts.numThreads = CLI_NUM_THREADS;
+                aOpts.verbose = VERBOSE;
+
+                // Use runCohortAtlas(atlasEntries, aOpts) so any discovered sidecar landmarks
+                // (.mrk.json / .fcsv / .pinned) are paired and passed into registration cleanly!
+                ATLAS_RESULT = runCohortAtlas(atlasEntries, aOpts);
+                if (ATLAS_RESULT.success)
+                {
+                    activeAtlasTemplateMesh = ATLAS_RESULT.templateMesh.get();
+                    activeAtlasTemplateGeom = ATLAS_RESULT.templateGeom.get();
+                    activeShapeModel = ATLAS_RESULT.shapeModel;
+                    HAVE_ATLAS_MODEL = true;
+                    registerAtlasInPolyscope();
+                    ATLAS_STATUS_MSG = "Atlas built (" + std::to_string(ATLAS_RESULT.completedOuterIterations) +
+                                       " iters, " + std::to_string(activeShapeModel.nModes) + " PCA modes, " +
+                                       std::to_string(static_cast<int>(ATLAS_RESULT.totalMs)) + " ms).";
+                }
+                else
+                {
+                    ATLAS_STATUS_MSG = "Atlas build failed: " + ATLAS_RESULT.errorMessage;
+                }
+            }
+        }
+        catch (const std::exception& e)
+        {
+            ATLAS_STATUS_MSG = std::string("Atlas error: ") + e.what();
+        }
+    }
+
+    ImGui::Separator();
+    ImGui::InputText("Saved Atlas Dir##aload", ATLAS_LOAD_DIR_BUF, sizeof(ATLAS_LOAD_DIR_BUF));
+    if (ImGui::Button("Load Saved Atlas"))
+    {
+        try
+        {
+            const std::string dir = ATLAS_LOAD_DIR_BUF;
+            const std::string tplPath = (std::filesystem::path(dir) / "atlas_template.vtk").string();
+            std::tie(loadedAtlasTemplateMesh, loadedAtlasTemplateGeom) = readManifoldSurfaceMeshAuto(tplPath);
+            activeShapeModel = loadShapeModel(dir);
+            activeAtlasTemplateMesh = loadedAtlasTemplateMesh.get();
+            activeAtlasTemplateGeom = loadedAtlasTemplateGeom.get();
+            HAVE_ATLAS_MODEL = true;
+            registerAtlasInPolyscope();
+            ATLAS_STATUS_MSG = "Loaded saved atlas (" + std::to_string(activeShapeModel.nSubjects) +
+                               " subjects, " + std::to_string(activeShapeModel.nModes) + " PCA modes).";
+        }
+        catch (const std::exception& e)
+        {
+            ATLAS_STATUS_MSG = std::string("Load saved atlas error: ") + e.what();
+        }
+    }
+
+    if (!ATLAS_STATUS_MSG.empty())
+    {
+        ImGui::TextWrapped("%s", ATLAS_STATUS_MSG.c_str());
+    }
+
+    // Interactive PCA Mode Explorer
+    if (HAVE_ATLAS_MODEL && activeAtlasTemplateMesh && psAtlasTemplate)
+    {
+        ImGui::Separator();
+        if (ImGui::TreeNodeEx("Interactive PCA Mode Explorer", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::Text("Template V=%zu | Modes=%d | Space=%s",
+                        activeShapeModel.nVertices, activeShapeModel.nModes,
+                        activeShapeModel.shapeSpace ? "Shape" : "Form");
+
+            bool colorChanged = false;
+            colorChanged |= ImGui::RadioButton("Pointwise Variance", &activeAtlasColorMode, 0);
+            ImGui::SameLine();
+            colorChanged |= ImGui::RadioButton("RMS Displacement (mm)", &activeAtlasColorMode, 1);
+            if (colorChanged && activeShapeModel.pointwiseVariance.size() == activeAtlasTemplateMesh->nVertices())
+            {
+                auto qVar = psAtlasTemplate->addVertexScalarQuantity("Pointwise Variance", activeShapeModel.pointwiseVariance);
+                auto qRms = psAtlasTemplate->addVertexScalarQuantity("RMS Displacement (mm)", activeShapeModel.pointwiseRmsDisp);
+                qVar->setEnabled(activeAtlasColorMode == 0);
+                qRms->setEnabled(activeAtlasColorMode == 1);
+            }
+
+            bool sliderChanged = false;
+            for (size_t k = 0; k < pcaSliderSigmas.size(); ++k)
+            {
+                char lbl[128];
+                const double pct = (static_cast<Eigen::Index>(k) < activeShapeModel.explainedRatio.size())
+                                       ? (100.0 * activeShapeModel.explainedRatio(static_cast<Eigen::Index>(k)))
+                                       : 0.0;
+                std::snprintf(lbl, sizeof(lbl), "Mode %zu (%.1f%%)##pca", k + 1, pct);
+                sliderChanged |= ImGui::SliderFloat(lbl, &pcaSliderSigmas[k], -3.0f, 3.0f, "%.2f sd");
+            }
+            if (sliderChanged)
+            {
+                updateAtlasPCAMesh();
+            }
+            if (ImGui::Button("Reset to Mean"))
+            {
+                std::fill(pcaSliderSigmas.begin(), pcaSliderSigmas.end(), 0.0f);
+                updateAtlasPCAMesh();
+            }
+
+            // Subject Browser & Mean <-> Subject Morph
+            if (ATLAS_RESULT.success && !ATLAS_RESULT.resampledAlignedShapes.empty())
+            {
+                ImGui::Separator();
+                const int nSub = static_cast<int>(ATLAS_RESULT.subjectNames.size());
+                selectedAtlasSubject = std::clamp(selectedAtlasSubject, 0, nSub - 1);
+                if (ImGui::BeginCombo("Browse Subject", ATLAS_RESULT.subjectNames[static_cast<size_t>(selectedAtlasSubject)].c_str()))
+                {
+                    for (int i = 0; i < nSub; ++i)
+                    {
+                        const bool isSel = (i == selectedAtlasSubject);
+                        if (ImGui::Selectable(ATLAS_RESULT.subjectNames[static_cast<size_t>(i)].c_str(), isSel))
+                        {
+                            selectedAtlasSubject = i;
+                            atlasSubjectMorpherIdx = -1;
+                            refreshAtlasSubjectOverlay();
+                            if (subjectMorphT > 0.0f)
+                            {
+                                atlasSubjectMorpher.initialize(
+                                    *activeAtlasTemplateMesh,
+                                    activeShapeModel.meanShape,
+                                    ATLAS_RESULT.resampledAlignedShapes[static_cast<size_t>(selectedAtlasSubject)],
+                                    false, false);
+                                atlasSubjectMorpherIdx = selectedAtlasSubject;
+                                const Eigen::MatrixXd Xt = atlasSubjectMorpher.evaluate(
+                                    static_cast<double>(subjectMorphT), MorphMode::LINEAR);
+                                psAtlasTemplate->updateVertexPositions(
+                                    matrixToPositions(*activeAtlasTemplateMesh, Xt));
+                            }
+                        }
+                        if (isSel) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
+                }
+
+                if (ImGui::Checkbox("Overlay Selected Subject", &overlaySelectedSubject))
+                {
+                    refreshAtlasSubjectOverlay();
+                }
+
+                if (ImGui::SliderFloat("Morph Mean <-> Subject", &subjectMorphT, 0.0f, 1.0f, "%.2f"))
+                {
+                    if (atlasSubjectMorpherIdx != selectedAtlasSubject)
+                    {
+                        atlasSubjectMorpher.initialize(
+                            *activeAtlasTemplateMesh,
+                            activeShapeModel.meanShape,
+                            ATLAS_RESULT.resampledAlignedShapes[static_cast<size_t>(selectedAtlasSubject)],
+                            false, false);
+                        atlasSubjectMorpherIdx = selectedAtlasSubject;
+                    }
+                    const Eigen::MatrixXd Xt = atlasSubjectMorpher.evaluate(static_cast<double>(subjectMorphT), MorphMode::LINEAR);
+                    psAtlasTemplate->updateVertexPositions(matrixToPositions(*activeAtlasTemplateMesh, Xt));
+                }
+            }
+
+            // Out-of-Sample Projection
+            ImGui::Separator();
+            ImGui::Text("Out-of-Sample Projection:");
+            ImGui::InputText("Subject Mesh##proj", PROJ_SUBJECT_PATH_BUF, sizeof(PROJ_SUBJECT_PATH_BUF));
+            if (ImGui::Button("Project New Subject"))
+            {
+                try
+                {
+                    auto [sm, sg] = readManifoldSurfaceMeshAuto(PROJ_SUBJECT_PATH_BUF);
+                    if (ATLAS_KEEP_LARGEST && sm->nConnectedComponents() > 1)
+                    {
+                        keepLargestConnectedComponent(sm, sg);
+                    }
+                    CohortAtlasOptions pOpts;
+                    pOpts.shapeSpace = activeShapeModel.shapeSpace;
+                    pOpts.initMode = static_cast<InitMode>(ATLAS_INIT_MODE);
+                    pOpts.targetCoarseVertices = COARSE_TARGET_VERTS;
+                    pOpts.numThreads = CLI_NUM_THREADS;
+                    pOpts.verbose = VERBOSE;
+
+                    const std::string sName = std::filesystem::path(PROJ_SUBJECT_PATH_BUF).stem().string();
+                    auto projRes = projectSubjectOntoAtlasInMemory(
+                        *activeAtlasTemplateMesh, *activeAtlasTemplateGeom, activeShapeModel,
+                        *sm, *sg, sName, {}, pOpts);
+
+                    if (projRes.success)
+                    {
+                        VertexData<Vector3> alignedPos = matrixToPositions(*activeAtlasTemplateMesh, projRes.projection.alignedShape);
+                        polyscope::removeSurfaceMesh("Projected Subject", false);
+                        psAtlasProjected = polyscope::registerSurfaceMesh(
+                            "Projected Subject", alignedPos, activeAtlasTemplateMesh->getFaceVertexList());
+                        auto qRes = psAtlasProjected->addVertexScalarQuantity("Residual Anomaly (mm)", projRes.projection.residualMag);
+                        qRes->setEnabled(true);
+
+                        std::ostringstream oss;
+                        oss << std::fixed << std::setprecision(2)
+                            << "Projected '" << sName << "': meanRes=" << projRes.projection.meanResidualMM
+                            << "mm, med=" << projRes.projection.medianResidualMM
+                            << "mm, max=" << projRes.projection.maxResidualMM
+                            << "mm, mahal=" << projRes.projection.mahalanobisDist;
+                        PROJECTION_STATUS_MSG = oss.str();
+                    }
+                    else
+                    {
+                        PROJECTION_STATUS_MSG = "Projection failed: " + projRes.errorMessage;
+                    }
+                }
+                catch (const std::exception& e)
+                {
+                    PROJECTION_STATUS_MSG = std::string("Projection error: ") + e.what();
+                }
+            }
+            if (!PROJECTION_STATUS_MSG.empty())
+            {
+                ImGui::TextWrapped("%s", PROJECTION_STATUS_MSG.c_str());
+            }
+
+            // One-click Slicer Bundle Export
+            if (ATLAS_RESULT.success)
+            {
+                ImGui::Separator();
+                if (ImGui::Button("Export Full Slicer Atlas Bundle"))
+                {
+                    CohortAtlasOptions eOpts;
+                    eOpts.exportPcaModes = ATLAS_PCA_EXPORT_MODES;
+                    if (exportCohortAtlasBundle(ATLAS_RESULT, ATLAS_OUTPUT_DIR_BUF, eOpts))
+                    {
+                        ATLAS_STATUS_MSG = std::string("Exported Slicer atlas bundle to ") + ATLAS_OUTPUT_DIR_BUF;
+                    }
+                    else
+                    {
+                        ATLAS_STATUS_MSG = "Failed to export atlas bundle.";
+                    }
+                }
+            }
+            ImGui::TreePop();
+        }
+    }
+}
+
+void callback()
+{
+    if (ImGui::BeginTabBar("MainModeTabs"))
+    {
+        ImGuiTabItemFlags pairFlags = (!LAUNCH_ATLAS_TAB) ? ImGuiTabItemFlags_SetSelected : 0;
+        ImGuiTabItemFlags atlasFlags = (LAUNCH_ATLAS_TAB) ? ImGuiTabItemFlags_SetSelected : 0;
+        static bool appliedInitialTab = false;
+        if (appliedInitialTab)
+        {
+            pairFlags = 0;
+            atlasFlags = 0;
+        }
+        appliedInitialTab = true;
+
+        if (ImGui::BeginTabItem("Pairwise Matching", nullptr, pairFlags))
+        {
+            drawPairwiseTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Cohort Atlas & SSM", nullptr, atlasFlags))
+        {
+            drawCohortAtlasTab();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
     }
 }
 
@@ -963,6 +2972,34 @@ int main(int argc, char** argv)
     args::Group group(parser);
     args::Flag verbose(group, "verbose", "Verbose output", {"V", "verbose"});
     args::Flag headless(group, "headless", "Don't use the GUI.", {"l", "headless"});
+    args::ValueFlag<double> epsFlag(group, "float", "Override EPSCOEF unit norm penalty.", {"eps"});
+    args::ValueFlag<std::string> epsScheduleFlag(group, "csv", "Comma-separated EPSCOEF schedule (e.g. 20,50).", {"eps-schedule"});
+    args::ValueFlag<int> maxItersFlag(group, "int", "Maximum L-BFGS iterations per solve.", {"max-iters"});
+    args::ValueFlag<std::string> baseCurvFlag(group, "mode", "Poincare base curvature mode: arakelov or area.", {"base-curvature"});
+    args::ValueFlag<std::string> initModeFlag(group, "mode", "Initialization mode: auto, spectral, procrustes, or closest.", {"init-mode"});
+    args::Flag noFlatHolonomyFlag(group, "no-flat-holonomy", "Disable 4g flat-holonomy optimization for g >= 1.", {"no-flat-holonomy"});
+    args::ValueFlag<std::string> phiFlag(group, "path", "Path to 2g x 2g integer homology map (.phi) file.", {"phi"});
+    args::ValueFlag<std::string> metricsJsonFlag(group, "path", "Write correspondence metrics summary JSON to path.", {"metrics-json"});
+    args::ValueFlag<int> threadsFlag(group, "int", "Number of worker threads (0 = hardware concurrency, 1 = single-threaded).", {"threads"});
+    args::Flag coarseToFineFlag(group, "coarse-to-fine", "Enable coarse-to-fine multiresolution + sparse banded k-ring solver.", {"coarse-to-fine"});
+    args::Flag denseFlag(group, "dense", "Force dense O(|V_A||V_B|) solver even for large meshes.", {"dense"});
+    args::ValueFlag<int> coarseTargetFlag(group, "int", "Target coarse vertex count for coarse-to-fine mode (default: 1600).", {"coarse-target"});
+    args::ValueFlag<int> bandRingsFlag(group, "int", "Fine k-ring topological band radius (0 = automatic).", {"band-rings"});
+
+    // Phase 3 Pairwise, Cohort Atlas / SSM, Morphing & Projection flags
+    args::ValueFlag<std::string> landmarksAFlag(group, "path", "Source landmarks file (.pinned, .mrk.json, or .fcsv).", {"landmarks-a"});
+    args::ValueFlag<std::string> landmarksBFlag(group, "path", "Target landmarks file (.pinned, .mrk.json, or .fcsv).", {"landmarks-b"});
+    args::Flag keepLargestFlag(group, "keep-largest-component", "Drop detached island components before matching/atlas.", {"keep-largest-component"});
+    args::ValueFlag<int> exportMorphFlag(group, "N", "Export N-frame pairwise morph sequence (.vtk) with POINT_DATA.", {"export-morph"});
+    args::ValueFlag<std::string> morphModeFlag(group, "mode", "Morph interpolation mode: linear or arap (default: linear).", {"morph-mode"});
+    args::ValueFlag<std::string> outputDirFlag(group, "dir", "Output directory for exports, atlas bundle, or projection.", {"output"});
+    args::ValueFlag<std::string> atlasFlag(group, "dir_or_manifest", "Run Cohort Atlas & SSM/PCA on a directory or manifest.", {"atlas"});
+    args::ValueFlag<int> atlasItersFlag(group, "M", "Outer Fréchet mean iterations for --atlas (default: 2).", {"atlas-iters"});
+    args::Flag formSpaceFlag(group, "form-space", "Use Form Space (rigid-only GPA, preserving physical mm size).", {"form-space"});
+    args::ValueFlag<std::string> templateFlag(group, "path_or_idx", "Initial template path, name, or index for --atlas.", {"template"});
+    args::ValueFlag<int> pcaModesFlag(group, "K", "Number of PCA modes to export as +/-2sd .vtk (default: 5).", {"pca-modes"});
+    args::ValueFlag<std::string> projectSubjectFlag(group, "mesh_path", "Out-of-sample subject mesh to project onto saved atlas.", {"project-subject"});
+    args::ValueFlag<std::string> atlasModelFlag(group, "atlas_dir", "Saved atlas directory containing atlas_template.vtk & ssm_modes.bin.", {"atlas-model"});
 
     // Parse args
     try
@@ -980,12 +3017,299 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    if (!directory)
+    HEADLESS = headless;
+    VERBOSE = verbose;
+    KEEP_LARGEST_COMPONENT = keepLargestFlag;
+    ATLAS_KEEP_LARGEST = keepLargestFlag;
+
+    // Parse common optional CLI flags before dispatching by mode
+    if (epsFlag)
     {
-        std::cerr << "Please specify a working directory as an argument." << std::endl;
-        return EXIT_FAILURE;
+        const double val = args::get(epsFlag);
+        if (!std::isfinite(val) || val <= 0.0)
+        {
+            std::cerr << "Invalid --eps value: must be positive." << std::endl;
+            return EXIT_FAILURE;
+        }
+        EPSCOEF = static_cast<float>(val);
+        EPS_OVERRIDDEN = true;
     }
 
+    if (epsScheduleFlag)
+    {
+        EPS_SCHEDULE.clear();
+        std::stringstream ss(args::get(epsScheduleFlag));
+        std::string item;
+        while (std::getline(ss, item, ','))
+        {
+            if (item.empty()) continue;
+            try
+            {
+                double val = std::stod(item);
+                if (!std::isfinite(val) || val <= 0.0)
+                {
+                    std::cerr << "Invalid --eps-schedule entry: " << item << std::endl;
+                    return EXIT_FAILURE;
+                }
+                EPS_SCHEDULE.push_back(val);
+            }
+            catch (...)
+            {
+                std::cerr << "Could not parse --eps-schedule entry: " << item << std::endl;
+                return EXIT_FAILURE;
+            }
+        }
+        if (EPS_SCHEDULE.empty())
+        {
+            std::cerr << "--eps-schedule must contain at least one positive number." << std::endl;
+            return EXIT_FAILURE;
+        }
+        EPSCOEF = static_cast<float>(EPS_SCHEDULE.back());
+        EPS_OVERRIDDEN = true;
+    }
+
+    if (baseCurvFlag)
+    {
+        std::string modeStr = args::get(baseCurvFlag);
+        std::transform(modeStr.begin(), modeStr.end(), modeStr.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (modeStr == "arakelov")
+            POINCARE_BASE_CURVATURE_MODE = static_cast<int>(BaseCurvatureMode::ARAKELOV);
+        else if (modeStr == "area")
+            POINCARE_BASE_CURVATURE_MODE = static_cast<int>(BaseCurvatureMode::AREA);
+        else
+        {
+            std::cerr << "Invalid --base-curvature '" << args::get(baseCurvFlag)
+                      << "': expected 'arakelov' or 'area'." << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
+
+    if (initModeFlag)
+    {
+        INIT_MODE_EXPLICIT = true;
+        std::string modeStr = args::get(initModeFlag);
+        std::transform(modeStr.begin(), modeStr.end(), modeStr.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (modeStr == "auto")
+            INIT_MODE = static_cast<int>(InitMode::AUTO);
+        else if (modeStr == "closest")
+            INIT_MODE = static_cast<int>(InitMode::CLOSEST);
+        else if (modeStr == "spectral")
+            INIT_MODE = static_cast<int>(InitMode::SPECTRAL);
+        else if (modeStr == "procrustes")
+            INIT_MODE = static_cast<int>(InitMode::PROCRUSTES);
+        else
+        {
+            std::cerr << "Invalid --init-mode '" << args::get(initModeFlag)
+                      << "': expected 'auto', 'closest', 'spectral', or 'procrustes'." << std::endl;
+            return EXIT_FAILURE;
+        }
+        ATLAS_INIT_MODE = INIT_MODE;
+    }
+
+    if (morphModeFlag)
+    {
+        std::string mStr = args::get(morphModeFlag);
+        std::transform(mStr.begin(), mStr.end(), mStr.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (mStr == "linear") MORPH_MODE = static_cast<int>(MorphMode::LINEAR);
+        else if (mStr == "arap") MORPH_MODE = static_cast<int>(MorphMode::ARAP);
+        else
+        {
+            std::cerr << "Invalid --morph-mode '" << args::get(morphModeFlag)
+                      << "': expected 'linear' or 'arap'." << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
+
+    if (exportMorphFlag)
+    {
+        EXPORT_MORPH_FRAMES = args::get(exportMorphFlag);
+        if (EXPORT_MORPH_FRAMES < 2)
+        {
+            std::cerr << "Invalid --export-morph: must be >= 2." << std::endl;
+            return EXIT_FAILURE;
+        }
+        GUI_MORPH_EXPORT_FRAMES = EXPORT_MORPH_FRAMES;
+    }
+
+    if (noFlatHolonomyFlag)
+    {
+        OPTIMIZE_FLAT_HOLONOMY = false;
+        INIT_FLAT_HOLONOMY_FROM_MAP = false;
+    }
+
+    if (metricsJsonFlag) METRICS_JSON_PATH = args::get(metricsJsonFlag);
+
+    if (coarseToFineFlag && denseFlag)
+    {
+        std::cerr << "Error: --coarse-to-fine and --dense are mutually exclusive." << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (coarseTargetFlag)
+    {
+        const int ct = args::get(coarseTargetFlag);
+        if (ct <= 0) { std::cerr << "Invalid --coarse-target: must be positive." << std::endl; return EXIT_FAILURE; }
+        COARSE_TARGET_VERTS = static_cast<size_t>(ct);
+    }
+    if (bandRingsFlag)
+    {
+        const int br = args::get(bandRingsFlag);
+        if (br < 0) { std::cerr << "Invalid --band-rings: must be >= 0." << std::endl; return EXIT_FAILURE; }
+        BAND_RINGS = br;
+    }
+    if (maxItersFlag)
+    {
+        const int maxIters = args::get(maxItersFlag);
+        if (maxIters <= 0) { std::cerr << "Invalid --max-iters: must be positive." << std::endl; return EXIT_FAILURE; }
+        CLI_MAX_ITERS = maxIters;
+    }
+    if (threadsFlag) CLI_NUM_THREADS = args::get(threadsFlag);
+    if (atlasItersFlag) ATLAS_OUTER_ITERS = std::max(1, args::get(atlasItersFlag));
+    if (formSpaceFlag) ATLAS_SPACE_MODE = 1;
+    if (pcaModesFlag) ATLAS_PCA_EXPORT_MODES = std::max(0, args::get(pcaModesFlag));
+
+    // =========================================================================
+    // MODE A: Out-of-Sample Projection (--project-subject + --atlas-model)
+    // =========================================================================
+    if (projectSubjectFlag)
+    {
+        if (!atlasModelFlag)
+        {
+            std::cerr << "Error: --project-subject requires --atlas-model <atlas_dir>." << std::endl;
+            return EXIT_FAILURE;
+        }
+        const std::string subjPath = args::get(projectSubjectFlag);
+        const std::string atlasDir = args::get(atlasModelFlag);
+        const std::string outDir = outputDirFlag ? args::get(outputDirFlag) : (atlasDir + "/projections");
+
+        CohortAtlasOptions pOpts;
+        pOpts.keepLargestComponent = KEEP_LARGEST_COMPONENT;
+        pOpts.initMode = static_cast<InitMode>(INIT_MODE);
+        pOpts.baseCurvature = static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
+        pOpts.targetCoarseVertices = COARSE_TARGET_VERTS;
+        pOpts.bandRings = BAND_RINGS;
+        pOpts.numThreads = CLI_NUM_THREADS;
+        pOpts.verbose = VERBOSE;
+
+        const std::string tplLm = landmarksAFlag ? args::get(landmarksAFlag) : "";
+        const std::string subLm = landmarksBFlag ? args::get(landmarksBFlag) : "";
+        auto proj = projectNewSubjectOntoAtlas(atlasDir, subjPath, outDir, pOpts, tplLm, subLm);
+        if (!proj.success)
+        {
+            std::cerr << "Projection failed: " << proj.errorMessage << std::endl;
+            return EXIT_FAILURE;
+        }
+        std::cout << "[Projection] Subject='" << proj.subjectName
+                  << "' | meanResidual=" << std::fixed << std::setprecision(3) << proj.projection.meanResidualMM
+                  << "mm, median=" << proj.projection.medianResidualMM
+                  << "mm, p95=" << proj.projection.p95ResidualMM
+                  << "mm, max=" << proj.projection.maxResidualMM
+                  << "mm | mahal=" << proj.projection.mahalanobisDist
+                  << " | t=" << std::setprecision(0) << proj.totalMs << "ms"
+                  << " -> " << outDir << std::endl;
+        return EXIT_SUCCESS;
+    }
+
+    // =========================================================================
+    // MODE B: Multi-Subject Cohort Atlas & SSM (--atlas)
+    // =========================================================================
+    if (atlasFlag)
+    {
+        const std::string cohortSpec = args::get(atlasFlag);
+        const std::string atlasOut = outputDirFlag ? args::get(outputDirFlag) : "atlas_export";
+        std::snprintf(ATLAS_COHORT_PATH_BUF, sizeof(ATLAS_COHORT_PATH_BUF), "%s", cohortSpec.c_str());
+        std::snprintf(ATLAS_OUTPUT_DIR_BUF, sizeof(ATLAS_OUTPUT_DIR_BUF), "%s", atlasOut.c_str());
+        LAUNCH_ATLAS_TAB = true;
+
+        CohortAtlasOptions aOpts;
+        aOpts.outerIterations = ATLAS_OUTER_ITERS;
+        aOpts.shapeSpace = (ATLAS_SPACE_MODE == 0);
+        aOpts.keepLargestComponent = KEEP_LARGEST_COMPONENT;
+        aOpts.initMode = static_cast<InitMode>(ATLAS_INIT_MODE);
+        aOpts.baseCurvature = static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
+        aOpts.targetCoarseVertices = COARSE_TARGET_VERTS;
+        aOpts.bandRings = BAND_RINGS;
+        aOpts.exportPcaModes = ATLAS_PCA_EXPORT_MODES;
+        aOpts.numThreads = CLI_NUM_THREADS;
+        aOpts.verbose = VERBOSE;
+
+        if (templateFlag)
+        {
+            const std::string tSpec = args::get(templateFlag);
+            bool allDigits = !tSpec.empty() && std::all_of(tSpec.begin(), tSpec.end(),
+                                                           [](unsigned char c) { return std::isdigit(c); });
+            if (allDigits) aOpts.templateIndex = std::stoi(tSpec);
+            else aOpts.templatePath = tSpec;
+        }
+
+        if (HEADLESS)
+        {
+            try
+            {
+                auto entries = discoverCohortSubjects(cohortSpec);
+                CohortAtlasResult atlas = runCohortAtlas(entries, aOpts);
+                if (!atlas.success)
+                {
+                    std::cerr << "[CohortAtlas] Failed:\n" << atlas.errorMessage << std::endl;
+                    return EXIT_FAILURE;
+                }
+                if (!exportCohortAtlasBundle(atlas, atlasOut, aOpts))
+                {
+                    std::cerr << "[CohortAtlas] Failed to export atlas bundle to " << atlasOut << std::endl;
+                    return EXIT_FAILURE;
+                }
+                std::cout << "[CohortAtlas] Success: N=" << atlas.subjectNames.size()
+                          << ", g=" << atlas.topologyCheck.expectedGenus
+                          << ", V_T=" << atlas.templateMesh->nVertices()
+                          << ", modes=" << atlas.shapeModel.nModes
+                          << ", iters=" << atlas.completedOuterIterations
+                          << ", total=" << std::fixed << std::setprecision(0) << atlas.totalMs << "ms"
+                          << ", PeakRSS=" << std::setprecision(1) << atlas.peakRssMB << "MB"
+                          << " -> " << atlasOut << std::endl;
+                return EXIT_SUCCESS;
+            }
+            catch (const std::exception& e)
+            {
+                std::cerr << "[CohortAtlas] Error: " << e.what() << std::endl;
+                return EXIT_FAILURE;
+            }
+        }
+        else
+        {
+            // Interactive GUI launched directly into Cohort Atlas & SSM tab
+            loadCohortForGui(cohortSpec);
+            polyscope::init();
+            polyscope::state::userCallback = callback;
+            polyscope::options::groundPlaneMode = polyscope::GroundPlaneMode::ShadowOnly;
+            polyscope::view::setUpDir(polyscope::UpDir::YUp);
+            polyscope::view::setFrontDir(polyscope::FrontDir::ZFront);
+            polyscope::show();
+            return EXIT_SUCCESS;
+        }
+    }
+
+    // =========================================================================
+    // MODE C: Pairwise Correspondence (or empty GUI launch when no args given)
+    // =========================================================================
+    if (!directory && !sourceMeshFilename && !targetMeshFilename && !HEADLESS)
+    {
+        LAUNCH_ATLAS_TAB = true;
+        polyscope::init();
+        polyscope::state::userCallback = callback;
+        polyscope::options::groundPlaneMode = polyscope::GroundPlaneMode::ShadowOnly;
+        polyscope::view::setUpDir(polyscope::UpDir::YUp);
+        polyscope::view::setFrontDir(polyscope::FrontDir::ZFront);
+        polyscope::show();
+        return EXIT_SUCCESS;
+    }
+
+    if (!directory)
+    {
+        std::cerr << "Please specify a working directory as an argument (or use --atlas / --project-subject)." << std::endl;
+        return EXIT_FAILURE;
+    }
     if (!sourceMeshFilename)
     {
         std::cerr << "Please specify a source mesh file as argument." << std::endl;
@@ -997,52 +3321,266 @@ int main(int argc, char** argv)
         return EXIT_FAILURE;
     }
 
-    // Load mesh
+    // Load mesh paths
     INPUT_DIR = args::get(directory);
-    OUTPUT_DIR = INPUT_DIR + "/" + OUTPUT_DIR;
+    OUTPUT_DIR = outputDirFlag ? args::get(outputDirFlag) : (INPUT_DIR + "/" + OUTPUT_DIR);
 
     std::string sourceMeshFilePath = INPUT_DIR + "/" + args::get(sourceMeshFilename);
     std::string targetMeshFilePath = INPUT_DIR + "/" + args::get(targetMeshFilename);
+    std::snprintf(PAIR_MESH_A_PATH_BUF, sizeof(PAIR_MESH_A_PATH_BUF), "%s", sourceMeshFilePath.c_str());
+    std::snprintf(PAIR_MESH_B_PATH_BUF, sizeof(PAIR_MESH_B_PATH_BUF), "%s", targetMeshFilePath.c_str());
 
     MESHNAME_A = polyscope::guessNiceNameFromPath(sourceMeshFilePath);
-    OUTPUT_FILENAME_A = OUTPUT_DIR + "/" + MESHNAME_A + "_mapped.obj";
+    const std::string extOutA = isVTKFilename(sourceMeshFilePath) ? ".vtk" : ".obj";
+    OUTPUT_FILENAME_A = OUTPUT_DIR + "/" + MESHNAME_A + "_mapped" + extOutA;
     MESHNAME_B = polyscope::guessNiceNameFromPath(targetMeshFilePath);
-    OUTPUT_FILENAME_B = OUTPUT_DIR + "/" + MESHNAME_B + "_mapped.obj";
+    const std::string extOutB = isVTKFilename(targetMeshFilePath) ? ".vtk" : ".obj";
+    OUTPUT_FILENAME_B = OUTPUT_DIR + "/" + MESHNAME_B + "_mapped" + extOutB;
 
-    LANDMARKS_FILENAME_A = INPUT_DIR + "/" + MESHNAME_A + LANDMARKS_EXTENSION;
-    LANDMARKS_FILENAME_B = INPUT_DIR + "/" + MESHNAME_B + LANDMARKS_EXTENSION;
+    auto resolveDefaultLandmarkPath = [&](const std::string& meshName) -> std::string {
+        const char* exts[] = {".pinned", ".mrk.json", ".fcsv"};
+        std::error_code ec;
+        for (const char* ext : exts)
+        {
+            const std::string cand = INPUT_DIR + "/" + meshName + ext;
+            if (std::filesystem::exists(cand, ec)) return cand;
+        }
+        return INPUT_DIR + "/" + meshName + LANDMARKS_EXTENSION;
+    };
+    LANDMARKS_FILENAME_A = landmarksAFlag ? args::get(landmarksAFlag) : resolveDefaultLandmarkPath(MESHNAME_A);
+    LANDMARKS_FILENAME_B = landmarksBFlag ? args::get(landmarksBFlag) : resolveDefaultLandmarkPath(MESHNAME_B);
+    std::snprintf(LM_PATH_BUF_A, sizeof(LM_PATH_BUF_A), "%s", LANDMARKS_FILENAME_A.c_str());
+    std::snprintf(LM_PATH_BUF_B, sizeof(LM_PATH_BUF_B), "%s", LANDMARKS_FILENAME_B.c_str());
 
-    HEADLESS = headless;
-    VERBOSE = verbose;
+    PHI_INPUT_PATH = phiFlag ? args::get(phiFlag) : (INPUT_DIR + "/" + MESHNAME_A + "x" + MESHNAME_B + ".phi");
+    PHI_OUTPUT_PATH = OUTPUT_DIR + "/" + MESHNAME_A + "x" + MESHNAME_B + ".phi";
 
-    // Read the meshes.
-    std::tie(mesh_A, extrinsic_geometry_A) = readManifoldSurfaceMesh(sourceMeshFilePath);
-    std::tie(mesh_B, extrinsic_geometry_B) = readManifoldSurfaceMesh(targetMeshFilePath);
+    const auto tTotalStart = std::chrono::high_resolution_clock::now();
 
-    intrinsic_geometry_A.reset(new IntegerCoordinatesIntrinsicTriangulation(*mesh_A, *extrinsic_geometry_A, 1e-3));
-    intrinsic_geometry_B.reset(new IntegerCoordinatesIntrinsicTriangulation(*mesh_B, *extrinsic_geometry_B, 1e-3));
+    // Read the meshes (auto-detecting legacy .vtk vs .obj/.ply/.off).
+    std::tie(mesh_A, extrinsic_geometry_A) = readManifoldSurfaceMeshAuto(sourceMeshFilePath);
+    std::tie(mesh_B, extrinsic_geometry_B) = readManifoldSurfaceMeshAuto(targetMeshFilePath);
+    HAVE_PAIRWISE_MESHES = true;
 
-    intrinsic_geometry_A->requireFaceAreas();
-    intrinsic_geometry_B->requireFaceAreas();
+    if (KEEP_LARGEST_COMPONENT)
+    {
+        auto cA = keepLargestConnectedComponent(mesh_A, extrinsic_geometry_A);
+        if (cA.modified)
+            std::cout << "[PreFlight] Cleaned A: " << cA.originalComponents << " -> 1 component (removed "
+                      << cA.removedFaces << " faces)" << std::endl;
+        auto cB = keepLargestConnectedComponent(mesh_B, extrinsic_geometry_B);
+        if (cB.modified)
+            std::cout << "[PreFlight] Cleaned B: " << cB.originalComponents << " -> 1 component (removed "
+                      << cB.removedFaces << " faces)" << std::endl;
+    }
 
-    intrinsic_geometry_A->inputEdgeLengths *= std::sqrt(1. / intrinsic_geometry_A->faceAreas.raw().sum());
-    intrinsic_geometry_B->inputEdgeLengths *= std::sqrt(1. / intrinsic_geometry_B->faceAreas.raw().sum());
+    // Topology Pre-Flight inspection
+    TOPO_REPORT_A = inspectMeshTopology(*mesh_A, *extrinsic_geometry_A, MESHNAME_A, true, 6);
+    TOPO_REPORT_B = inspectMeshTopology(*mesh_B, *extrinsic_geometry_B, MESHNAME_B, true, 6);
+    PAIRWISE_TOPO_CHECK = validateCohortTopology({TOPO_REPORT_A, TOPO_REPORT_B});
+    if (!PAIRWISE_TOPO_CHECK.compatible)
+    {
+        std::cerr << PAIRWISE_TOPO_CHECK.diagnosticSummary << std::endl;
+        if (HEADLESS) return EXIT_FAILURE;
+    }
 
-    intrinsic_geometry_A->flipToDelaunay();
-    intrinsic_geometry_B->flipToDelaunay();
+    // Automatic open-surface hole capping when b >= 1 boundary loops are present (and topology is compatible)
+    const size_t bA = mesh_A->nBoundaryLoops();
+    const size_t bB = mesh_B->nBoundaryLoops();
+    if (PAIRWISE_TOPO_CHECK.compatible && bA > 0 && bA == bB)
+    {
+        OPEN_SURFACE_CAPPED = true;
+        capped_A = capOpenSurfaceMesh(*mesh_A, *extrinsic_geometry_A);
+        capped_B = capOpenSurfaceMesh(*mesh_B, *extrinsic_geometry_B);
+        solve_mesh_A = capped_A.mesh.get();
+        solve_geometry_A = capped_A.geom.get();
+        solve_mesh_B = capped_B.mesh.get();
+        solve_geometry_B = capped_B.geom.get();
+        std::cout << "[HoleCapper] Capped " << bA << " boundary loop(s): A (" << mesh_A->nVertices() << " -> "
+                  << solve_mesh_A->nVertices() << " V), B (" << mesh_B->nVertices() << " -> "
+                  << solve_mesh_B->nVertices() << " V), closed genus=" << solve_mesh_A->genus() << std::endl;
+    }
+    else
+    {
+        OPEN_SURFACE_CAPPED = false;
+        solve_mesh_A = mesh_A.get();
+        solve_geometry_A = extrinsic_geometry_A.get();
+        solve_mesh_B = mesh_B.get();
+        solve_geometry_B = extrinsic_geometry_B.get();
+    }
 
-    intrinsic_geometry_A->refreshQuantities();
-    intrinsic_geometry_B->refreshQuantities();
+    const int closedGenus = PAIRWISE_TOPO_CHECK.compatible ? solve_mesh_A->genus() : TOPO_REPORT_A.genus;
+    // Default init mode: AUTO for g >= 1, CLOSEST for g == 0 (when user did not pass --init-mode)
+    if (!INIT_MODE_EXPLICIT)
+    {
+        INIT_MODE = (closedGenus >= 1) ? static_cast<int>(InitMode::AUTO) : static_cast<int>(InitMode::CLOSEST);
+    }
+    const size_t maxSolveVerts = std::max(solve_mesh_A->nVertices(), solve_mesh_B->nVertices());
+    if (PAIRWISE_TOPO_CHECK.compatible)
+    {
+        if (coarseToFineFlag)
+        {
+            if (closedGenus >= 1)
+            {
+                USE_COARSE_TO_FINE = true;
+                COARSE_TO_FINE_AUTO = false;
+            }
+            else
+            {
+                std::cerr << "[CoarseToFine] Warning: --coarse-to-fine is for genus >= 1; falling back to dense solver for g=0." << std::endl;
+                USE_COARSE_TO_FINE = false;
+            }
+        }
+        else if (denseFlag)
+        {
+            USE_COARSE_TO_FINE = false;
+        }
+        else if (closedGenus >= 1 && maxSolveVerts > 2500)
+        {
+            USE_COARSE_TO_FINE = true;
+            COARSE_TO_FINE_AUTO = true;
+            std::cout << "[CoarseToFine] Auto-enabled for large mesh (g=" << closedGenus
+                      << ", V=" << solve_mesh_A->nVertices() << " vs " << solve_mesh_B->nVertices()
+                      << "). Pass --dense to override." << std::endl;
+        }
+    }
 
-    intrinsic_geometry_A->requireMeshLengthScale();
-    intrinsic_geometry_B->requireMeshLengthScale();
+    bool haveLandmarks = false;
+    if (!PAIRWISE_TOPO_CHECK.compatible)
+    {
+        haveLandmarks = loadLandmarks(false);
+    }
+    else if (USE_COARSE_TO_FINE)
+    {
+        // Load explicit or default .phi file if provided/present (symplecticity checked against fine cohomology)
+        std::error_code ec;
+        if (phiFlag)
+        {
+            std::string err;
+            if (!loadRawPhiMatrix(PHI_INPUT_PATH, closedGenus, EXPLICIT_FINE_PHI, err))
+            {
+                std::cerr << err << std::endl;
+                return EXIT_FAILURE;
+            }
+            HAS_EXPLICIT_FINE_PHI = true;
+            std::cout << "[CoarseToFine] Loaded explicit fine Phi from " << PHI_INPUT_PATH << std::endl;
+        }
+        else if (std::filesystem::exists(PHI_INPUT_PATH, ec))
+        {
+            std::string err;
+            if (!loadRawPhiMatrix(PHI_INPUT_PATH, closedGenus, EXPLICIT_FINE_PHI, err))
+            {
+                std::cerr << err << std::endl;
+                return EXIT_FAILURE;
+            }
+            HAS_EXPLICIT_FINE_PHI = true;
+            std::cout << "[CoarseToFine] Loaded default fine Phi from " << PHI_INPUT_PATH << std::endl;
+        }
 
-    minimalMatcher = std::make_unique<MinimalMatchingSolver>(
-        *intrinsic_geometry_A->intrinsicMesh, *intrinsic_geometry_B->intrinsicMesh,
-        *intrinsic_geometry_A, *intrinsic_geometry_B, *extrinsic_geometry_A, *extrinsic_geometry_B);
+        haveLandmarks = loadLandmarks(/*applyToSolver=*/ false);
+        if (OPEN_SURFACE_CAPPED)
+        {
+            auto loopPerm = matchBoundaryLoops(
+                capped_A, capped_B, landmarks,
+                INIT_MODE == static_cast<int>(InitMode::CLOSEST),
+                CLI_NUM_THREADS);
+            boundaryLandmarks = buildBoundaryCurveLandmarks(capped_A, capped_B, loopPerm, true, 1.0);
+            if (DOUBLE_WELL_COEF < 15.0f)
+            {
+                DOUBLE_WELL_COEF = 15.0f;
+            }
+        }
+    }
+    else
+    {
+        intrinsic_geometry_A.reset(new IntegerCoordinatesIntrinsicTriangulation(*solve_mesh_A, *solve_geometry_A, 1e-3));
+        intrinsic_geometry_B.reset(new IntegerCoordinatesIntrinsicTriangulation(*solve_mesh_B, *solve_geometry_B, 1e-3));
 
-    refreshSolver();
-    bool haveLandmarks = loadLandmarks();
+        intrinsic_geometry_A->requireFaceAreas();
+        intrinsic_geometry_B->requireFaceAreas();
+
+        intrinsic_geometry_A->inputEdgeLengths *= std::sqrt(1. / intrinsic_geometry_A->faceAreas.raw().sum());
+        intrinsic_geometry_B->inputEdgeLengths *= std::sqrt(1. / intrinsic_geometry_B->faceAreas.raw().sum());
+
+        intrinsic_geometry_A->flipToDelaunay();
+        intrinsic_geometry_B->flipToDelaunay();
+
+        intrinsic_geometry_A->refreshQuantities();
+        intrinsic_geometry_B->refreshQuantities();
+
+        intrinsic_geometry_A->requireMeshLengthScale();
+        intrinsic_geometry_B->requireMeshLengthScale();
+
+        minimalMatcher = std::make_unique<MinimalMatchingSolver>(
+            *intrinsic_geometry_A->intrinsicMesh, *intrinsic_geometry_B->intrinsicMesh,
+            *intrinsic_geometry_A, *intrinsic_geometry_B, *solve_geometry_A, *solve_geometry_B);
+
+        if (CLI_MAX_ITERS > 0)
+        {
+            minimalMatcher->options.maxIterations = CLI_MAX_ITERS;
+        }
+        if (threadsFlag)
+        {
+            minimalMatcher->options.numThreads = CLI_NUM_THREADS;
+        }
+        if (minimalMatcher->genus() >= 1)
+        {
+            minimalMatcher->options.verbose = VERBOSE;
+        }
+
+        refreshSolver();
+
+        // Load explicit or default .phi file for genus >= 1 if provided/present
+        if (minimalMatcher->genus() >= 1)
+        {
+            std::error_code ec;
+            if (phiFlag)
+            {
+                Eigen::MatrixXi loadedPhi;
+                std::string err;
+                if (!loadPhiFile(PHI_INPUT_PATH, loadedPhi, err))
+                {
+                    std::cerr << err << std::endl;
+                    return EXIT_FAILURE;
+                }
+                minimalMatcher->setHomologyMap(loadedPhi);
+                std::cout << "[Poincare] Loaded explicit Phi from " << PHI_INPUT_PATH << std::endl;
+            }
+            else if (std::filesystem::exists(PHI_INPUT_PATH, ec))
+            {
+                Eigen::MatrixXi loadedPhi;
+                std::string err;
+                if (!loadPhiFile(PHI_INPUT_PATH, loadedPhi, err))
+                {
+                    std::cerr << err << std::endl;
+                    return EXIT_FAILURE;
+                }
+                minimalMatcher->setHomologyMap(loadedPhi);
+                std::cout << "[Poincare] Loaded default Phi from " << PHI_INPUT_PATH << std::endl;
+            }
+
+            if (!HEADLESS && !EPS_OVERRIDDEN && minimalMatcher->poincare().isBuilt())
+            {
+                EPSCOEF = static_cast<float>(minimalMatcher->recommendedEpsilon());
+            }
+        }
+
+        haveLandmarks = loadLandmarks(/*applyToSolver=*/ !OPEN_SURFACE_CAPPED);
+        if (OPEN_SURFACE_CAPPED)
+        {
+            auto loopPerm = matchBoundaryLoops(
+                capped_A, capped_B, landmarks,
+                INIT_MODE == static_cast<int>(InitMode::CLOSEST),
+                minimalMatcher->options.numThreads);
+            boundaryLandmarks = buildBoundaryCurveLandmarks(capped_A, capped_B, loopPerm, true, 1.0);
+            if (minimalMatcher->options.doubleWellCoeff < 15.0)
+            {
+                minimalMatcher->options.doubleWellCoeff = 15.0;
+                DOUBLE_WELL_COEF = 15.0f;
+            }
+            applyLandmarksToDenseSolver(true);
+        }
+    }
 
     if (!HEADLESS)
     {
@@ -1091,11 +3629,114 @@ int main(int argc, char** argv)
     }
     else
     {
-        minimalMatcher->closestPointInitialization(extrinsic_geometry_A->vertexPositions,
-                                                   extrinsic_geometry_B->vertexPositions);
-        solve();
-        extractVertexCorrespondence();
-        saveOBJ();
+        try
+        {
+            if (USE_COARSE_TO_FINE)
+            {
+                runCoarseToFinePipeline();
+                saveOBJ();
+
+                if (HAVE_C2F_RESULT && LAST_C2F_RESULT.finePhi.size() > 0)
+                {
+                    std::string phiErr;
+                    if (!savePhiFile(PHI_OUTPUT_PATH, LAST_C2F_RESULT.finePhi, phiErr))
+                    {
+                        std::cerr << phiErr << std::endl;
+                        return EXIT_FAILURE;
+                    }
+                }
+
+                if (EXPORT_MORPH_FRAMES >= 2 && PAIRWISE_MORPHER.isInitialized())
+                {
+                    const std::string morphDir = OUTPUT_DIR + "/morph";
+                    exportMorphSequenceVTK(*mesh_A, PAIRWISE_MORPHER, morphDir,
+                                           EXPORT_MORPH_FRAMES, static_cast<MorphMode>(MORPH_MODE));
+                    std::cout << "[Morph] Exported " << EXPORT_MORPH_FRAMES << " frames ("
+                              << (MORPH_MODE == static_cast<int>(MorphMode::ARAP) ? "ARAP" : "Linear")
+                              << ") to " << morphDir << std::endl;
+                }
+
+                const auto tTotalEnd = std::chrono::high_resolution_clock::now();
+                const auto& cs = LAST_C2F_RESULT.stats;
+                const double initMs = cs.coarseDecimateMs + cs.coarseSolveMs + cs.upsampleMs + cs.fineSetupMs + cs.fineInitMs;
+                const double solveMs = cs.fineSolveMs;
+                const double extractMs = cs.fineExtractMs;
+                const double totalMs = std::chrono::duration<double, std::milli>(tTotalEnd - tTotalStart).count();
+
+                if (!METRICS_JSON_PATH.empty())
+                {
+                    MatcherMetricsSummary summary = computeCorrespondenceMetrics();
+                    if (!writeMetricsJson(METRICS_JSON_PATH, summary, initMs, solveMs, extractMs, totalMs))
+                    {
+                        return EXIT_FAILURE;
+                    }
+                }
+            }
+            else
+            {
+                const auto tInitStart = std::chrono::high_resolution_clock::now();
+                runInitialization();
+                const auto tInitEnd = std::chrono::high_resolution_clock::now();
+
+                if (minimalMatcher->genus() >= 1 && !EPS_OVERRIDDEN && EPS_SCHEDULE.empty())
+                {
+                    EPS_SCHEDULE = minimalMatcher->recommendedEpsilonSchedule();
+                    std::cout << "[Poincare] Using resolution-aware EPSCOEF schedule:";
+                    for (double e : EPS_SCHEDULE) std::cout << " " << std::fixed << std::setprecision(1) << e;
+                    std::cout << std::endl;
+                }
+
+                const auto tSolveStart = std::chrono::high_resolution_clock::now();
+                solve();
+                const auto tSolveEnd = std::chrono::high_resolution_clock::now();
+
+                const auto tExtStart = std::chrono::high_resolution_clock::now();
+                extractVertexCorrespondence();
+                const auto tExtEnd = std::chrono::high_resolution_clock::now();
+
+                saveOBJ();
+
+                if (minimalMatcher->genus() >= 1 && minimalMatcher->poincare().isBuilt())
+                {
+                    std::string phiErr;
+                    if (!savePhiFile(PHI_OUTPUT_PATH, minimalMatcher->poincare().homologyMap(), phiErr))
+                    {
+                        std::cerr << phiErr << std::endl;
+                        return EXIT_FAILURE;
+                    }
+                }
+
+                if (EXPORT_MORPH_FRAMES >= 2 && PAIRWISE_MORPHER.isInitialized())
+                {
+                    const std::string morphDir = OUTPUT_DIR + "/morph";
+                    exportMorphSequenceVTK(*mesh_A, PAIRWISE_MORPHER, morphDir,
+                                           EXPORT_MORPH_FRAMES, static_cast<MorphMode>(MORPH_MODE));
+                    std::cout << "[Morph] Exported " << EXPORT_MORPH_FRAMES << " frames ("
+                              << (MORPH_MODE == static_cast<int>(MorphMode::ARAP) ? "ARAP" : "Linear")
+                              << ") to " << morphDir << std::endl;
+                }
+
+                const auto tTotalEnd = std::chrono::high_resolution_clock::now();
+                const double initMs = std::chrono::duration<double, std::milli>(tInitEnd - tInitStart).count();
+                const double solveMs = std::chrono::duration<double, std::milli>(tSolveEnd - tSolveStart).count();
+                const double extractMs = std::chrono::duration<double, std::milli>(tExtEnd - tExtStart).count();
+                const double totalMs = std::chrono::duration<double, std::milli>(tTotalEnd - tTotalStart).count();
+
+                if (!METRICS_JSON_PATH.empty())
+                {
+                    MatcherMetricsSummary summary = computeCorrespondenceMetrics();
+                    if (!writeMetricsJson(METRICS_JSON_PATH, summary, initMs, solveMs, extractMs, totalMs))
+                    {
+                        return EXIT_FAILURE;
+                    }
+                }
+            }
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "Error during headless matching: " << e.what() << std::endl;
+            return EXIT_FAILURE;
+        }
     }
 
     return EXIT_SUCCESS;

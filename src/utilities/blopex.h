@@ -1,5 +1,7 @@
 #pragma once
 #include "geometrycentral/numerical/linear_algebra_utilities.h"
+#include "utilities/large_buffer.h"
+#include "utilities/parallel_for.h"
 
 extern "C" {
 #include "lobpcg.h"
@@ -27,16 +29,37 @@ BlopexInt zhegv_(BlopexInt* itype,
 using Complex = std::complex<double>;
 using ComplexVector = geometrycentral::Vector<Complex>;
 using ComplexMatvec = std::function<ComplexVector(const ComplexVector&)>;
+using ComplexMatvecInPlace = std::function<void(Eigen::Ref<const ComplexVector>, Eigen::Ref<ComplexVector>)>;
 
 struct BlopexComplexVector
 {
-    ComplexVector values;
+    minimalmatching::LargeBuffer<Complex> storage;
+    size_t logicalSize = 0;
+    int numThreads = 1;
+
+    Complex* data() noexcept { return storage.data(); }
+    const Complex* data() const noexcept { return storage.data(); }
+    size_t size() const noexcept { return storage.size(); }
+
+    Eigen::Map<ComplexVector> map() noexcept
+    {
+        return Eigen::Map<ComplexVector>(storage.data(), static_cast<Eigen::Index>(storage.size()));
+    }
+    Eigen::Map<const ComplexVector> map() const noexcept
+    {
+        return Eigen::Map<const ComplexVector>(storage.data(), static_cast<Eigen::Index>(storage.size()));
+    }
 };
 
 struct BlopexMatvecOperator
 {
     ComplexMatvec apply;
+    ComplexMatvecInPlace applyInPlace;
 };
+
+static constexpr size_t kBlopexParallelMinSize = 100000;
+static constexpr size_t kBlopexParallelClearMinSize = 100000;
+static constexpr size_t kBlopexMinChunk = 16384;
 
 static komplex toBlopex(Complex z)
 {
@@ -51,7 +74,12 @@ static Complex fromBlopex(const komplex& z)
 static void* blopexCreateVector(void* sample)
 {
     auto* sampleVector = static_cast<BlopexComplexVector*>(sample);
-    return new BlopexComplexVector{ComplexVector::Zero(sampleVector->values.size())};
+    const size_t n = sampleVector->logicalSize;
+    auto* vec = new BlopexComplexVector();
+    vec->logicalSize = n;
+    vec->numThreads = sampleVector->numThreads;
+    vec->storage.resize(n, /*zeroInit=*/true);
+    return vec;
 }
 
 static BlopexInt blopexDestroyVector(void* vector)
@@ -62,54 +90,147 @@ static BlopexInt blopexDestroyVector(void* vector)
 
 static BlopexInt blopexInnerProd(void* x, void* y, void* result)
 {
-    const auto& xValues = static_cast<BlopexComplexVector*>(x)->values;
-    const auto& yValues = static_cast<BlopexComplexVector*>(y)->values;
+    const auto* xVec = static_cast<BlopexComplexVector*>(x);
+    const auto* yVec = static_cast<BlopexComplexVector*>(y);
+    const size_t n = xVec->size();
+    const int nt = xVec->numThreads;
 
     // The BLOPEX temporary complex multivector calls InnerProd(y, x) when forming x^* y.
-    *static_cast<komplex*>(result) = toBlopex(yValues.dot(xValues));
+    if (nt != 1 && n >= kBlopexParallelMinSize)
+    {
+        const Complex* xp = xVec->data();
+        const Complex* yp = yVec->data();
+        const size_t nChunks = minimalmatching::computeParallelChunkCount(0, n, nt, kBlopexMinChunk);
+        Complex partial[minimalmatching::detail::ParallelForPool::kMaxChunks];
+        minimalmatching::parallelForRange(
+            0, n, nt,
+            [xp, yp, &partial](size_t tid, size_t b0, size_t b1) {
+                double re = 0.0;
+                double im = 0.0;
+                for (size_t i = b0; i < b1; ++i)
+                {
+                    // conj(yp[i]) * xp[i]
+                    const double xr = xp[i].real(), xi = xp[i].imag();
+                    const double yr = yp[i].real(), yi = yp[i].imag();
+                    re += yr * xr + yi * xi;
+                    im += yr * xi - yi * xr;
+                }
+                partial[tid] = Complex(re, im);
+            },
+            kBlopexMinChunk, 8);
+        Complex sum(0.0, 0.0);
+        for (size_t tid = 0; tid < nChunks; ++tid) sum += partial[tid];
+        *static_cast<komplex*>(result) = toBlopex(sum);
+        return 0;
+    }
+
+    *static_cast<komplex*>(result) = toBlopex(yVec->map().dot(xVec->map()));
     return 0;
 }
 
 static BlopexInt blopexCopyVector(void* x, void* y)
 {
-    static_cast<BlopexComplexVector*>(y)->values = static_cast<BlopexComplexVector*>(x)->values;
+    const auto* xVec = static_cast<BlopexComplexVector*>(x);
+    auto* yVec = static_cast<BlopexComplexVector*>(y);
+    const size_t n = xVec->size();
+    const int nt = xVec->numThreads;
+    if (yVec->size() != n) yVec->storage.resize(n, false);
+    if (nt != 1 && n >= kBlopexParallelMinSize)
+    {
+        const Complex* src = xVec->data();
+        Complex* dst = yVec->data();
+        minimalmatching::parallelForRange(
+            0, n, nt,
+            [src, dst](size_t, size_t b0, size_t b1) {
+                std::copy(src + b0, src + b1, dst + b0);
+            },
+            kBlopexMinChunk, 8);
+        return 0;
+    }
+    std::copy(xVec->data(), xVec->data() + n, yVec->data());
     return 0;
 }
 
 static BlopexInt blopexClearVector(void* x)
 {
-    static_cast<BlopexComplexVector*>(x)->values.setZero();
+    auto* xVec = static_cast<BlopexComplexVector*>(x);
+    const size_t n = xVec->size();
+    const int nt = xVec->numThreads;
+    if (nt != 1 && n >= kBlopexParallelClearMinSize)
+    {
+        Complex* dst = xVec->data();
+        minimalmatching::parallelForRange(
+            0, n, nt,
+            [dst](size_t, size_t b0, size_t b1) {
+                std::fill(dst + b0, dst + b1, Complex(0.0, 0.0));
+            },
+            32768, 8);
+        return 0;
+    }
+    std::fill(xVec->data(), xVec->data() + n, Complex(0.0, 0.0));
     return 0;
 }
 
 static BlopexInt blopexSetRandomValues(void* x, BlopexInt seed)
 {
-    auto& values = static_cast<BlopexComplexVector*>(x)->values;
+    auto* xVec = static_cast<BlopexComplexVector*>(x);
+    Complex* dst = xVec->data();
+    const size_t n = xVec->size();
     std::mt19937 rng(static_cast<unsigned int>(seed));
     std::uniform_real_distribution<double> dist(-1.0, 1.0);
-    for (Eigen::Index i = 0; i < values.size(); ++i)
+    for (size_t i = 0; i < n; ++i)
     {
-        values(i) = Complex(dist(rng), dist(rng));
+        dst[i] = Complex(dist(rng), dist(rng));
     }
     return 0;
 }
 
 static BlopexInt blopexScaleVector(double alpha, void* x)
 {
-    static_cast<BlopexComplexVector*>(x)->values *= alpha;
+    auto* xVec = static_cast<BlopexComplexVector*>(x);
+    const size_t n = xVec->size();
+    const int nt = xVec->numThreads;
+    if (nt != 1 && n >= kBlopexParallelMinSize)
+    {
+        Complex* dst = xVec->data();
+        minimalmatching::parallelForRange(
+            0, n, nt,
+            [dst, alpha](size_t, size_t b0, size_t b1) {
+                for (size_t i = b0; i < b1; ++i) dst[i] *= alpha;
+            },
+            kBlopexMinChunk, 8);
+        return 0;
+    }
+    xVec->map() *= alpha;
     return 0;
 }
 
 static BlopexInt blopexAxpy(void* alpha, void* x, void* y)
 {
     const Complex a = fromBlopex(*static_cast<komplex*>(alpha));
-    static_cast<BlopexComplexVector*>(y)->values += a * static_cast<BlopexComplexVector*>(x)->values;
+    const auto* xVec = static_cast<BlopexComplexVector*>(x);
+    auto* yVec = static_cast<BlopexComplexVector*>(y);
+    const size_t n = xVec->size();
+    const int nt = xVec->numThreads;
+    if (nt != 1 && n >= kBlopexParallelMinSize)
+    {
+        const Complex* xp = xVec->data();
+        Complex* yp = yVec->data();
+        minimalmatching::parallelForRange(
+            0, n, nt,
+            [xp, yp, a](size_t, size_t b0, size_t b1) {
+                for (size_t i = b0; i < b1; ++i) yp[i] += a * xp[i];
+            },
+            kBlopexMinChunk, 8);
+        return 0;
+    }
+    yVec->map() += a * xVec->map();
     return 0;
 }
 
 static BlopexInt blopexVectorSize(void* x)
 {
-    return static_cast<BlopexInt>(static_cast<BlopexComplexVector*>(x)->values.size());
+    return static_cast<BlopexInt>(static_cast<BlopexComplexVector*>(x)->size());
 }
 
 static void blopexApplyMatvec(void* operatorData, void* x, void* y)
@@ -136,9 +257,148 @@ static void blopexApplyMatvec(void* operatorData, void* x, void* y)
         assert(iyActive < yMultivector->numVectors);
         auto* xVector = static_cast<BlopexComplexVector*>(xMultivector->vector[ix]);
         auto* yVector = static_cast<BlopexComplexVector*>(yMultivector->vector[iyActive]);
-        yVector->values = op->apply(xVector->values);
+        if (op->applyInPlace)
+        {
+            op->applyInPlace(xVector->map(), yVector->map());
+        }
+        else
+        {
+            ComplexVector xCopy = xVector->map();
+            ComplexVector yRes = op->apply(xCopy);
+            yVector->map() = yRes;
+        }
 
         ++iyActive;
+    }
+}
+
+static void blopexMultiVecMatComplex(void* x_,
+                                     BlopexInt rGHeight,
+                                     BlopexInt rHeight,
+                                     BlopexInt rWidth,
+                                     void* rVal,
+                                     void* y_)
+{
+    auto* x = static_cast<mv_TempMultiVector*>(x_);
+    auto* y = static_cast<mv_TempMultiVector*>(y_);
+    const auto* r = static_cast<const komplex*>(rVal);
+
+    std::vector<const Complex*> px;
+    px.reserve(static_cast<size_t>(rHeight));
+    for (BlopexInt ix = 0; ix < x->numVectors; ++ix)
+    {
+        if (x->mask == nullptr || x->mask[ix])
+        {
+            px.push_back(static_cast<const BlopexComplexVector*>(x->vector[ix])->data());
+        }
+    }
+    std::vector<BlopexComplexVector*> py;
+    py.reserve(static_cast<size_t>(rWidth));
+    for (BlopexInt iy = 0; iy < y->numVectors; ++iy)
+    {
+        if (y->mask == nullptr || y->mask[iy])
+        {
+            py.push_back(static_cast<BlopexComplexVector*>(y->vector[iy]));
+        }
+    }
+    if (py.empty()) return;
+
+    const size_t n = py[0]->size();
+    const int nt = py[0]->numThreads;
+    const size_t mx = px.size();
+
+    for (size_t j = 0; j < py.size(); ++j)
+    {
+        Complex* dst = py[j]->data();
+        const komplex* colR = r + static_cast<BlopexInt>(j) * rGHeight;
+        auto runRange = [&](size_t, size_t b0, size_t b1) {
+            if (mx == 1)
+            {
+                const Complex c0 = fromBlopex(colR[0]);
+                const Complex* s0 = px[0];
+                for (size_t k = b0; k < b1; ++k) dst[k] = c0 * s0[k];
+            }
+            else if (mx == 2)
+            {
+                const Complex c0 = fromBlopex(colR[0]), c1 = fromBlopex(colR[1]);
+                const Complex *s0 = px[0], *s1 = px[1];
+                for (size_t k = b0; k < b1; ++k) dst[k] = c0 * s0[k] + c1 * s1[k];
+            }
+            else if (mx == 3)
+            {
+                const Complex c0 = fromBlopex(colR[0]), c1 = fromBlopex(colR[1]), c2 = fromBlopex(colR[2]);
+                const Complex *s0 = px[0], *s1 = px[1], *s2 = px[2];
+                for (size_t k = b0; k < b1; ++k) dst[k] = c0 * s0[k] + c1 * s1[k] + c2 * s2[k];
+            }
+            else
+            {
+                std::fill(dst + b0, dst + b1, Complex(0.0, 0.0));
+                for (size_t i = 0; i < mx; ++i)
+                {
+                    const Complex ci = fromBlopex(colR[i]);
+                    const Complex* si = px[i];
+                    for (size_t k = b0; k < b1; ++k) dst[k] += ci * si[k];
+                }
+            }
+        };
+        if (nt != 1 && n >= kBlopexParallelMinSize)
+        {
+            minimalmatching::parallelForRange(0, n, nt, runRange, kBlopexMinChunk, 8);
+        }
+        else
+        {
+            runRange(0, 0, n);
+        }
+    }
+}
+
+static void blopexMultiVecMatDiagComplex(void* x_,
+                                         BlopexInt* mask,
+                                         BlopexInt nMask,
+                                         void* diag,
+                                         void* y_)
+{
+    auto* x = static_cast<mv_TempMultiVector*>(x_);
+    auto* y = static_cast<mv_TempMultiVector*>(y_);
+    const auto* dp = static_cast<const komplex*>(diag);
+
+    std::vector<const Complex*> px;
+    for (BlopexInt ix = 0; ix < x->numVectors; ++ix)
+    {
+        if (x->mask == nullptr || x->mask[ix])
+            px.push_back(static_cast<const BlopexComplexVector*>(x->vector[ix])->data());
+    }
+    std::vector<BlopexComplexVector*> py;
+    for (BlopexInt iy = 0; iy < y->numVectors; ++iy)
+    {
+        if (y->mask == nullptr || y->mask[iy])
+            py.push_back(static_cast<BlopexComplexVector*>(y->vector[iy]));
+    }
+    std::vector<BlopexInt> activeIdx;
+    for (BlopexInt k = 0; k < nMask; ++k)
+    {
+        if (mask == nullptr || mask[k]) activeIdx.push_back(k);
+    }
+    if (py.empty()) return;
+
+    const size_t n = py[0]->size();
+    const int nt = py[0]->numThreads;
+    for (size_t j = 0; j < py.size(); ++j)
+    {
+        const Complex c = fromBlopex(dp[activeIdx[j]]);
+        const Complex* src = px[j];
+        Complex* dst = py[j]->data();
+        auto runRange = [src, dst, c](size_t, size_t b0, size_t b1) {
+            for (size_t k = b0; k < b1; ++k) dst[k] = c * src[k];
+        };
+        if (nt != 1 && n >= kBlopexParallelMinSize)
+        {
+            minimalmatching::parallelForRange(0, n, nt, runRange, kBlopexMinChunk, 8);
+        }
+        else
+        {
+            runRange(0, 0, n);
+        }
     }
 }
 
@@ -167,8 +427,8 @@ static mv_InterfaceInterpreter makeBlopexComplexInterpreter()
     interpreter.SetRandomVectors = mv_TempMultiVectorSetRandom;
     interpreter.MultiInnerProd = mv_TempMultiVectorByMultiVector_complex;
     interpreter.MultiInnerProdDiag = mv_TempMultiVectorByMultiVectorDiag_complex;
-    interpreter.MultiVecMat = mv_TempMultiVectorByMatrix_complex;
-    interpreter.MultiVecMatDiag = mv_TempMultiVectorByDiagonal_complex;
+    interpreter.MultiVecMat = blopexMultiVecMatComplex;
+    interpreter.MultiVecMatDiag = blopexMultiVecMatDiagComplex;
     interpreter.MultiAxpy = mv_TempMultiVectorAxpy_complex;
     interpreter.MultiXapy = mv_TempMultiVectorXapy_complex;
     interpreter.Eval = mv_TempMultiVectorEval;
@@ -177,28 +437,56 @@ static mv_InterfaceInterpreter makeBlopexComplexInterpreter()
     return interpreter;
 }
 
-inline ComplexVector smallestEigenvectorBLOPEX(const ComplexMatvec& energyMatvec,
-                                               const ComplexMatvec& massMatvec,
-                                               size_t n,
-                                               size_t maxIterations,
-                                               double tol = 1e-6,
-                                               bool verbose = true,
-                                               size_t blockSize = 1)
+inline void smallestEigenvectorBLOPEXInPlaceRaw(const ComplexMatvecInPlace& energyMatvec,
+                                                const ComplexMatvecInPlace& massMatvec,
+                                                size_t n,
+                                                size_t maxIterations,
+                                                Complex* outResult,
+                                                double tol = 1e-6,
+                                                bool verbose = true,
+                                                size_t blockSize = 1,
+                                                int numThreads = 1,
+                                                const ComplexMatvecInPlace& precondMatvec = ComplexMatvecInPlace{},
+                                                const Complex* initialGuessData = nullptr,
+                                                size_t initialGuessSize = 0)
 {
     assert(n <= static_cast<size_t>(std::numeric_limits<BlopexInt>::max()));
     blockSize = std::max<size_t>(1, std::min(blockSize, n));
     assert(blockSize <= static_cast<size_t>(std::numeric_limits<BlopexInt>::max()));
 
     mv_InterfaceInterpreter interpreter = makeBlopexComplexInterpreter();
-    BlopexComplexVector sample{ComplexVector::Zero(static_cast<Eigen::Index>(n))};
+    // Sample carries only logicalSize & numThreads (zero backing allocation!)
+    BlopexComplexVector sample;
+    sample.logicalSize = n;
+    sample.numThreads = numThreads;
     auto* multivectorData = static_cast<mv_TempMultiVector*>(
         mv_TempMultiVectorCreateFromSampleVector(&interpreter, static_cast<BlopexInt>(blockSize), &sample));
-    mv_TempMultiVectorSetRandom(multivectorData, 1);
+
+    bool usedInitialGuess = false;
+    if (initialGuessData != nullptr && initialGuessSize == n)
+    {
+        Eigen::Map<const ComplexVector> guessMap(initialGuessData, static_cast<Eigen::Index>(n));
+        if (guessMap.allFinite() && guessMap.squaredNorm() > 1e-24)
+        {
+            auto* v0 = static_cast<BlopexComplexVector*>(multivectorData->vector[0]);
+            std::copy(initialGuessData, initialGuessData + n, v0->data());
+            for (BlopexInt c = 1; c < static_cast<BlopexInt>(blockSize); ++c)
+            {
+                blopexSetRandomValues(multivectorData->vector[c], 1 + c);
+            }
+            usedInitialGuess = true;
+        }
+    }
+    if (!usedInitialGuess)
+    {
+        mv_TempMultiVectorSetRandom(multivectorData, 1);
+    }
 
     mv_MultiVectorPtr x = mv_MultiVectorWrap(&interpreter, multivectorData, 1);
 
-    BlopexMatvecOperator energyOperator{energyMatvec};
-    BlopexMatvecOperator massOperator{massMatvec};
+    BlopexMatvecOperator energyOperator{ComplexMatvec{}, energyMatvec};
+    BlopexMatvecOperator massOperator{ComplexMatvec{}, massMatvec};
+    BlopexMatvecOperator precondOperator{ComplexMatvec{}, precondMatvec};
 
     lobpcg_BLASLAPACKFunctions lapack{};
     lapack.zpotrf = zpotrf_;
@@ -218,8 +506,8 @@ inline ComplexVector smallestEigenvectorBLOPEX(const ComplexMatvec& energyMatvec
         blopexApplyMatvec,
         massMatvec ? static_cast<void*>(&massOperator) : nullptr,
         massMatvec ? blopexApplyMatvec : nullptr,
-        nullptr,
-        nullptr,
+        precondMatvec ? static_cast<void*>(&precondOperator) : nullptr,
+        precondMatvec ? blopexApplyMatvec : nullptr,
         nullptr,
         lapack,
         tolerance,
@@ -243,7 +531,8 @@ inline ComplexVector smallestEigenvectorBLOPEX(const ComplexMatvec& energyMatvec
     }
 
     auto* resultData = static_cast<mv_TempMultiVector*>(mv_MultiVectorGetData(x));
-    ComplexVector result = static_cast<BlopexComplexVector*>(resultData->vector[bestIndex])->values;
+    const auto* bestVec = static_cast<const BlopexComplexVector*>(resultData->vector[bestIndex]);
+    std::copy(bestVec->data(), bestVec->data() + n, outResult);
     mv_MultiVectorDestroy(x);
 
     if (verbose)
@@ -253,8 +542,51 @@ inline ComplexVector smallestEigenvectorBLOPEX(const ComplexMatvec& energyMatvec
             << "\tBLOPEX smallest lambda: " << fromBlopex(lambda[bestIndex])
             << "\tBLOPEX residual: " << residual[bestIndex] << std::endl;
     }
+}
 
+inline ComplexVector smallestEigenvectorBLOPEXInPlace(const ComplexMatvecInPlace& energyMatvec,
+                                                      const ComplexMatvecInPlace& massMatvec,
+                                                      size_t n,
+                                                      size_t maxIterations,
+                                                      double tol = 1e-6,
+                                                      bool verbose = true,
+                                                      size_t blockSize = 1,
+                                                      int numThreads = 1,
+                                                      const ComplexMatvecInPlace& precondMatvec = ComplexMatvecInPlace{},
+                                                      const ComplexVector* initialGuess = nullptr)
+{
+    ComplexVector result(static_cast<Eigen::Index>(n));
+    smallestEigenvectorBLOPEXInPlaceRaw(
+        energyMatvec, massMatvec, n, maxIterations, result.data(), tol, verbose, blockSize, numThreads,
+        precondMatvec,
+        initialGuess ? initialGuess->data() : nullptr,
+        initialGuess ? static_cast<size_t>(initialGuess->size()) : 0);
     return result;
+}
+
+inline ComplexVector smallestEigenvectorBLOPEX(const ComplexMatvec& energyMatvec,
+                                               const ComplexMatvec& massMatvec,
+                                               size_t n,
+                                               size_t maxIterations,
+                                               double tol = 1e-6,
+                                               bool verbose = true,
+                                               size_t blockSize = 1,
+                                               int numThreads = 1)
+{
+    ComplexMatvecInPlace energyInPlace = [&energyMatvec](Eigen::Ref<const ComplexVector> x, Eigen::Ref<ComplexVector> y) {
+        ComplexVector xCopy = x;
+        y = energyMatvec(xCopy);
+    };
+    ComplexMatvecInPlace massInPlace;
+    if (massMatvec)
+    {
+        massInPlace = [&massMatvec](Eigen::Ref<const ComplexVector> x, Eigen::Ref<ComplexVector> y) {
+            ComplexVector xCopy = x;
+            y = massMatvec(xCopy);
+        };
+    }
+    return smallestEigenvectorBLOPEXInPlace(
+        energyInPlace, massInPlace, n, maxIterations, tol, verbose, blockSize, numThreads);
 }
 
 inline ComplexVector smallestEigenvectorBLOPEX(const ComplexMatvec& energyMatvec,
