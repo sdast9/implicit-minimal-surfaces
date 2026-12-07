@@ -761,6 +761,7 @@ namespace minimalmatching
             }
 
             // Release initializationSection duplicate before coarse L-BFGS to save Peak RSS
+            result.stats.coarseInitDiagnostics = coarseSolver.lastInitDiagnostics;
             coarseSolver.initializationSection.resize(0);
             releaseUnusedHeapPages();
 
@@ -943,10 +944,23 @@ namespace minimalmatching
         cohomA.build(intrMeshA, intrA);
         cohomB.build(intrMeshB, intrB);
 
+        result.finePhiBasisA = cohomA.basisFingerprint();
+        result.finePhiBasisB = cohomB.basisFingerprint();
+
         Eigen::MatrixXi finePhi;
         if (opts.explicitFinePhi != nullptr)
         {
             finePhi = *opts.explicitFinePhi;
+            if ((!opts.explicitFinePhiBasisA.empty() && opts.explicitFinePhiBasisA != result.finePhiBasisA) ||
+                (!opts.explicitFinePhiBasisB.empty() && opts.explicitFinePhiBasisB != result.finePhiBasisB))
+            {
+                throw std::runtime_error(
+                    "runCoarseToFineMatching: the supplied Phi was written for a different homology basis (file: " +
+                    opts.explicitFinePhiBasisA + " / " + opts.explicitFinePhiBasisB + ", these meshes: " +
+                    result.finePhiBasisA + " / " + result.finePhiBasisB +
+                    "). The meshes were re-exported, remeshed or re-ordered since the .phi file was saved; "
+                    "delete the file to infer Phi again.");
+            }
             if (!CohomologyBasis::isSymplectic(finePhi, cohomA.J, cohomB.J))
             {
                 std::ostringstream oss;
@@ -955,6 +969,7 @@ namespace minimalmatching
                     << (2 * g) << "x" << (2 * g) << " satisfying Phi^T * J_B * Phi == J_A).";
                 throw std::runtime_error(oss.str());
             }
+            result.stats.finePhiSource = "explicit";
             result.stats.finePhiSymplectic = true;
             result.stats.finePhiReverseConsistent = true;
             result.stats.finePhiUnanimousCols = 2 * g;
@@ -1030,6 +1045,16 @@ namespace minimalmatching
                             std::min(psiARes.unanimousColsAtoB, psiBRes.unanimousColsBtoA);
                         result.stats.finePhiRepairedCols =
                             psiARes.repairedColsAtoB + psiBRes.repairedColsBtoA;
+                        // The composition adds no evidence about A <-> B: it inherits whatever the coarse
+                        // initializer could not confirm, plus any repair made in the two transfers.
+                        const InitDiagnostics& cd = result.stats.coarseInitDiagnostics;
+                        const bool coarseUnconfirmed = cd.available && cd.phiRepaired;
+                        const bool psiAUnconfirmed = psiARes.repairedColsAtoB > 0 && !psiARes.rawReverseConsistent;
+                        const bool psiBUnconfirmed = psiBRes.repairedColsBtoA > 0 && !psiBRes.rawReverseConsistent;
+                        result.stats.finePhiUnconfirmed = coarseUnconfirmed || psiAUnconfirmed || psiBUnconfirmed;
+                        result.stats.finePhiUnconfirmedCols = (coarseUnconfirmed ? cd.phiRepairedCols : 0) +
+                                                              (psiAUnconfirmed ? psiARes.repairedColsAtoB : 0) +
+                                                              (psiBUnconfirmed ? psiBRes.repairedColsBtoA : 0);
                         composedOk = true;
                     }
                 }
@@ -1042,8 +1067,21 @@ namespace minimalmatching
                     intrVMapAtoB, intrVMapBtoA);
                 result.stats.finePhiSymplectic = finePhiRes.symplecticAtoB;
                 result.stats.finePhiReverseConsistent = finePhiRes.reverseConsistent;
+                result.stats.finePhiRawReverseConsistent = finePhiRes.rawReverseConsistent;
                 result.stats.finePhiUnanimousCols = finePhiRes.unanimousColsAtoB;
                 result.stats.finePhiRepairedCols = finePhiRes.repairedColsAtoB;
+                {
+                    // The upsampled coarse solution lies in the class the coarse initializer chose, so its
+                    // caveat carries over; a repair at this level adds to it.
+                    const InitDiagnostics& cd = result.stats.coarseInitDiagnostics;
+                    const bool coarseUnconfirmed = cd.available && cd.phiRepaired;
+                    const bool fineUnconfirmed = (finePhiRes.repairedColsAtoB > 0 || finePhiRes.repairedColsBtoA > 0) &&
+                                                 !finePhiRes.rawReverseConsistent;
+                    result.stats.finePhiUnconfirmed = coarseUnconfirmed || fineUnconfirmed;
+                    result.stats.finePhiUnconfirmedCols =
+                        (coarseUnconfirmed ? cd.phiRepairedCols : 0) +
+                        (fineUnconfirmed ? finePhiRes.repairedColsAtoB + finePhiRes.repairedColsBtoA : 0);
+                }
                 if (!finePhiRes.symplecticAtoB)
                 {
                     throw std::runtime_error(
@@ -1345,9 +1383,18 @@ namespace minimalmatching
                                    ManifoldSurfaceMesh& intrDst,
                                    const VertexData<SurfacePoint>& prevExtMap,
                                    VertexData<Face>& outTargetFace,
-                                   VertexData<Vertex>& outVMap) {
+                                   VertexData<Vertex>& outVMap,
+                                   size_t& outInpainted) {
             outTargetFace = VertexData<Face>(intrSrc);
             outVMap = VertexData<Vertex>(intrSrc);
+            outInpainted = 0;
+            if (prevExtMap.size() != extSrc.nVertices())
+            {
+                throw std::runtime_error("runWarmStartedBandedRefinement: the previous correspondence has " +
+                                         std::to_string(prevExtMap.size()) + " entries for a mesh of " +
+                                         std::to_string(extSrc.nVertices()) + " vertices");
+            }
+            std::vector<char> hasTarget(extSrc.nVertices(), 0);
             for (size_t v = 0; v < extSrc.nVertices(); ++v)
             {
                 Vertex vExt = extSrc.vertex(v);
@@ -1355,10 +1402,9 @@ namespace minimalmatching
                 SurfacePoint sp = prevExtMap[vExt];
                 if (sp == SurfacePoint())
                 {
-                    outVMap[vIntr] = intrDst.vertex(0);
-                    outTargetFace[vIntr] = intrDst.face(0);
-                    continue;
+                    continue; // filled from mapped neighbours after this loop
                 }
+                hasTarget[v] = 1;
                 const size_t nearestV = surfacePointToNearestOrigVert(sp);
                 outVMap[vIntr] = intrDst.vertex(nearestV);
                 const Vector3 projPos = sp.interpolate(extGeomDst.vertexPositions);
@@ -1413,12 +1459,42 @@ namespace minimalmatching
                 (void)exactHit;
                 outTargetFace[vIntr] = bestF;
             }
+
+            // A vertex with no previous correspondence takes the target of the nearest vertex that has one
+            // (breadth-first over the source mesh). It used to be sent to vertex 0 / face 0 of the other mesh,
+            // which centres its band on an unrelated place: on a 1,550-vertex genus-2 pair with 14 blank
+            // entries that lost 101 correspondences (tests/fix_tests_c2f.h), forcing a full re-registration.
+            std::vector<size_t> frontier;
+            for (size_t v = 0; v < extSrc.nVertices(); ++v)
+            {
+                if (hasTarget[v]) frontier.push_back(v);
+            }
+            if (frontier.empty())
+            {
+                throw std::runtime_error("runWarmStartedBandedRefinement: the previous correspondence is empty");
+            }
+            for (size_t head = 0; head < frontier.size(); ++head)
+            {
+                const Vertex vSrc = intrSrc.vertex(frontier[head]);
+                for (Vertex nb : vSrc.adjacentVertices())
+                {
+                    const size_t ni = nb.getIndex();
+                    if (hasTarget[ni]) continue;
+                    hasTarget[ni] = 1;
+                    outVMap[nb] = outVMap[vSrc];
+                    outTargetFace[nb] = outTargetFace[vSrc];
+                    ++outInpainted;
+                    frontier.push_back(ni);
+                }
+            }
         };
 
         VertexData<Face> targetFaceAtoB, targetFaceBtoA;
         VertexData<Vertex> intrVMapAtoB, intrVMapBtoA;
-        mapPrevExtToIntr(meshA, meshB, geomB, intrMeshA, intrMeshB, *hint.prevExtPosA, targetFaceAtoB, intrVMapAtoB);
-        mapPrevExtToIntr(meshB, meshA, geomA, intrMeshB, intrMeshA, *hint.prevExtPosB, targetFaceBtoA, intrVMapBtoA);
+        mapPrevExtToIntr(meshA, meshB, geomB, intrMeshA, intrMeshB, *hint.prevExtPosA, targetFaceAtoB, intrVMapAtoB,
+                         result.stats.warmStartInpaintedA);
+        mapPrevExtToIntr(meshB, meshA, geomA, intrMeshB, intrMeshA, *hint.prevExtPosB, targetFaceBtoA, intrVMapBtoA,
+                         result.stats.warmStartInpaintedB);
         result.upsampledExtPosA = *hint.prevExtPosA;
 
         CohomologyBasis cohomA, cohomB;
@@ -1432,6 +1508,7 @@ namespace minimalmatching
             // Exact algebraic homology transfer Phi_t = Phi_{t-1} * Psi_{T_t -> T_{t-1}} in Sp(2g, Z):
             // zero correspondence noise across narrow high-genus bridges!
             finePhi = *hint.exactFinePhi;
+            result.stats.finePhiSource = "transferred";
             result.stats.finePhiSymplectic = true;
             result.stats.finePhiReverseConsistent = true;
             result.stats.finePhiUnanimousCols = 2 * g;
@@ -1445,15 +1522,26 @@ namespace minimalmatching
             if (finePhiRes.symplecticAtoB)
             {
                 finePhi = finePhiRes.PhiAtoB;
+                result.stats.finePhiSource = "inferred";
                 result.stats.finePhiSymplectic = true;
                 result.stats.finePhiReverseConsistent = finePhiRes.reverseConsistent;
+                result.stats.finePhiRawReverseConsistent = finePhiRes.rawReverseConsistent;
                 result.stats.finePhiUnanimousCols = finePhiRes.unanimousColsAtoB;
                 result.stats.finePhiRepairedCols = finePhiRes.repairedColsAtoB;
+                result.stats.finePhiUnconfirmed = (finePhiRes.repairedColsAtoB > 0 || finePhiRes.repairedColsBtoA > 0) &&
+                                                  !finePhiRes.rawReverseConsistent;
+                result.stats.finePhiUnconfirmedCols =
+                    result.stats.finePhiUnconfirmed ? finePhiRes.repairedColsAtoB + finePhiRes.repairedColsBtoA : 0;
             }
             else if (hint.prevFinePhi != nullptr &&
                      CohomologyBasis::isSymplectic(*hint.prevFinePhi, cohomA.J, cohomB.J))
             {
+                // Inference from the warm-start map failed. The previous matrix is reused on symplecticity
+                // alone; the flags below are kept for callers that read them, but they are not evidence here,
+                // which finePhiSource says.
                 finePhi = *hint.prevFinePhi;
+                result.stats.finePhiSource = "previous";
+                result.stats.finePhiUnconfirmed = true;
                 result.stats.finePhiSymplectic = true;
                 result.stats.finePhiReverseConsistent = true;
                 result.stats.finePhiUnanimousCols = 2 * g;
@@ -1615,6 +1703,18 @@ namespace minimalmatching
             recenterTargetFaces(intrMeshB, fineIntrPosB, targetFaceBtoA);
             runPass(activeK, epsSchedule, fineIntrPosA, fineIntrPosB, fineExtStats,
                     recenterPasses >= opts.fineMaxRecenterPasses);
+        }
+
+        result.stats.stokesAborted = stokesAborted;
+        if (stokesAborted)
+        {
+            // The last pass stopped at the winding check and produced no correspondence. Whatever an earlier
+            // pass left in the maps belongs to a different band, so it must not be returned next to this
+            // pass's statistics, and nothing below may read it: every vertex is reported unmapped.
+            fineIntrPosA = VertexData<SurfacePoint>(intrMeshA);
+            fineIntrPosB = VertexData<SurfacePoint>(intrMeshB);
+            fineExtStats.missingA = intrMeshA.nVertices();
+            fineExtStats.missingB = intrMeshB.nVertices();
         }
 
         result.extPosA = VertexData<SurfacePoint>(meshA);

@@ -442,7 +442,15 @@ namespace minimalmatching
             int solvedGenus = 0;
             bool stokesChecked = false;
             size_t stokesFailedA = 0, stokesFailedB = 0;
+            InitDiagnostics initDiag;
+            bool phiUnconfirmed = false; // the homology map rests on repaired or reused evidence
+            int phiUnconfirmedCols = 0;
+            bool usedC2FStats = false;
             auto recordStokes = [&](const CoarseToFineStats& cs) {
+                initDiag = cs.coarseInitDiagnostics;
+                phiUnconfirmed = cs.finePhiUnconfirmed;
+                phiUnconfirmedCols = cs.finePhiUnconfirmedCols;
+                usedC2FStats = true;
                 stokesChecked = true;
                 stokesFailedA = (cs.fineVA > cs.collarDegOkA) ? (cs.fineVA - cs.collarDegOkA) : 0;
                 stokesFailedB = (cs.fineVB > cs.collarDegOkB) ? (cs.fineVB - cs.collarDegOkB) : 0;
@@ -564,7 +572,8 @@ namespace minimalmatching
                         CoarseToFineResult wsRes = runWarmStartedBandedRefinement(
                             sMeshA, sGeomA, sMeshB, sGeomB, hint, wsLandmarks, c2fOpts);
 
-                        if (wsRes.stats.extractionStats.missingA == 0 && wsRes.stats.extractionStats.missingB == 0)
+                        if (!wsRes.stats.stokesAborted &&
+                            wsRes.stats.extractionStats.missingA == 0 && wsRes.stats.extractionStats.missingB == 0)
                         {
                             outMapA = std::move(wsRes.extPosA);
                             outMapB = std::move(wsRes.extPosB);
@@ -576,10 +585,11 @@ namespace minimalmatching
                             recordStokes(wsRes.stats);
                             return;
                         }
-                        if (opts.verbose)
+                        // Always reported: the fallback costs a full registration and used to be invisible.
                         {
                             std::cout << "  [WarmStart fallback] " << subjectName
-                                      << ": missing=(" << wsRes.stats.extractionStats.missingA << ","
+                                      << (wsRes.stats.stokesAborted ? ": stopped at the winding check" : ": incomplete map")
+                                      << ", missing=(" << wsRes.stats.extractionStats.missingA << ","
                                       << wsRes.stats.extractionStats.missingB << "), Stokes=("
                                       << wsRes.stats.collarDegOkA << "/" << wsRes.stats.fineVA << ","
                                       << wsRes.stats.collarDegOkB << "/" << wsRes.stats.fineVB << "), collarTouch=("
@@ -590,10 +600,7 @@ namespace minimalmatching
                     }
                     catch (const std::exception& e)
                     {
-                        if (opts.verbose)
-                        {
-                            std::cout << "  [WarmStart fallback] " << subjectName << ": exception: " << e.what() << std::endl;
-                        }
+                        std::cout << "  [WarmStart fallback] " << subjectName << ": " << e.what() << std::endl;
                     }
                     catch (...)
                     {
@@ -714,6 +721,8 @@ namespace minimalmatching
                     phiRes.reverseConsistent = true;
                 }
 
+                initDiag = solver.lastInitDiagnostics;
+                usedC2FStats = false; // dense solve: the initializer's own report applies
                 solver.initializationSection.resize(0);
                 releaseUnusedHeapPages();
 
@@ -827,6 +836,12 @@ namespace minimalmatching
                 out.qa.slicesTotalA = extStats.nSlicesA;
                 out.qa.missingA = extStats.missingA;
                 out.qa.genus = solvedGenus;
+                out.qa.negativeOnlyA = extStats.negativeOnlyA;
+                out.qa.poseAmbiguous = initDiag.available && initDiag.poseAmbiguous;
+                out.qa.phiRepaired = usedC2FStats ? phiUnconfirmed : (initDiag.available && initDiag.phiRepaired);
+                out.qa.phiRepairedCols =
+                    usedC2FStats ? phiUnconfirmedCols : (initDiag.available ? initDiag.phiRepairedCols : 0);
+                out.qa.reflectionFitsBetter = initDiag.available && initDiag.reflectionFitsBetter;
                 out.qa.stokesChecked = stokesChecked;
                 out.qa.stokesFailedA = stokesFailedA;
                 out.qa.stokesFailedB = stokesFailedB;
@@ -1017,18 +1032,30 @@ namespace minimalmatching
         meshes.reserve(subjects.size());
         geoms.reserve(subjects.size());
 
+        // What each file says about its coordinate system, and how component cleanup renumbered its vertices.
+        // Landmark loading needs both (fiducial conversion, and remapping of index-based .pinned landmarks).
+        std::vector<MeshFileInfo> meshInfos;
+        std::vector<std::vector<size_t>> cleanupOldToNew;
+        meshInfos.reserve(subjects.size());
+        cleanupOldToNew.reserve(subjects.size());
+
         for (const SubjectEntry& se : subjects)
         {
-            auto [m, g] = readManifoldSurfaceMeshAuto(se.meshPath);
+            MeshFileInfo info;
+            auto [m, g] = readManifoldSurfaceMeshAuto(se.meshPath, &info);
+            std::vector<size_t> oldToNew;
             if (opts.keepLargestComponent && m->nConnectedComponents() > 1)
             {
                 auto clean = keepLargestConnectedComponent(m, g);
+                if (clean.modified) oldToNew = clean.oldToNewVertex;
                 if (opts.verbose && clean.modified)
                 {
                     std::cout << "[CohortAtlas] Cleaned '" << se.name << "': " << clean.originalComponents
                               << " components -> 1 (removed " << clean.removedFaces << " faces)" << std::endl;
                 }
             }
+            meshInfos.push_back(std::move(info));
+            cleanupOldToNew.push_back(std::move(oldToNew));
             names.push_back(se.name.empty() ? std::filesystem::path(se.meshPath).stem().string() : se.name);
             meshes.push_back(std::move(m));
             geoms.push_back(std::move(g));
@@ -1069,17 +1096,57 @@ namespace minimalmatching
                                       ? tplIdx
                                       : selectMedoidTemplateIndex(meshes, geoms, preReps);
             effOpts.templateIndex = chosenTpl;
-            if (!subjects[static_cast<size_t>(chosenTpl)].landmarkPath.empty())
+            const size_t tpl = static_cast<size_t>(chosenTpl);
+            if (!subjects[tpl].landmarkPath.empty())
             {
-                const std::string& tplLmPath = subjects[static_cast<size_t>(chosenTpl)].landmarkPath;
+                const std::string& tplLmPath = subjects[tpl].landmarkPath;
+                std::vector<std::string> withoutLandmarks;
                 for (size_t i = 0; i < subjects.size(); ++i)
                 {
-                    if (static_cast<int>(i) == chosenTpl || subjects[i].landmarkPath.empty()) continue;
-                    subjectLms[i] = loadLandmarksPairAuto(
-                        tplLmPath, subjects[i].landmarkPath,
-                        *meshes[static_cast<size_t>(chosenTpl)], *geoms[static_cast<size_t>(chosenTpl)],
-                        *meshes[i], *geoms[i]);
+                    if (i == tpl) continue;
+                    if (subjects[i].landmarkPath.empty())
+                    {
+                        withoutLandmarks.push_back(names[i]);
+                        continue;
+                    }
+                    LandmarkLoadOptions lmOpts;
+                    lmOpts.meshCoordinateSystemA = meshInfos[tpl].coordinateSystem;
+                    lmOpts.meshCoordinateSystemB = meshInfos[i].coordinateSystem;
+                    lmOpts.oldToNewVertexA = cleanupOldToNew[tpl].empty() ? nullptr : &cleanupOldToNew[tpl];
+                    lmOpts.oldToNewVertexB = cleanupOldToNew[i].empty() ? nullptr : &cleanupOldToNew[i];
+                    LandmarkLoadReport lmReport;
+                    try
+                    {
+                        subjectLms[i] = loadLandmarksPairAuto(
+                            tplLmPath, subjects[i].landmarkPath,
+                            *meshes[tpl], *geoms[tpl], *meshes[i], *geoms[i], 1.0, lmOpts, &lmReport);
+                    }
+                    catch (const std::exception& e)
+                    {
+                        throw std::runtime_error("landmarks of subject '" + names[i] + "' (" + subjects[i].landmarkPath +
+                                                 ") against template '" + names[tpl] + "' (" + tplLmPath + "): " + e.what());
+                    }
+                    for (const std::string& w : lmReport.warnings)
+                    {
+                        std::cerr << "[CohortAtlas] Landmark warning for '" << names[i] << "': " << w << std::endl;
+                    }
                 }
+                if (!withoutLandmarks.empty())
+                {
+                    std::cerr << "[CohortAtlas] Warning: " << withoutLandmarks.size()
+                              << " subject(s) have no landmark file and are registered without landmarks:";
+                    for (const auto& n : withoutLandmarks) std::cerr << " " << n;
+                    std::cerr << std::endl;
+                }
+            }
+            else
+            {
+                // Landmarks are expressed as template-subject pairs, so nothing can be used without the template's.
+                size_t nWith = 0;
+                for (const auto& se : subjects) nWith += se.landmarkPath.empty() ? 0 : 1;
+                std::cerr << "[CohortAtlas] Warning: the template '" << names[tpl] << "' has no landmark file, so the "
+                          << "landmark files of " << nWith << " other subject(s) are NOT used. Give the template a "
+                          << "landmark file, or choose a template that has one with --template." << std::endl;
             }
         }
 
@@ -1167,6 +1234,10 @@ namespace minimalmatching
         // homology transfer Phi^(t) = Phi^(t-1) * Psi_{T^(t) -> T^(t-1)} in Sp(2g, Z) on iter t >= 2
         std::vector<VertexData<SurfacePoint>> prevExtA(N), prevExtB(N);
         std::vector<Eigen::MatrixXi> prevPhi(N);
+        // A warm start keeps the homology class of the previous iteration, so a map that had no independent
+        // confirmation then has none now. These carry that caveat forward until a full solve replaces it.
+        std::vector<char> prevPhiUnconfirmed(N, 0);
+        std::vector<int> prevPhiUnconfirmedCols(N, 0);
         std::vector<uint8_t> hasPrevMap(N, 0);
         std::vector<uint8_t> prevIsSyntheticIdentity(N, 0);
         double lastTemplateShiftMM = 0.0;
@@ -1219,8 +1290,10 @@ namespace minimalmatching
                         }
                         else
                         {
+                            // The basis change could not be computed; the identity is a guess.
                             const int twoG = 2 * res.topologyCheck.expectedGenus;
                             prevPhi[i] = Eigen::MatrixXi::Identity(twoG, twoG);
+                            prevPhiUnconfirmed[i] = 1;
                         }
                     }
                     hasPrevMap[i] = 1;
@@ -1273,6 +1346,13 @@ namespace minimalmatching
                     *meshes[i], *geoms[i],
                     res.subjectNames[i], iter, lms, opts, wsA, wsB, wsPhi, wsExactPhi);
 
+                if (reg.qa.usedWarmStart && prevPhiUnconfirmed[i] && !reg.qa.phiRepaired)
+                {
+                    reg.qa.phiRepaired = true;
+                    reg.qa.phiRepairedCols = prevPhiUnconfirmedCols[i];
+                }
+                prevPhiUnconfirmed[i] = reg.qa.phiRepaired ? 1 : 0;
+                prevPhiUnconfirmedCols[i] = reg.qa.phiRepairedCols;
                 iterQA[i] = reg.qa;
                 if (!reg.qa.succeeded)
                 {
@@ -1640,21 +1720,40 @@ namespace minimalmatching
         try
         {
             const std::string tplPath = (fs::path(atlasDir) / "atlas_template.vtk").string();
-            auto [tplMesh, tplGeom] = readManifoldSurfaceMeshAuto(tplPath);
+            MeshFileInfo tplInfo, subjInfo;
+            auto [tplMesh, tplGeom] = readManifoldSurfaceMeshAuto(tplPath, &tplInfo);
             ShapeModel model = loadShapeModel(atlasDir);
-            auto [subjMesh, subjGeom] = readManifoldSurfaceMeshAuto(subjectMeshPath);
+            auto [subjMesh, subjGeom] = readManifoldSurfaceMeshAuto(subjectMeshPath, &subjInfo);
 
+            std::vector<size_t> subjOldToNew;
             if (opts.keepLargestComponent && subjMesh->nConnectedComponents() > 1)
             {
-                keepLargestConnectedComponent(subjMesh, subjGeom);
+                auto clean = keepLargestConnectedComponent(subjMesh, subjGeom);
+                if (clean.modified) subjOldToNew = clean.oldToNewVertex;
             }
 
             std::vector<Landmark> lms;
+            if (templateLandmarkPath.empty() != subjectLandmarkPath.empty())
+            {
+                throw std::runtime_error("template and subject landmark files must be given together");
+            }
             if (!templateLandmarkPath.empty() && !subjectLandmarkPath.empty())
             {
+                // The template lives in the atlas frame (centred, and rescaled in shape space). Fiducials placed
+                // on an original scan do not lie on it; the loader's distance check reports that instead of
+                // snapping them to unrelated vertices.
+                LandmarkLoadOptions lmOpts;
+                lmOpts.meshCoordinateSystemA = tplInfo.coordinateSystem;
+                lmOpts.meshCoordinateSystemB = subjInfo.coordinateSystem;
+                lmOpts.oldToNewVertexB = subjOldToNew.empty() ? nullptr : &subjOldToNew;
+                LandmarkLoadReport lmReport;
                 lms = loadLandmarksPairAuto(
                     templateLandmarkPath, subjectLandmarkPath,
-                    *tplMesh, *tplGeom, *subjMesh, *subjGeom);
+                    *tplMesh, *tplGeom, *subjMesh, *subjGeom, 1.0, lmOpts, &lmReport);
+                for (const std::string& w : lmReport.warnings)
+                {
+                    std::cerr << "[Projection] Landmark warning: " << w << std::endl;
+                }
             }
 
             out = projectSubjectOntoAtlasInMemory(

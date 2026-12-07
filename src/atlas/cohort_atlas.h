@@ -73,6 +73,11 @@ namespace minimalmatching
         bool stokesChecked = false; // true when the coarse-to-fine winding check ran
         size_t stokesFailedA = 0;   // template-side slices that failed it
         size_t stokesFailedB = 0;   // subject-side slices that failed it
+        size_t negativeOnlyA = 0;   // template-side slices holding only a -1 vortex
+        bool poseAmbiguous = false; // the initializer found several equally good poses (symmetric shape)
+        bool phiRepaired = false;   // the homology map needed repair and has no independent confirmation
+        int phiRepairedCols = 0;
+        bool reflectionFitsBetter = false; // a mirrored pose fits better than every rotation
     };
 
     // The verdict of the shared quality gate for one template -> subject registration.
@@ -92,6 +97,11 @@ namespace minimalmatching
         in.invertedA = q.invertedFacesA;
         in.phiChecked = (q.genus >= 1) && q.succeeded;
         in.phiExact = q.phiExact;
+        in.negativeOnlyA = q.negativeOnlyA;
+        in.poseAmbiguous = q.poseAmbiguous;
+        in.phiRepaired = q.phiRepaired;
+        in.phiRepairedCols = q.phiRepairedCols;
+        in.reflectionFitsBetter = q.reflectionFitsBetter;
         in.stokesChecked = q.stokesChecked;
         in.stokesFailedA = q.stokesFailedA;
         RegistrationQAVerdict v = evaluateRegistrationQA(in, th);

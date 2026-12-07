@@ -111,6 +111,32 @@ namespace minimalmatching
         int totalNegZerosA = 0;
         int totalPosZerosB = 0;
         int totalNegZerosB = 0;
+        // Slices that contain no +1 vortex but at least one -1 vortex. The position reported for such a
+        // slice is the location of a -1 vortex, which is not a correspondence.
+        size_t negativeOnlyA = 0;
+        size_t negativeOnlyB = 0;
+    };
+
+    // What the last initialization learned about the pair, for the caller's quality report.
+    struct InitDiagnostics
+    {
+        bool available = false; // an initializer has run since construction
+
+        // Rigid pose search (runs in AUTO without landmarks and in PROCRUSTES mode).
+        bool poseSearchRan = false;
+        double bestProperPoseCost = 0.0;   // best cost over rotations
+        double bestImproperPoseCost = 0.0; // best cost over reflections (never used as the pose)
+        bool poseAmbiguous = false;        // several rotations fit equally well: the shape looks symmetric
+        int nearTiedProperPoses = 1;
+        // A reflection fits better than every rotation, but not by enough to be sure the pair is mirrored
+        // (near-symmetric shapes such as a pelvis). Measured: a mirrored pelvis gives a cost ratio of 0.87 and
+        // a mirrored hand 0.95, against 1.15 and 1.06 for the same pairs unmirrored.
+        bool reflectionFitsBetter = false;
+
+        // Homology map (genus >= 1).
+        bool phiRepaired = false;          // needed repair and has no independent (raw) confirmation
+        int phiRepairedCols = 0;           // number of columns repaired (both directions)
+        bool explicitPhiDisagrees = false; // a supplied Phi was kept although the initial map implies another
     };
 
 
@@ -197,6 +223,9 @@ namespace minimalmatching
         double evaluateGinzburgLandauEnergy(double epsilon) const;
 
         MinimalMatchingOptions options;
+        InitDiagnostics lastInitDiagnostics; // filled by every initializer
+        // Throws unless a section of the right size exists (and, for genus >= 1, the bundle is built).
+        void requireSectionOrThrow(const char* what) const;
         double EPSILON = 0.001;
         double EPSILON0 = 1;
 

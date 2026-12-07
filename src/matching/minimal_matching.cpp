@@ -75,6 +75,77 @@ namespace minimalmatching
             return a - M_PI;
         }
 
+        // The solver computes orientation-preserving maps only; a mirrored target cannot be matched as given.
+        std::string mirroredInputMessage(const char* context, const std::string& evidence)
+        {
+            std::ostringstream oss;
+            oss << context << ": the target looks like a mirror image of the source (" << evidence << "). "
+                << "This solver computes orientation-preserving maps, so a left/right pair cannot be matched as given. "
+                << "Mirror one mesh first (negate one coordinate and reverse the vertex order of every face), "
+                << "then run again.";
+            return oss.str();
+        }
+
+        // True when a reflected pose fits at least 3 % better than the best rotation.
+        bool reflectionClearlyBetter(double properCost, double improperCost)
+        {
+            return properCost > 0.0 && improperCost < 0.97 * properCost;
+        }
+
+        // Evidence about the inferred homology map that every initializer must act on or record.
+        void recordPhiEvidence(const char* context, const PhiInferenceResult& phiRes, InitDiagnostics& diag)
+        {
+            if (phiRes.antiSymplecticAtoB)
+            {
+                // The repair step can turn a reflection into a symplectic matrix, so this is a stop even when
+                // the returned Phi passes the symplectic check.
+                throw std::runtime_error(mirroredInputMessage(
+                    context, "the initial map reverses orientation on the handles: Phi^T J_B Phi == -J_A"));
+            }
+            diag.phiRepaired = (phiRes.repairedColsAtoB > 0 || phiRes.repairedColsBtoA > 0) &&
+                               !phiRes.rawReverseConsistent;
+            diag.phiRepairedCols = phiRes.repairedColsAtoB + phiRes.repairedColsBtoA;
+        }
+
+        // Records the rigid pose search of PROCRUSTES mode.
+        //
+        // The pose costs alone never stop a run. On a near-symmetric bone a reflected pose can fit far better
+        // than every rotation the search tried simply because the search missed the right rotation: the
+        // six-subject pelvis atlas test (P3.4a) has a correctly oriented subject with a reflection cost of
+        // 1.5e2 against 4.4e2, and it registers to 0.15 mean edge lengths. The costs raise a warning; a stop
+        // needs homological evidence (recordPhiEvidence, or no symplectic map at all).
+        void recordPoseSearchResult(const char* context, const ProcrustesInitResult& procRes, InitDiagnostics& diag)
+        {
+            diag.poseSearchRan = true;
+            diag.bestProperPoseCost = procRes.bestProperPoseCost;
+            diag.bestImproperPoseCost = procRes.bestImproperPoseCost;
+            diag.poseAmbiguous = procRes.poseAmbiguous;
+            diag.nearTiedProperPoses = procRes.nearTiedProperPoses;
+            diag.reflectionFitsBetter = !procRes.poseAmbiguous &&
+                                        reflectionClearlyBetter(procRes.bestProperPoseCost, procRes.bestImproperPoseCost);
+            std::cout << std::scientific << std::setprecision(3) << "[" << context << "] Pose check: best rotation cost="
+                      << procRes.bestProperPoseCost << ", best reflection cost=" << procRes.bestImproperPoseCost
+                      << ", tied rotations=" << procRes.nearTiedProperPoses << std::defaultfloat << std::endl;
+        }
+
+        // A supplied Phi is kept even when the initial correspondence implies a different one; say so.
+        void noteExplicitPhiDisagreementImpl(const char* context, const PhiInferenceResult& phiRes, bool explicitPhiActive,
+                                             const Eigen::MatrixXi& activePhi, InitDiagnostics& diag)
+        {
+            if (explicitPhiActive)
+            {
+                // The inferred map is not the one used, so how it was obtained is not a caveat on the result.
+                diag.phiRepaired = false;
+                diag.phiRepairedCols = 0;
+            }
+            if (!explicitPhiActive || phiRes.PhiAtoB.size() == 0 || phiRes.PhiAtoB == activePhi) return;
+            diag.explicitPhiDisagrees = true;
+            std::cerr << "[" << context << "] Warning: the supplied homology map (--phi) differs from the one implied by "
+                      << "the initial correspondence" << (phiRes.symplecticAtoB ? "" : " (which is itself not symplectic)")
+                      << ". The supplied map is used; check that the .phi file belongs to this pair of meshes."
+                      << std::endl;
+        }
+
         std::string formatNonSymplecticDiagnostic(const char* context,
                                                   const Eigen::MatrixXi& Phi,
                                                   const Eigen::MatrixXi& J_A,
@@ -93,7 +164,19 @@ namespace minimalmatching
             {
                 oss << "Dimension mismatch: expected " << J_B.rows() << "x" << J_A.rows() << ".\n";
             }
-            oss << "Hint: rigidly align the meshes before closest-point initialization, or supply an explicit --phi file.";
+            if (Phi.rows() == J_B.rows() && Phi.cols() == J_A.rows() &&
+                CohomologyBasis::isAntiSymplectic(Phi, J_A, J_B))
+            {
+                oss << "This matrix reverses orientation (Phi^T * J_B * Phi == -J_A): the target is a mirror image of "
+                    << "the source, or one mesh has inverted face winding. Mirror one mesh (negate one coordinate and "
+                    << "reverse the vertex order of every face) and run again.";
+            }
+            else
+            {
+                oss << "Likely causes, most common first: (1) the target is a mirror image of the source (a left/right "
+                    << "pair); (2) the initial correspondence is too poor near a handle - add landmarks or try another "
+                    << "--init-mode; (3) an explicit --phi file that does not belong to this pair of meshes.";
+            }
             return oss.str();
         }
 
@@ -1411,6 +1494,9 @@ namespace minimalmatching
             PhiInferenceResult phiRes = CohomologyBasis::inferHomologyMapConsensus(
                 mesh_A, geometry_A, cohom_A, mesh_B, geometry_B, cohom_B,
                 nearestVertAtoB, nearestVertBtoA);
+            lastInitDiagnostics = InitDiagnostics{};
+            lastInitDiagnostics.available = true;
+            recordPhiEvidence("closestPointInitialization", phiRes, lastInitDiagnostics);
             if (!phiRes.symplecticAtoB)
             {
                 throw std::runtime_error(formatNonSymplecticDiagnostic(
@@ -1559,6 +1645,13 @@ namespace minimalmatching
                 mesh_A, geometry_A, cohom_A, mesh_B, geometry_B, cohom_B,
                 specRes.vertexMapAtoB, specRes.vertexMapBtoA);
             if (outPhiResult != nullptr) *outPhiResult = phiRes;
+            lastInitDiagnostics = InitDiagnostics{};
+            lastInitDiagnostics.available = true;
+            recordPhiEvidence("spectralInitialization", phiRes, lastInitDiagnostics);
+            noteExplicitPhiDisagreementImpl("spectralInitialization", phiRes,
+                                            poincareBundle.isBuilt() && homologyMapExplicitlySet,
+                                            poincareBundle.isBuilt() ? poincareBundle.homologyMap() : Eigen::MatrixXi(),
+                                            lastInitDiagnostics);
 
             if (!poincareBundle.isBuilt() || (!homologyMapExplicitlySet && allowAutoInferPhi))
             {
@@ -1623,12 +1716,21 @@ namespace minimalmatching
             mesh_A, pos_A, mesh_B, pos_B, landmarks, 25, options.numThreads,
             &extrinsic_geometry_A, &extrinsic_geometry_B);
 
+        lastInitDiagnostics = InitDiagnostics{};
+        lastInitDiagnostics.available = true;
+        recordPoseSearchResult("procrustesInitialization", procRes, lastInitDiagnostics);
+
         if (surfaceGenus >= 1)
         {
             PhiInferenceResult phiRes = CohomologyBasis::inferHomologyMapConsensus(
                 mesh_A, geometry_A, cohom_A, mesh_B, geometry_B, cohom_B,
                 procRes.vertexMapAtoB, procRes.vertexMapBtoA);
             if (outPhiResult != nullptr) *outPhiResult = phiRes;
+            recordPhiEvidence("procrustesInitialization", phiRes, lastInitDiagnostics);
+            noteExplicitPhiDisagreementImpl("procrustesInitialization", phiRes,
+                                            poincareBundle.isBuilt() && homologyMapExplicitlySet,
+                                            poincareBundle.isBuilt() ? poincareBundle.homologyMap() : Eigen::MatrixXi(),
+                                            lastInitDiagnostics);
 
             if (!poincareBundle.isBuilt() || (!homologyMapExplicitlySet && allowAutoInferPhi))
             {
@@ -1640,6 +1742,13 @@ namespace minimalmatching
                 }
                 if (!phiRes.symplecticAtoB)
                 {
+                    if (lastInitDiagnostics.reflectionFitsBetter)
+                    {
+                        throw std::runtime_error(mirroredInputMessage(
+                            "procrustesInitialization",
+                            "a reflected pose fits better than any rotation, and no orientation-preserving homology map "
+                            "could be inferred"));
+                    }
                     throw std::runtime_error(formatNonSymplecticDiagnostic(
                         "procrustesInitialization (consensus auto-Phi)", phiRes.PhiAtoB, cohom_A.J, cohom_B.J));
                 }
@@ -1735,6 +1844,7 @@ namespace minimalmatching
             InitMode mode = InitMode::SPECTRAL;
             bool valid = false;
             int topoTier = 0; // 3 = symp + revCons + 0 repairs, 2 = symp + revCons, 1 = symp, 0 = invalid
+            bool orientationReversing = false; // raw Phi is anti-symplectic: this candidate maps onto a mirror image
             double totalScore = std::numeric_limits<double>::infinity();
             PhiInferenceResult phiRes;
             InitCandidateMetrics geomMetrics;
@@ -1760,6 +1870,13 @@ namespace minimalmatching
                     cand.topoTier = 1;
                 else
                     cand.topoTier = 0;
+                if (cand.phiRes.antiSymplecticAtoB)
+                {
+                    // Never preferred over a candidate that preserves orientation; if it is all there is,
+                    // the selection below reports a mirrored pair.
+                    cand.orientationReversing = true;
+                    cand.topoTier = 0;
+                }
             }
             else
             {
@@ -1790,6 +1907,11 @@ namespace minimalmatching
             cand.totalScore = cand.geomMetrics.combinedScore() - unanimBonus;
         };
 
+        lastInitDiagnostics = InitDiagnostics{};
+        lastInitDiagnostics.available = true;
+        bool poseMirrorSuspected = false;
+        std::string failureProc, failureSpec; // why a candidate could not be built
+
         auto buildSpectralCandidate = [&]() -> AutoCandidate {
             AutoCandidate cand;
             cand.mode = InitMode::SPECTRAL;
@@ -1814,9 +1936,19 @@ namespace minimalmatching
                 cand.fMapBtoA = std::move(specRes.targetFaceBtoA);
                 evaluateCandidate(cand);
             }
+            catch (const std::bad_alloc&)
+            {
+                throw;
+            }
+            catch (const std::exception& e)
+            {
+                cand.valid = false;
+                failureSpec = e.what();
+            }
             catch (...)
             {
                 cand.valid = false;
+                failureSpec = "unknown error";
             }
             return cand;
         };
@@ -1829,6 +1961,15 @@ namespace minimalmatching
                 ProcrustesInitResult procRes = computeProcrustesInitialization(
                     mesh_A, pos_A, mesh_B, pos_B, solverLandmarks, 25, options.numThreads,
                     &extrinsic_geometry_A, &extrinsic_geometry_B);
+                lastInitDiagnostics.poseSearchRan = true;
+                lastInitDiagnostics.bestProperPoseCost = procRes.bestProperPoseCost;
+                lastInitDiagnostics.bestImproperPoseCost = procRes.bestImproperPoseCost;
+                lastInitDiagnostics.poseAmbiguous = procRes.poseAmbiguous;
+                lastInitDiagnostics.nearTiedProperPoses = procRes.nearTiedProperPoses;
+                lastInitDiagnostics.reflectionFitsBetter =
+                    !procRes.poseAmbiguous &&
+                    reflectionClearlyBetter(procRes.bestProperPoseCost, procRes.bestImproperPoseCost);
+                poseMirrorSuspected = procRes.mirrorSuspected;
                 if (canLocalRefine)
                 {
                     refineVertexMapLocalSimilarity(
@@ -1844,9 +1985,19 @@ namespace minimalmatching
                 cand.fMapBtoA = std::move(procRes.targetFaceBtoA);
                 evaluateCandidate(cand);
             }
+            catch (const std::bad_alloc&)
+            {
+                throw; // out of memory is not "this candidate did not work"
+            }
+            catch (const std::exception& e)
+            {
+                cand.valid = false;
+                failureProc = e.what();
+            }
             catch (...)
             {
                 cand.valid = false;
+                failureProc = "unknown error";
             }
             return cand;
         };
@@ -1893,7 +2044,8 @@ namespace minimalmatching
 
             if (!procCand.valid && !specCand.valid)
             {
-                throw std::runtime_error("autoInitialization: both Procrustes and Spectral candidates failed.");
+                throw std::runtime_error("autoInitialization: both candidates failed. Procrustes: " + failureProc +
+                                         ". Spectral: " + failureSpec + ".");
             }
             else if (!specCand.valid)
             {
@@ -1943,12 +2095,38 @@ namespace minimalmatching
 
         if (!chosen.valid)
         {
-            throw std::runtime_error("autoInitialization: failed to produce a valid initialization candidate.");
+            throw std::runtime_error("autoInitialization: failed to produce a valid initialization candidate." +
+                                     (failureProc.empty() ? std::string() : " Procrustes: " + failureProc + ".") +
+                                     (failureSpec.empty() ? std::string() : " Spectral: " + failureSpec + "."));
+        }
+
+        // A reflected pose that fits clearly better than every rotation means the target is a mirror image.
+        if (lastInitDiagnostics.poseSearchRan)
+        {
+            std::cout << std::scientific << std::setprecision(3) << "[AutoInit] Pose check: best rotation cost="
+                      << lastInitDiagnostics.bestProperPoseCost << ", best reflection cost="
+                      << lastInitDiagnostics.bestImproperPoseCost << ", tied rotations="
+                      << lastInitDiagnostics.nearTiedProperPoses << std::defaultfloat << std::endl;
+        }
+        // A decisive pose result (poseMirrorSuspected) is reported through reflectionFitsBetter, not thrown:
+        // see recordPoseSearchResult for the measured false positive.
+        if (chosen.orientationReversing)
+        {
+            throw std::runtime_error(mirroredInputMessage(
+                "autoInitialization", "the initial map reverses orientation on the handles: Phi^T J_B Phi == -J_A"));
         }
 
         if (surfaceGenus >= 1)
         {
             if (outPhiResult != nullptr) *outPhiResult = chosen.phiRes;
+            lastInitDiagnostics.phiRepaired =
+                (chosen.phiRes.repairedColsAtoB > 0 || chosen.phiRes.repairedColsBtoA > 0) &&
+                !chosen.phiRes.rawReverseConsistent;
+            lastInitDiagnostics.phiRepairedCols = chosen.phiRes.repairedColsAtoB + chosen.phiRes.repairedColsBtoA;
+            noteExplicitPhiDisagreementImpl("autoInitialization", chosen.phiRes,
+                                            poincareBundle.isBuilt() && homologyMapExplicitlySet,
+                                            poincareBundle.isBuilt() ? poincareBundle.homologyMap() : Eigen::MatrixXi(),
+                                            lastInitDiagnostics);
             if (!poincareBundle.isBuilt() || (!homologyMapExplicitlySet && allowAutoInferPhi))
             {
                 if (!allowAutoInferPhi)
@@ -1959,6 +2137,16 @@ namespace minimalmatching
                 }
                 if (!chosen.phiRes.symplecticAtoB)
                 {
+                    if (lastInitDiagnostics.reflectionFitsBetter)
+                    {
+                        // Near-symmetric anatomy: the pose test alone cannot prove a mirrored pair, but together
+                        // with a homology map that cannot be made orientation-preserving it does.
+                        std::ostringstream ev;
+                        ev << std::scientific << std::setprecision(2) << "a reflected pose fits better than any rotation (cost "
+                           << lastInitDiagnostics.bestImproperPoseCost << " against " << lastInitDiagnostics.bestProperPoseCost
+                           << "), and no orientation-preserving homology map could be inferred";
+                        throw std::runtime_error(mirroredInputMessage("autoInitialization", ev.str()));
+                    }
                     throw std::runtime_error(formatNonSymplecticDiagnostic(
                         "autoInitialization (consensus auto-Phi)", chosen.phiRes.PhiAtoB, cohom_A.J, cohom_B.J));
                 }
@@ -2260,6 +2448,14 @@ namespace minimalmatching
                     complexBundleLaplacianDEC(mesh_A, geometry_A, closestPointConnection_B[v_B], closestPointCurvature_B[v_B]);
             }
 
+            // The per-slice connections and curvatures were only needed to assemble the slice Laplacians above.
+            // They are members, so without this they stay allocated (about 224 bytes per vertex pair, 5.6 GB at
+            // 5,000 x 5,000 vertices) for the lifetime of the solver.
+            closestPointConnection_A = VertexData<HalfedgeData<Vector2>>();
+            closestPointConnection_B = VertexData<HalfedgeData<Vector2>>();
+            closestPointCurvature_A = VertexData<FaceData<double>>();
+            closestPointCurvature_B = VertexData<FaceData<double>>();
+
             geometrycentral::Vector<std::complex<double>> mass_diag(nv_prod);
             for (Vertex v_A : mesh_A.vertices())
                 for (Vertex v_B : mesh_B.vertices())
@@ -2414,9 +2610,29 @@ namespace minimalmatching
 #endif
     }
 
+    // The section must exist and match the product mesh, and for genus >= 1 the bundle must be built. Called
+    // before anything reads the section, so "Refine" or "Extract" before "Initialize" is an error message
+    // instead of an out-of-bounds read.
+    void MinimalMatchingSolver::requireSectionOrThrow(const char* what) const
+    {
+        const size_t expected = mesh_A.nVertices() * mesh_B.nVertices();
+        if (static_cast<size_t>(currentSection.size()) != expected)
+        {
+            throw std::runtime_error(std::string(what) + ": there is no section to work on (size " +
+                                     std::to_string(currentSection.size()) + ", expected " + std::to_string(expected) +
+                                     "). Run an initialization first.");
+        }
+        if (surfaceGenus >= 1 && !poincareBundle.isBuilt())
+        {
+            throw std::runtime_error(std::string(what) + ": the Poincare bundle is not built; run an initialization or "
+                                                        "set the homology map first.");
+        }
+    }
+
     std::pair<VertexData<SurfacePoint>, VertexData<SurfacePoint>> MinimalMatchingSolver::extractCorrespondence(ExtractionStats* stats)
     {
         auto &psi = currentSection;
+        requireSectionOrThrow("extractCorrespondence");
 
         VertexData<SurfacePoint> pos_A(mesh_A);
         VertexData<SurfacePoint> pos_B(mesh_B);
@@ -2713,6 +2929,7 @@ namespace minimalmatching
                         else if (!negCands.empty())
                         {
                             outA[iA] = negCands[0].sp;
+                            st.negativeOnlyA++; // not a correspondence; reported so the caller can fail the run
                         }
 
                         st.totalPosZerosA += posCount;
@@ -2736,6 +2953,7 @@ namespace minimalmatching
                 localStats.missingA += cs.missingA;
                 localStats.uniquePlusOneA += cs.uniquePlusOneA;
                 localStats.extraVortexSlicesA += cs.extraVortexSlicesA;
+                localStats.negativeOnlyA += cs.negativeOnlyA;
             }
 
             // B -> A slices (Pass 1: parallel extraction; Pass 2: neighbor-coherence tie-breaking)
@@ -2823,6 +3041,7 @@ namespace minimalmatching
                         else if (!negCands.empty())
                         {
                             outB[iB] = negCands[0].sp;
+                            st.negativeOnlyB++;
                         }
 
                         st.totalPosZerosB += posCount;
@@ -2846,6 +3065,7 @@ namespace minimalmatching
                 localStats.missingB += cs.missingB;
                 localStats.uniquePlusOneB += cs.uniquePlusOneB;
                 localStats.extraVortexSlicesB += cs.extraVortexSlicesB;
+                localStats.negativeOnlyB += cs.negativeOnlyB;
             }
 
             if (stats != nullptr) *stats = localStats;
@@ -2917,6 +3137,7 @@ namespace minimalmatching
 
             localStats.totalPosZerosA += posCount;
             localStats.totalNegZerosA += negCount;
+            if (posCount == 0 && negCount > 0) localStats.negativeOnlyA++;
             if (totalNonZeroFaces == 0)
             {
                 localStats.missingA++;
@@ -2998,6 +3219,7 @@ namespace minimalmatching
 
             localStats.totalPosZerosB += posCount;
             localStats.totalNegZerosB += negCount;
+            if (posCount == 0 && negCount > 0) localStats.negativeOnlyB++;
             if (totalNonZeroFaces == 0)
             {
                 localStats.missingB++;
@@ -3564,6 +3786,7 @@ namespace minimalmatching
     void MinimalMatchingSolver::optimize(double epsilon)
     {
         auto &psi = currentSection;
+        requireSectionOrThrow("optimize");
         EPSILON = epsilon * EPSILON0;
         lastLbfgsIters = 0;
         lastCostFnCalls = 0;

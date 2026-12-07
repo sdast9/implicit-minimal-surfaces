@@ -199,7 +199,14 @@ static void disambiguateMeshNames(const std::string& pathA, const std::string& p
 // Defined next to main(); loads a mesh or throws one message naming the file and the likely cause.
 static void readInputMeshOrThrow(const std::string& path,
                                  std::unique_ptr<ManifoldSurfaceMesh>& outMesh,
-                                 std::unique_ptr<VertexPositionGeometry>& outGeom);
+                                 std::unique_ptr<VertexPositionGeometry>& outGeom,
+                                 MeshFileInfo* outInfo = nullptr);
+
+// What each input file said about itself (coordinate system) and how component cleanup renumbered its
+// vertices. Landmark loading needs both: fiducials are converted to the mesh's coordinate system, and
+// index-based (.pinned) landmarks are remapped through the cleanup map.
+MeshFileInfo MESH_INFO_A, MESH_INFO_B;
+std::vector<size_t> CLEANUP_OLD_TO_NEW_A, CLEANUP_OLD_TO_NEW_B; // empty = vertex numbering unchanged
 
 // Which solver produced the correspondence currently held. Recorded when the map is produced; it must not
 // be re-derived from the solver-mode toggle, which the user can change afterwards.
@@ -493,8 +500,16 @@ bool ensureDirectoryExists(const std::filesystem::path& dirPath)
     return std::filesystem::create_directories(dirPath, error);
 }
 
+// Fingerprints of the two homology bases a .phi file was written for. They are stored as comment lines
+//   # basis-A <16 hex digits>
+//   # basis-B <16 hex digits>
+// so files without them (and readers that do not know them) keep working.
+std::string PHI_FILE_BASIS_A, PHI_FILE_BASIS_B; // from the last .phi file read ("" if the file had none)
+
 bool loadRawPhiMatrix(const std::string& path, int g, Eigen::MatrixXi& outPhi, std::string& errMsg)
 {
+    PHI_FILE_BASIS_A.clear();
+    PHI_FILE_BASIS_B.clear();
     const int twoG = 2 * g;
     if (g < 1)
     {
@@ -514,7 +529,17 @@ bool loadRawPhiMatrix(const std::string& path, int g, Eigen::MatrixXi& outPhi, s
     while (std::getline(in, line))
     {
         const size_t hashPos = line.find('#');
-        if (hashPos != std::string::npos) line = line.substr(0, hashPos);
+        if (hashPos != std::string::npos)
+        {
+            std::istringstream comment(line.substr(hashPos + 1));
+            std::string key, value;
+            if (comment >> key >> value)
+            {
+                if (key == "basis-A") PHI_FILE_BASIS_A = value;
+                else if (key == "basis-B") PHI_FILE_BASIS_B = value;
+            }
+            line = line.substr(0, hashPos);
+        }
         std::istringstream iss(line);
         int v = 0;
         while (iss >> v)
@@ -551,6 +576,22 @@ bool loadPhiFile(const std::string& path, Eigen::MatrixXi& outPhi, std::string& 
         return false;
     }
 
+    // A Phi matrix only means something in the bases it was written for.
+    const std::string basisA = minimalMatcher->cohomologyA().basisFingerprint();
+    const std::string basisB = minimalMatcher->cohomologyB().basisFingerprint();
+    if ((!PHI_FILE_BASIS_A.empty() && PHI_FILE_BASIS_A != basisA) || (!PHI_FILE_BASIS_B.empty() && PHI_FILE_BASIS_B != basisB))
+    {
+        errMsg = "Phi file " + path + " was written for a different homology basis (file: " + PHI_FILE_BASIS_A + " / " +
+                 PHI_FILE_BASIS_B + ", these meshes: " + basisA + " / " + basisB +
+                 "). The meshes were re-exported, remeshed or re-ordered since it was saved; delete the file to infer Phi again.";
+        return false;
+    }
+    if (PHI_FILE_BASIS_A.empty() || PHI_FILE_BASIS_B.empty())
+    {
+        std::cerr << "[Phi] Warning: " << path << " carries no basis fingerprint, so it cannot be checked against these "
+                  << "meshes. Files written by this version carry one." << std::endl;
+    }
+
     const auto& J_A = minimalMatcher->cohomologyA().J;
     const auto& J_B = minimalMatcher->cohomologyB().J;
     if (!CohomologyBasis::isSymplectic(outPhi, J_A, J_B))
@@ -565,7 +606,8 @@ bool loadPhiFile(const std::string& path, Eigen::MatrixXi& outPhi, std::string& 
     return true;
 }
 
-bool savePhiFile(const std::string& path, const Eigen::MatrixXi& Phi, std::string& errMsg)
+bool savePhiFile(const std::string& path, const Eigen::MatrixXi& Phi, std::string& errMsg,
+                 const std::string& basisA = "", const std::string& basisB = "")
 {
     const std::filesystem::path p(path);
     if (p.has_parent_path() && !ensureDirectoryExists(p.parent_path()))
@@ -581,6 +623,12 @@ bool savePhiFile(const std::string& path, const Eigen::MatrixXi& Phi, std::strin
         return false;
     }
 
+    if (!basisA.empty() && !basisB.empty())
+    {
+        out << "# Homology map Phi (rows: basis of B, columns: basis of A). Valid only for the bases named below.\n";
+        out << "# basis-A " << basisA << "\n";
+        out << "# basis-B " << basisB << "\n";
+    }
     for (Eigen::Index r = 0; r < Phi.rows(); ++r)
     {
         for (Eigen::Index c = 0; c < Phi.cols(); ++c)
@@ -783,17 +831,45 @@ bool loadLandmarks(bool applyToSolver = true)
     }
     try
     {
+        LandmarkLoadOptions lmOpts;
+        lmOpts.meshCoordinateSystemA = MESH_INFO_A.coordinateSystem;
+        lmOpts.meshCoordinateSystemB = MESH_INFO_B.coordinateSystem;
+        lmOpts.oldToNewVertexA = CLEANUP_OLD_TO_NEW_A.empty() ? nullptr : &CLEANUP_OLD_TO_NEW_A;
+        lmOpts.oldToNewVertexB = CLEANUP_OLD_TO_NEW_B.empty() ? nullptr : &CLEANUP_OLD_TO_NEW_B;
+        LandmarkLoadReport lmReport;
         landmarks = loadLandmarksPairAuto(
             LANDMARKS_FILENAME_A, LANDMARKS_FILENAME_B,
             *mesh_A, *extrinsic_geometry_A,
-            *mesh_B, *extrinsic_geometry_B, 1.0);
+            *mesh_B, *extrinsic_geometry_B, 1.0, lmOpts, &lmReport);
         if (applyToSolver)
         {
             applyLandmarksToDenseSolver(true);
         }
-        LANDMARK_STATUS_MSG = landmarks.empty()
-                                  ? std::string("The landmark files were read but produced no landmark pairs.")
-                                  : "Loaded " + std::to_string(landmarks.size()) + " landmark(s).";
+        if (landmarks.empty())
+        {
+            LANDMARK_STATUS_MSG = "The landmark files were read but produced no landmark pairs.";
+        }
+        else
+        {
+            std::ostringstream os;
+            os << "Loaded " << landmarks.size() << " landmark(s) (" << lmReport.format << ", paired by "
+               << lmReport.pairing << ")";
+            if (lmReport.convertedA || lmReport.convertedB)
+            {
+                os << "; converted " << (lmReport.convertedA ? "A" : "") << (lmReport.convertedA && lmReport.convertedB ? " and " : "")
+                   << (lmReport.convertedB ? "B" : "") << " to the mesh coordinate system";
+            }
+            if (lmReport.skippedUndefinedA + lmReport.skippedUndefinedB > 0)
+            {
+                os << "; skipped " << (lmReport.skippedUndefinedA + lmReport.skippedUndefinedB) << " unplaced point(s)";
+            }
+            os << ".";
+            LANDMARK_STATUS_MSG = os.str();
+        }
+        for (const std::string& w : lmReport.warnings)
+        {
+            std::cerr << "[Landmarks] Warning: " << w << std::endl;
+        }
         return !landmarks.empty();
     }
     catch (const std::exception& e)
@@ -1386,6 +1462,12 @@ void runCoarseToFinePipeline()
     c2fOpts.numThreads = CLI_NUM_THREADS;
     c2fOpts.verbose = VERBOSE;
     c2fOpts.explicitFinePhi = HAS_EXPLICIT_FINE_PHI ? &EXPLICIT_FINE_PHI : nullptr;
+    if (HAS_EXPLICIT_FINE_PHI)
+    {
+        // Checked inside the pipeline once the fine homology bases exist.
+        c2fOpts.explicitFinePhiBasisA = PHI_FILE_BASIS_A;
+        c2fOpts.explicitFinePhiBasisB = PHI_FILE_BASIS_B;
+    }
 
     LAST_C2F_RESULT = runCoarseToFineMatching(
         *solve_mesh_A, *solve_geometry_A, *solve_mesh_B, *solve_geometry_B, combined, c2fOpts);
@@ -1698,6 +1780,8 @@ RegistrationQAVerdict evaluatePairwiseQA(const MatcherMetricsSummary& m)
     in.nSlicesB = LAST_EXTRACTION_STATS.nSlicesB;
     in.uniqueB = LAST_EXTRACTION_STATS.uniquePlusOneB;
     in.missingB = LAST_EXTRACTION_STATS.missingB;
+    in.negativeOnlyA = LAST_EXTRACTION_STATS.negativeOnlyA;
+    in.negativeOnlyB = LAST_EXTRACTION_STATS.negativeOnlyB;
     in.facesA = mesh_A ? mesh_A->nFaces() : 0;
     in.invertedA = m.invertedFacesA;
     in.facesB = mesh_B ? mesh_B->nFaces() : 0;
@@ -1708,6 +1792,22 @@ RegistrationQAVerdict evaluatePairwiseQA(const MatcherMetricsSummary& m)
         // The induced homology map can only be computed when every vertex is mapped.
         in.phiChecked = usedC2F ? (LAST_C2F_RESULT.inducedFinePhi.size() > 0) : (m.inducedPhi.size() > 0);
         in.phiExact = m.phiExact;
+    }
+    // What the initializer reported: a symmetric shape, or a homology map without independent confirmation.
+    const InitDiagnostics* initDiag =
+        usedC2F ? &LAST_C2F_RESULT.stats.coarseInitDiagnostics : (minimalMatcher ? &minimalMatcher->lastInitDiagnostics : nullptr);
+    if (initDiag != nullptr && initDiag->available)
+    {
+        in.poseAmbiguous = initDiag->poseAmbiguous;
+        in.phiRepaired = initDiag->phiRepaired;
+        in.phiRepairedCols = initDiag->phiRepairedCols;
+        in.reflectionFitsBetter = initDiag->reflectionFitsBetter;
+    }
+    if (usedC2F)
+    {
+        // The coarse-to-fine code knows where the fine homology map came from (inferred, composed, supplied).
+        in.phiRepaired = LAST_C2F_RESULT.stats.finePhiUnconfirmed;
+        in.phiRepairedCols = LAST_C2F_RESULT.stats.finePhiUnconfirmedCols;
     }
     if (usedC2F)
     {
@@ -2194,8 +2294,11 @@ void loadPairwiseMeshesForGui(const std::string& pathA, const std::string& pathB
         std::unique_ptr<VertexPositionGeometry> newGeomA, newGeomB;
         try
         {
-            readInputMeshOrThrow(pathA, newMeshA, newGeomA);
-            readInputMeshOrThrow(pathB, newMeshB, newGeomB);
+            MeshFileInfo newInfoA, newInfoB;
+            readInputMeshOrThrow(pathA, newMeshA, newGeomA, &newInfoA);
+            readInputMeshOrThrow(pathB, newMeshB, newGeomB, &newInfoB);
+            MESH_INFO_A = newInfoA;
+            MESH_INFO_B = newInfoB;
         }
         catch (const std::exception& e)
         {
@@ -2284,8 +2387,15 @@ void loadPairwiseMeshesForGui(const std::string& pathA, const std::string& pathB
 
         if (KEEP_LARGEST_COMPONENT)
         {
-            keepLargestConnectedComponent(mesh_A, extrinsic_geometry_A);
-            keepLargestConnectedComponent(mesh_B, extrinsic_geometry_B);
+            auto cA = keepLargestConnectedComponent(mesh_A, extrinsic_geometry_A);
+            auto cB = keepLargestConnectedComponent(mesh_B, extrinsic_geometry_B);
+            CLEANUP_OLD_TO_NEW_A = cA.modified ? cA.oldToNewVertex : std::vector<size_t>{};
+            CLEANUP_OLD_TO_NEW_B = cB.modified ? cB.oldToNewVertex : std::vector<size_t>{};
+        }
+        else
+        {
+            CLEANUP_OLD_TO_NEW_A.clear();
+            CLEANUP_OLD_TO_NEW_B.clear();
         }
 
         TOPO_REPORT_A = inspectMeshTopology(*mesh_A, *extrinsic_geometry_A, MESHNAME_A, true, 6);
@@ -2448,7 +2558,8 @@ void drawPairwiseTab()
                 if (HAVE_C2F_RESULT && LAST_C2F_RESULT.finePhi.size() > 0)
                 {
                     std::string phiErr;
-                    savePhiFile(PHI_OUTPUT_PATH, LAST_C2F_RESULT.finePhi, phiErr);
+                    savePhiFile(PHI_OUTPUT_PATH, LAST_C2F_RESULT.finePhi, phiErr,
+                                     LAST_C2F_RESULT.finePhiBasisA, LAST_C2F_RESULT.finePhiBasisB);
                 }
             }
             else
@@ -2466,7 +2577,9 @@ void drawPairwiseTab()
                 if (minimalMatcher->genus() >= 1 && minimalMatcher->poincare().isBuilt())
                 {
                     std::string phiErr;
-                    savePhiFile(PHI_OUTPUT_PATH, minimalMatcher->poincare().homologyMap(), phiErr);
+                    savePhiFile(PHI_OUTPUT_PATH, minimalMatcher->poincare().homologyMap(), phiErr,
+                                     minimalMatcher->cohomologyA().basisFingerprint(),
+                                     minimalMatcher->cohomologyB().basisFingerprint());
                 }
             }
             FINISH_TIMING_PRINT(SOLVE)
@@ -2688,13 +2801,16 @@ void drawPairwiseTab()
                 std::string err;
                 if (USE_COARSE_TO_FINE && HAVE_C2F_RESULT && LAST_C2F_RESULT.finePhi.size() > 0)
                 {
-                    PHI_STATUS_MSG = savePhiFile(PHI_OUTPUT_PATH, LAST_C2F_RESULT.finePhi, err)
+                    PHI_STATUS_MSG = savePhiFile(PHI_OUTPUT_PATH, LAST_C2F_RESULT.finePhi, err,
+                                                 LAST_C2F_RESULT.finePhiBasisA, LAST_C2F_RESULT.finePhiBasisB)
                                          ? ("Saved Phi to " + PHI_OUTPUT_PATH)
                                          : err;
                 }
                 else if (minimalMatcher && minimalMatcher->poincare().isBuilt())
                 {
-                    PHI_STATUS_MSG = savePhiFile(PHI_OUTPUT_PATH, minimalMatcher->poincare().homologyMap(), err)
+                    PHI_STATUS_MSG = savePhiFile(PHI_OUTPUT_PATH, minimalMatcher->poincare().homologyMap(), err,
+                                                 minimalMatcher->cohomologyA().basisFingerprint(),
+                                                 minimalMatcher->cohomologyB().basisFingerprint())
                                          ? ("Saved Phi to " + PHI_OUTPUT_PATH)
                                          : err;
                 }
@@ -3173,7 +3289,8 @@ void callback()
 // Loads an input mesh, turning every failure into one message that names the file and the likely cause.
 static void readInputMeshOrThrow(const std::string& path,
                                  std::unique_ptr<ManifoldSurfaceMesh>& outMesh,
-                                 std::unique_ptr<VertexPositionGeometry>& outGeom)
+                                 std::unique_ptr<VertexPositionGeometry>& outGeom,
+                                 MeshFileInfo* outInfo)
 {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec))
@@ -3182,7 +3299,7 @@ static void readInputMeshOrThrow(const std::string& path,
     }
     try
     {
-        std::tie(outMesh, outGeom) = readManifoldSurfaceMeshAuto(path);
+        std::tie(outMesh, outGeom) = readManifoldSurfaceMeshAuto(path, outInfo);
     }
     catch (const std::exception& e)
     {
@@ -3734,20 +3851,27 @@ static int runMain(int argc, char** argv)
     const auto tTotalStart = std::chrono::high_resolution_clock::now();
 
     // Read the meshes (auto-detecting legacy .vtk vs .obj/.ply/.off).
-    readInputMeshOrThrow(sourceMeshFilePath, mesh_A, extrinsic_geometry_A);
-    readInputMeshOrThrow(targetMeshFilePath, mesh_B, extrinsic_geometry_B);
+    readInputMeshOrThrow(sourceMeshFilePath, mesh_A, extrinsic_geometry_A, &MESH_INFO_A);
+    readInputMeshOrThrow(targetMeshFilePath, mesh_B, extrinsic_geometry_B, &MESH_INFO_B);
     HAVE_PAIRWISE_MESHES = true;
 
     if (KEEP_LARGEST_COMPONENT)
     {
+        // Kept vertices keep their relative order; the old-to-new maps let index-based landmarks follow.
         auto cA = keepLargestConnectedComponent(mesh_A, extrinsic_geometry_A);
         if (cA.modified)
+        {
+            CLEANUP_OLD_TO_NEW_A = cA.oldToNewVertex;
             std::cout << "[PreFlight] Cleaned A: " << cA.originalComponents << " -> 1 component (removed "
-                      << cA.removedFaces << " faces)" << std::endl;
+                      << cA.removedFaces << " faces, " << cA.removedVertices << " vertices)" << std::endl;
+        }
         auto cB = keepLargestConnectedComponent(mesh_B, extrinsic_geometry_B);
         if (cB.modified)
+        {
+            CLEANUP_OLD_TO_NEW_B = cB.oldToNewVertex;
             std::cout << "[PreFlight] Cleaned B: " << cB.originalComponents << " -> 1 component (removed "
-                      << cB.removedFaces << " faces)" << std::endl;
+                      << cB.removedFaces << " faces, " << cB.removedVertices << " vertices)" << std::endl;
+        }
     }
 
     // Topology Pre-Flight inspection
@@ -3970,7 +4094,7 @@ static int runMain(int argc, char** argv)
     if (haveLandmarks)
     {
         std::cout << "[Landmarks] " << landmarks.size() << " landmark(s) applied from " << LANDMARKS_FILENAME_A
-                  << " and " << LANDMARKS_FILENAME_B << std::endl;
+                  << " and " << LANDMARKS_FILENAME_B << " | " << LANDMARK_STATUS_MSG << std::endl;
     }
     else
     {
@@ -4034,7 +4158,8 @@ static int runMain(int argc, char** argv)
                 if (HAVE_C2F_RESULT && LAST_C2F_RESULT.finePhi.size() > 0)
                 {
                     std::string phiErr;
-                    if (!savePhiFile(PHI_OUTPUT_PATH, LAST_C2F_RESULT.finePhi, phiErr))
+                    if (!savePhiFile(PHI_OUTPUT_PATH, LAST_C2F_RESULT.finePhi, phiErr,
+                                     LAST_C2F_RESULT.finePhiBasisA, LAST_C2F_RESULT.finePhiBasisB))
                     {
                         std::cerr << phiErr << std::endl;
                         return EXIT_FAILURE;
@@ -4107,7 +4232,9 @@ static int runMain(int argc, char** argv)
                 if (minimalMatcher->genus() >= 1 && minimalMatcher->poincare().isBuilt())
                 {
                     std::string phiErr;
-                    if (!savePhiFile(PHI_OUTPUT_PATH, minimalMatcher->poincare().homologyMap(), phiErr))
+                    if (!savePhiFile(PHI_OUTPUT_PATH, minimalMatcher->poincare().homologyMap(), phiErr,
+                                     minimalMatcher->cohomologyA().basisFingerprint(),
+                                     minimalMatcher->cohomologyB().basisFingerprint()))
                     {
                         std::cerr << phiErr << std::endl;
                         return EXIT_FAILURE;

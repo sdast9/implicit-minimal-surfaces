@@ -2310,6 +2310,7 @@ namespace minimalmatching
                     {
                         outA[iA] = negCands[0].sp;
                         touchA[iA] = negCands[0].touchesCollar ? 1 : 0;
+                        st.negativeOnlyA++; // not a correspondence; reported so the caller can fail the run
                     }
 
                     st.totalPosZerosA += posCount;
@@ -2340,6 +2341,7 @@ namespace minimalmatching
             localStats.totalNegZerosA += cs.totalNegZerosA;
             localStats.missingA += cs.missingA;
             localStats.uniquePlusOneA += cs.uniquePlusOneA;
+            localStats.negativeOnlyA += cs.negativeOnlyA;
             localStats.extraVortexSlicesA += cs.extraVortexSlicesA;
         }
 
@@ -2435,6 +2437,7 @@ namespace minimalmatching
                     {
                         outB[iB] = negCands[0].sp;
                         touchB[iB] = negCands[0].touchesCollar ? 1 : 0;
+                        st.negativeOnlyB++;
                     }
 
                     st.totalPosZerosB += posCount;
@@ -2465,6 +2468,7 @@ namespace minimalmatching
             localStats.totalNegZerosB += cs.totalNegZerosB;
             localStats.missingB += cs.missingB;
             localStats.uniquePlusOneB += cs.uniquePlusOneB;
+            localStats.negativeOnlyB += cs.negativeOnlyB;
             localStats.extraVortexSlicesB += cs.extraVortexSlicesB;
         }
 

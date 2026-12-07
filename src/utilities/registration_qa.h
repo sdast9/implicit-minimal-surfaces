@@ -33,6 +33,8 @@ namespace minimalmatching
         size_t nSlicesA = 0, uniqueA = 0, missingA = 0;
         size_t nSlicesB = 0, uniqueB = 0, missingB = 0;
         bool haveSideB = true; // the atlas evaluates template -> subject only
+        // Slices holding only a -1 vortex: the position reported for them is not a correspondence.
+        size_t negativeOnlyA = 0, negativeOnlyB = 0;
 
         // Mapped triangles.
         size_t facesA = 0, invertedA = 0;
@@ -52,6 +54,8 @@ namespace minimalmatching
         // Initialization caveats reported by the automatic initializer.
         bool poseAmbiguous = false; // several initial poses fit equally well (symmetric shape)
         bool phiRepaired = false;   // the homology map needed repair and has no independent confirmation
+        int phiRepairedCols = 0;
+        bool reflectionFitsBetter = false; // a mirrored pose fits better than every rotation
     };
 
     struct RegistrationQAVerdict
@@ -75,9 +79,16 @@ namespace minimalmatching
 
         inline void checkSide(const char* side, size_t nSlices, size_t unique, size_t missing, size_t faces,
                               size_t inverted, size_t stokesFailed, bool stokesChecked, size_t uncapMissing,
-                              const RegistrationQAThresholds& th, RegistrationQAVerdict& v)
+                              size_t negativeOnly, const RegistrationQAThresholds& th, RegistrationQAVerdict& v)
         {
             std::ostringstream os;
+            if (negativeOnly > 0)
+            {
+                os << negativeOnly << " of " << nSlices << " slices of " << side
+                   << " contain only a negative vortex; the position reported for them is not a correspondence";
+                v.failures.push_back(os.str());
+                os.str("");
+            }
             if (missing > 0)
             {
                 os << missing << " of " << nSlices << " vertices of " << side << " have no correspondence";
@@ -121,11 +132,11 @@ namespace minimalmatching
     {
         RegistrationQAVerdict v;
         qa_detail::checkSide("A", in.nSlicesA, in.uniqueA, in.missingA, in.facesA, in.invertedA, in.stokesFailedA,
-                             in.stokesChecked, in.uncapMissingA, th, v);
+                             in.stokesChecked, in.uncapMissingA, in.negativeOnlyA, th, v);
         if (in.haveSideB)
         {
             qa_detail::checkSide("B", in.nSlicesB, in.uniqueB, in.missingB, in.facesB, in.invertedB, in.stokesFailedB,
-                                 in.stokesChecked, in.uncapMissingB, th, v);
+                                 in.stokesChecked, in.uncapMissingB, in.negativeOnlyB, th, v);
         }
 
         if (in.genus >= 1 && in.phiChecked && !in.phiExact)
@@ -137,8 +148,20 @@ namespace minimalmatching
         }
         if (in.phiRepaired)
         {
-            v.warnings.push_back("the homology map was repaired from the reverse direction and has no independent "
-                                 "confirmation; check the result on each handle or supply landmarks");
+            std::ostringstream os;
+            os << "the homology map could not be confirmed independently";
+            if (in.phiRepairedCols > 0)
+            {
+                os << ": " << in.phiRepairedCols << " column" << (in.phiRepairedCols == 1 ? " was" : "s were")
+                   << " repaired from the reverse direction";
+            }
+            os << ". If a handle looks mismatched, add a landmark near it";
+            v.warnings.push_back(os.str());
+        }
+        if (in.reflectionFitsBetter)
+        {
+            v.warnings.push_back("a mirror-image pose fits better than any rotation. If the two meshes are a left/right "
+                                 "pair, mirror one of them first: this solver cannot match mirror images");
         }
         if (in.poseAmbiguous)
         {

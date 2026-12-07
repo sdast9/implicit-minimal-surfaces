@@ -38,6 +38,10 @@ namespace minimalmatching
         int numThreads = 0;
         bool verbose = true;
         const Eigen::MatrixXi* explicitFinePhi = nullptr;
+        // Fingerprints of the homology bases the explicit Phi was written for (from the .phi file). When
+        // non-empty they must match the bases built here; a Phi is meaningless in any other basis.
+        std::string explicitFinePhiBasisA;
+        std::string explicitFinePhiBasisB;
         SpectralInitOptions spectralOpts;
         bool useCustomSpectralOpts = false;
     };
@@ -66,6 +70,18 @@ namespace minimalmatching
         bool finePhiReverseConsistent = false;
         int finePhiUnanimousCols = 0;
         int finePhiRepairedCols = 0;
+        // Where the fine homology map came from: "inferred" (from this run's own correspondence), "explicit"
+        // (supplied by the caller), "transferred" (previous map composed with an exact basis change), or
+        // "previous" (the previous iteration's matrix reused because inference failed; only checked for
+        // symplecticity, so finePhiReverseConsistent and finePhiUnanimousCols are not evidence in that case).
+        std::string finePhiSource = "inferred";
+        bool finePhiRawReverseConsistent = false; // independent evidence, before any repair
+        // True when the fine homology map rests on evidence that was patched rather than observed: columns
+        // repaired from the reverse direction while the two raw directions disagreed (in the coarse
+        // initializer, in the transfer through the decimation, or at the fine level), or a previous matrix
+        // reused because inference failed. A map supplied by the caller is never flagged.
+        bool finePhiUnconfirmed = false;
+        int finePhiUnconfirmedCols = 0;
         InitMode chosenInitMode = InitMode::AUTO;
 
         double coarseDecimateMs = 0.0;
@@ -85,6 +101,14 @@ namespace minimalmatching
 
         std::vector<double> fineEpsScheduleUsed;
         ExtractionStats extractionStats;
+        InitDiagnostics coarseInitDiagnostics; // what the coarse-level initializer reported (pose ambiguity, Phi repair)
+        // Warm start only: vertices that had no previous correspondence and took their target from the
+        // nearest vertex that had one (they used to be sent to vertex 0 / face 0 of the other mesh).
+        size_t warmStartInpaintedA = 0;
+        size_t warmStartInpaintedB = 0;
+        // Warm start only: the run stopped at the winding check without producing a new correspondence.
+        // extractionStats.missingA/B then hold the number of slices that failed that check.
+        bool stokesAborted = false;
         CurvatureGuardStats arakelovGuardA;
         CurvatureGuardStats arakelovGuardB;
     };
@@ -98,6 +122,9 @@ namespace minimalmatching
         Eigen::MatrixXi finePhi;
         Eigen::MatrixXi inducedFinePhi;
         bool finePhiExact = false;
+        // Identity of the fine homology bases finePhi is expressed in (CohomologyBasis::basisFingerprint).
+        std::string finePhiBasisA;
+        std::string finePhiBasisB;
         geometrycentral::Vector<double> flatHolonomyA;
         geometrycentral::Vector<double> flatHolonomyB;
 

@@ -8,8 +8,11 @@
 
 #include "utilities/registration_qa.h"
 
+#include "tests/fix_tests_c2f.h"
 #include "tests/fix_tests_cohomology.h"
+#include "tests/fix_tests_landmarks.h"
 #include "tests/fix_tests_spectral.h"
+#include "tests/fix_tests_topology.h"
 
 #include <iostream>
 #include <string>
@@ -129,7 +132,10 @@ namespace minimalmatching
         bool ok = true;
         ok = runFixTestsQaGate() && ok;
         ok = runFixTestsCohomology() && ok;
+        ok = runFixTestsLandmarks() && ok;
         ok = runFixTestsSpectral() && ok;
+        ok = runFixTestsTopology() && ok;
+        ok = runFixTestsCoarseToFine() && ok;
         std::cout << "FIXES OVERALL: " << (ok ? "PASS" : "FAIL") << std::endl;
         return ok;
     }
