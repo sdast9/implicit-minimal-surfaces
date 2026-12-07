@@ -21,6 +21,7 @@
 
 #include "geometrycentral/surface/integer_coordinates_intrinsic_triangulation.h"
 #include "geometrycentral/surface/meshio.h"
+#include "tests/fix_tests.h"
 
 #include <chrono>
 #include <cmath>
@@ -5373,5 +5374,6 @@ int main(int argc, char** argv)
     if (stage == "phase2b") ok = runPhase2B() && ok;
     if (stage == "phase3") ok = runPhase3(argc > 0 ? argv[0] : "") && ok;
     if (stage == "bench") ok = runBenchmarks(benchCase) && ok;
+    if (stage == "fixes") ok = minimalmatching::runFixTests() && ok;
     return ok ? 0 : 1;
 }

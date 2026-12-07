@@ -25,6 +25,9 @@
 #include "utilities/hsl2rgb.h"
 #include "utilities/IO.h"
 #include "utilities/landmark_io.h"
+#include "utilities/registration_qa.h"
+
+#include <map>
 #include "utilities/vtk_io.h"
 
 template <typename T>
@@ -107,6 +110,7 @@ ExtractionStats LAST_EXTRACTION_STATS;
 // Phase 3 Pairwise Pre-Flight, Curve Landmarks, Morphing & Unified GUI state
 bool HAVE_PAIRWISE_MESHES = false;
 bool KEEP_LARGEST_COMPONENT = false;
+bool ALLOW_INCOMPLETE = false; // --allow-incomplete: exit 0 even when the quality check fails
 MeshTopologyReport TOPO_REPORT_A, TOPO_REPORT_B;
 CohortTopologyCheck PAIRWISE_TOPO_CHECK;
 bool HAVE_PAIRWISE_CORR = false;
@@ -192,6 +196,15 @@ std::string LANDMARKS_EXTENSION = ".pinned";
 // Defined next to main(); gives two inputs that share a file stem distinct display and output names.
 static void disambiguateMeshNames(const std::string& pathA, const std::string& pathB,
                                   std::string& nameA, std::string& nameB);
+// Defined next to main(); loads a mesh or throws one message naming the file and the likely cause.
+static void readInputMeshOrThrow(const std::string& path,
+                                 std::unique_ptr<ManifoldSurfaceMesh>& outMesh,
+                                 std::unique_ptr<VertexPositionGeometry>& outGeom);
+
+// Which solver produced the correspondence currently held. Recorded when the map is produced; it must not
+// be re-derived from the solver-mode toggle, which the user can change afterwards.
+enum class CorrSource { None, CoarseToFine, Dense };
+CorrSource CORR_SOURCE = CorrSource::None;
 std::string LANDMARKS_FILENAME_A;
 std::string LANDMARKS_FILENAME_B;
 
@@ -583,13 +596,32 @@ bool savePhiFile(const std::string& path, const Eigen::MatrixXi& Phi, std::strin
 void extractOpenSafeSurfacePoints(VertexData<SurfacePoint>& outExtPosA,
                                   VertexData<SurfacePoint>& outExtPosB);
 
-void saveOBJ()
+// Lists the vertices that have no correspondence next to a mapped mesh (also removes a stale list).
+static void writeUnmappedVertexList(const std::string& mappedMeshPath, const std::vector<size_t>& unmapped)
 {
-    if (!mesh_A || !mesh_B) return;
+    const std::string listPath = mappedMeshPath + ".unmapped_vertices.txt";
+    std::error_code ec;
+    if (unmapped.empty())
+    {
+        std::filesystem::remove(listPath, ec);
+        return;
+    }
+    std::ofstream out(listPath);
+    out << "# 0-based indices of vertices with no correspondence in " << mappedMeshPath << "\n";
+    for (size_t i : unmapped) out << i << "\n";
+}
+
+// Writes the two mapped meshes. Returns false if nothing could be written.
+// A vertex with no correspondence keeps its own position and is flagged: 0 in the mapped_valid point array
+// (VTK output) and listed in <file>.unmapped_vertices.txt. It used to be written at the origin with zero
+// displacement, which reads as a perfect match.
+bool saveOBJ()
+{
+    if (!mesh_A || !mesh_B) return false;
     if (!ensureDirectoryExists(OUTPUT_DIR))
     {
         std::cerr << "Failed to create the directory: " << OUTPUT_DIR << "!" << std::endl;
-        return;
+        return false;
     }
 
     // Export in unshifted physical coordinates with VTK POINT_DATA displacement fields for 3D Slicer
@@ -600,9 +632,17 @@ void saveOBJ()
     VTKPointData pdA;
     VTKScalarField dispMagA{"displacement_mm", std::vector<double>(mesh_A->nVertices(), 0.0)};
     VTKVectorField dispVecA{"displacement_vec", std::vector<Vector3>(mesh_A->nVertices(), Vector3{0, 0, 0})};
+    VTKScalarField validA{"mapped_valid", std::vector<double>(mesh_A->nVertices(), 1.0)};
+    std::vector<size_t> unmappedA;
     for (Vertex v_A : mesh_A->vertices())
     {
-        if (extPosA[v_A] == SurfacePoint()) continue;
+        if (extPosA[v_A] == SurfacePoint())
+        {
+            rawEmbA[v_A] = extrinsic_geometry_A->vertexPositions[v_A];
+            validA.values[v_A.getIndex()] = 0.0;
+            unmappedA.push_back(v_A.getIndex());
+            continue;
+        }
         const Vector3 pMapped = extPosA[v_A].interpolate(extrinsic_geometry_B->vertexPositions);
         rawEmbA[v_A] = pMapped;
         const Vector3 d = pMapped - extrinsic_geometry_A->vertexPositions[v_A];
@@ -610,18 +650,28 @@ void saveOBJ()
         dispVecA.values[v_A.getIndex()] = d;
     }
     pdA.scalars.push_back(std::move(dispMagA));
+    pdA.scalars.push_back(std::move(validA));
     pdA.vectors.push_back(std::move(dispVecA));
 
     VertexPositionGeometry embedding_A_geom(*mesh_A, rawEmbA);
     writeSurfaceMeshAuto(*mesh_A, embedding_A_geom, OUTPUT_FILENAME_A, true, false, &pdA);
+    writeUnmappedVertexList(OUTPUT_FILENAME_A, unmappedA);
 
     VertexData<Vector3> rawEmbB(*mesh_B, Vector3{0, 0, 0});
     VTKPointData pdB;
     VTKScalarField dispMagB{"displacement_mm", std::vector<double>(mesh_B->nVertices(), 0.0)};
     VTKVectorField dispVecB{"displacement_vec", std::vector<Vector3>(mesh_B->nVertices(), Vector3{0, 0, 0})};
+    VTKScalarField validB{"mapped_valid", std::vector<double>(mesh_B->nVertices(), 1.0)};
+    std::vector<size_t> unmappedB;
     for (Vertex v_B : mesh_B->vertices())
     {
-        if (extPosB[v_B] == SurfacePoint()) continue;
+        if (extPosB[v_B] == SurfacePoint())
+        {
+            rawEmbB[v_B] = extrinsic_geometry_B->vertexPositions[v_B];
+            validB.values[v_B.getIndex()] = 0.0;
+            unmappedB.push_back(v_B.getIndex());
+            continue;
+        }
         const Vector3 pMapped = extPosB[v_B].interpolate(extrinsic_geometry_A->vertexPositions);
         rawEmbB[v_B] = pMapped;
         const Vector3 d = pMapped - extrinsic_geometry_B->vertexPositions[v_B];
@@ -629,10 +679,13 @@ void saveOBJ()
         dispVecB.values[v_B.getIndex()] = d;
     }
     pdB.scalars.push_back(std::move(dispMagB));
+    pdB.scalars.push_back(std::move(validB));
     pdB.vectors.push_back(std::move(dispVecB));
 
     VertexPositionGeometry embedding_B_geom(*mesh_B, rawEmbB);
     writeSurfaceMeshAuto(*mesh_B, embedding_B_geom, OUTPUT_FILENAME_B, true, false, &pdB);
+    writeUnmappedVertexList(OUTPUT_FILENAME_B, unmappedB);
+    return true;
 }
 
 bool vizFirstRun = true;
@@ -1131,10 +1184,17 @@ void visualizeVertexCorrespondence()
 void extractOpenSafeSurfacePoints(VertexData<SurfacePoint>& outExtPosA,
                                   VertexData<SurfacePoint>& outExtPosB)
 {
-    if (USE_COARSE_TO_FINE && HAVE_C2F_RESULT)
+    if (CORR_SOURCE == CorrSource::CoarseToFine && HAVE_C2F_RESULT)
     {
         outExtPosA = C2F_EXT_POS_A;
         outExtPosB = C2F_EXT_POS_B;
+        return;
+    }
+    if (CORR_SOURCE != CorrSource::Dense || !intrinsic_geometry_A || !intrinsic_geometry_B)
+    {
+        // Nothing has been computed yet (or the dense solver was never built): every vertex is unmapped.
+        outExtPosA = VertexData<SurfacePoint>(*mesh_A);
+        outExtPosB = VertexData<SurfacePoint>(*mesh_B);
         return;
     }
     if (OPEN_SURFACE_CAPPED)
@@ -1248,6 +1308,7 @@ void updatePairwiseMorphMeshViz()
 void extractVertexCorrespondence()
 {
     std::tie(intrinsic_pos_A, intrinsic_pos_B) = minimalMatcher->extractCorrespondence(&LAST_EXTRACTION_STATS);
+    CORR_SOURCE = CorrSource::Dense;
 
     VertexData<SurfacePoint> extPosA, extPosB;
     extractOpenSafeSurfacePoints(extPosA, extPosB);
@@ -1329,6 +1390,7 @@ void runCoarseToFinePipeline()
     LAST_C2F_RESULT = runCoarseToFineMatching(
         *solve_mesh_A, *solve_geometry_A, *solve_mesh_B, *solve_geometry_B, combined, c2fOpts);
     HAVE_C2F_RESULT = true;
+    CORR_SOURCE = CorrSource::CoarseToFine;
     LAST_EXTRACTION_STATS = LAST_C2F_RESULT.stats.extractionStats;
 
     if (OPEN_SURFACE_CAPPED)
@@ -1624,12 +1686,51 @@ MatcherMetricsSummary computeCorrespondenceMetrics()
     return m;
 }
 
+// Quality gate for the current pairwise result; the same rules as the atlas and projection use.
+RegistrationQAVerdict evaluatePairwiseQA(const MatcherMetricsSummary& m)
+{
+    RegistrationQAInput in;
+    in.genus = solve_mesh_A ? solve_mesh_A->genus() : 0; // genus of the closed (capped) surface that was solved
+    in.nLandmarks = landmarks.size();
+    in.nSlicesA = LAST_EXTRACTION_STATS.nSlicesA;
+    in.uniqueA = LAST_EXTRACTION_STATS.uniquePlusOneA;
+    in.missingA = LAST_EXTRACTION_STATS.missingA;
+    in.nSlicesB = LAST_EXTRACTION_STATS.nSlicesB;
+    in.uniqueB = LAST_EXTRACTION_STATS.uniquePlusOneB;
+    in.missingB = LAST_EXTRACTION_STATS.missingB;
+    in.facesA = mesh_A ? mesh_A->nFaces() : 0;
+    in.invertedA = m.invertedFacesA;
+    in.facesB = mesh_B ? mesh_B->nFaces() : 0;
+    in.invertedB = m.invertedFacesB;
+    const bool usedC2F = USE_COARSE_TO_FINE && HAVE_C2F_RESULT;
+    if (in.genus >= 1)
+    {
+        // The induced homology map can only be computed when every vertex is mapped.
+        in.phiChecked = usedC2F ? (LAST_C2F_RESULT.inducedFinePhi.size() > 0) : (m.inducedPhi.size() > 0);
+        in.phiExact = m.phiExact;
+    }
+    if (usedC2F)
+    {
+        const auto& cs = LAST_C2F_RESULT.stats;
+        in.stokesChecked = true;
+        in.stokesFailedA = (cs.fineVA > cs.collarDegOkA) ? (cs.fineVA - cs.collarDegOkA) : 0;
+        in.stokesFailedB = (cs.fineVB > cs.collarDegOkB) ? (cs.fineVB - cs.collarDegOkB) : 0;
+    }
+    if (OPEN_SURFACE_CAPPED)
+    {
+        in.uncapMissingA = LAST_UNCAP_STATS_A.missing;
+        in.uncapMissingB = LAST_UNCAP_STATS_B.missing;
+    }
+    return evaluateRegistrationQA(in);
+}
+
 bool writeMetricsJson(const std::string& path,
                       const MatcherMetricsSummary& m,
                       double initMs,
                       double solveMs,
                       double extractMs,
-                      double totalMs)
+                      double totalMs,
+                      const RegistrationQAVerdict* qa = nullptr)
 {
     const std::filesystem::path p(path);
     if (p.has_parent_path() && !ensureDirectoryExists(p.parent_path()))
@@ -1881,6 +1982,10 @@ bool writeMetricsJson(const std::string& path,
         out << "    \"maxClampDistB\": " << fmtNum(LAST_UNCAP_STATS_B.maxClampDist) << "\n";
         out << "  },\n";
     }
+    if (qa != nullptr)
+    {
+        out << "  \"qa\": " << registrationQAToJson(*qa) << ",\n";
+    }
     out << "  \"runtimeMs\": {\n";
     out << "    \"initMs\": " << fmtNum(initMs) << ",\n";
     out << "    \"solveMs\": " << fmtNum(solveMs) << ",\n";
@@ -2084,6 +2189,20 @@ void loadPairwiseMeshesForGui(const std::string& pathA, const std::string& pathB
             return;
         }
 
+        // Read both meshes into locals first: if either fails to load, the current pair stays loaded and usable.
+        std::unique_ptr<ManifoldSurfaceMesh> newMeshA, newMeshB;
+        std::unique_ptr<VertexPositionGeometry> newGeomA, newGeomB;
+        try
+        {
+            readInputMeshOrThrow(pathA, newMeshA, newGeomA);
+            readInputMeshOrThrow(pathB, newMeshB, newGeomB);
+        }
+        catch (const std::exception& e)
+        {
+            PAIR_LOAD_STATUS_MSG = std::string("Load failed; the previous pair is unchanged. ") + e.what();
+            return;
+        }
+
         // Remove any previous pairwise Polyscope structures cleanly
         if (!MESHNAME_A.empty()) polyscope::removeSurfaceMesh(MESHNAME_A, false);
         if (!MESHNAME_B.empty()) polyscope::removeSurfaceMesh(MESHNAME_B, false);
@@ -2098,7 +2217,14 @@ void loadPairwiseMeshesForGui(const std::string& pathA, const std::string& pathB
         psMesh_B_embedding = nullptr;
         psMesh_Morph = nullptr;
 
-        // Reset pairwise solver & correspondence state
+        // Reset pairwise solver & correspondence state. Nothing below may be read by the GUI until the new
+        // pair is fully set up, so the pair is marked absent and every pointer into the old meshes is cleared.
+        HAVE_PAIRWISE_MESHES = false;
+        solve_mesh_A = nullptr;
+        solve_mesh_B = nullptr;
+        solve_geometry_A = nullptr;
+        solve_geometry_B = nullptr;
+        CORR_SOURCE = CorrSource::None;
         minimalMatcher.reset();
         intrinsic_geometry_A.reset();
         intrinsic_geometry_B.reset();
@@ -2151,9 +2277,10 @@ void loadPairwiseMeshesForGui(const std::string& pathA, const std::string& pathB
         PHI_INPUT_PATH = INPUT_DIR + "/" + MESHNAME_A + "x" + MESHNAME_B + ".phi";
         PHI_OUTPUT_PATH = OUTPUT_DIR + "/" + MESHNAME_A + "x" + MESHNAME_B + ".phi";
 
-        std::tie(mesh_A, extrinsic_geometry_A) = readManifoldSurfaceMeshAuto(pathA);
-        std::tie(mesh_B, extrinsic_geometry_B) = readManifoldSurfaceMeshAuto(pathB);
-        HAVE_PAIRWISE_MESHES = true;
+        mesh_A = std::move(newMeshA);
+        extrinsic_geometry_A = std::move(newGeomA);
+        mesh_B = std::move(newMeshB);
+        extrinsic_geometry_B = std::move(newGeomB);
 
         if (KEEP_LARGEST_COMPONENT)
         {
@@ -2233,11 +2360,18 @@ void loadPairwiseMeshesForGui(const std::string& pathA, const std::string& pathB
         if (mesh_B->isTriangular()) psMesh_B->setAllPermutations(polyscopePermutations(*mesh_B));
         if (haveLms) updateLandmarkViz();
 
+        HAVE_PAIRWISE_MESHES = true; // only now is every piece of pair state consistent
         PAIR_LOAD_STATUS_MSG = "Loaded " + MESHNAME_A + " & " + MESHNAME_B +
                                (haveLms ? (" (" + std::to_string(landmarks.size()) + " sidecar landmarks)") : "");
     }
     catch (const std::exception& e)
     {
+        // Setup failed part-way (e.g. hole capping): leave the tab in its "no pair loaded" state.
+        HAVE_PAIRWISE_MESHES = false;
+        solve_mesh_A = nullptr;
+        solve_mesh_B = nullptr;
+        solve_geometry_A = nullptr;
+        solve_geometry_B = nullptr;
         PAIR_LOAD_STATUS_MSG = std::string("Load pair error: ") + e.what();
     }
 }
@@ -2345,18 +2479,30 @@ void drawPairwiseTab()
         }
     }
     ImGui::SameLine();
+    ImGui::BeginDisabled(!HAVE_PAIRWISE_CORR); // nothing to export until a correspondence exists
     if (ImGui::Button("Export Correspondence (.vtk)"))
     {
         try
         {
-            saveOBJ();
-            PHI_STATUS_MSG = "Exported to " + OUTPUT_FILENAME_A + " & " + OUTPUT_FILENAME_B;
+            if (!HAVE_PAIRWISE_CORR)
+            {
+                PHI_STATUS_MSG = "Compute a correspondence first.";
+            }
+            else if (saveOBJ())
+            {
+                PHI_STATUS_MSG = "Exported to " + OUTPUT_FILENAME_A + " & " + OUTPUT_FILENAME_B;
+            }
+            else
+            {
+                PHI_STATUS_MSG = "Export failed: could not write to " + OUTPUT_DIR;
+            }
         }
         catch (const std::exception& e)
         {
             PHI_STATUS_MSG = std::string("Export error: ") + e.what();
         }
     }
+    ImGui::EndDisabled();
 
     if (!USE_COARSE_TO_FINE && minimalMatcher)
     {
@@ -2381,11 +2527,21 @@ void drawPairwiseTab()
             }
         }
         ImGui::SameLine();
+        // Refine, Reset and Extract read the current section; it does not exist until Initialize (or Compute) ran.
+        const bool denseSectionReady = minimalMatcher->currentSection.size() > 0;
+        ImGui::BeginDisabled(!denseSectionReady);
         if (ImGui::Button("Refine"))
         {
-            START_TIMING(SOLVE)
-            solve();
-            FINISH_TIMING_PRINT(SOLVE)
+            try
+            {
+                START_TIMING(SOLVE)
+                solve();
+                FINISH_TIMING_PRINT(SOLVE)
+            }
+            catch (const std::exception& e)
+            {
+                PHI_STATUS_MSG = std::string("Refine error: ") + e.what();
+            }
         }
         ImGui::SameLine();
         if (ImGui::Button("Reset"))
@@ -2395,8 +2551,16 @@ void drawPairwiseTab()
         ImGui::SameLine();
         if (ImGui::Button("Extract"))
         {
-            extractVertexCorrespondence();
+            try
+            {
+                extractVertexCorrespondence();
+            }
+            catch (const std::exception& e)
+            {
+                PHI_STATUS_MSG = std::string("Extract error: ") + e.what();
+            }
         }
+        ImGui::EndDisabled();
     }
 
     if (!PHI_STATUS_MSG.empty())
@@ -2574,7 +2738,8 @@ void drawPairwiseTab()
         updateTargetMeshVisualization();
         updateLandmarkViz();
     }
-    if (!USE_COARSE_TO_FINE && minimalMatcher && ImGui::Button("Visualize Slice"))
+    if (!USE_COARSE_TO_FINE && minimalMatcher && minimalMatcher->currentSection.size() > 0 && psMesh_A && psMesh_B &&
+        ImGui::Button("Visualize Slice"))
     {
         long long int pickVert_A = psMesh_A->selectVertex();
         long long int pickVert_B = psMesh_B->selectVertex();
@@ -2705,9 +2870,11 @@ void drawCohortAtlasTab()
 
                 // Use runCohortAtlas(atlasEntries, aOpts) so any discovered sidecar landmarks
                 // (.mrk.json / .fcsv / .pinned) are paired and passed into registration cleanly!
-                ATLAS_RESULT = runCohortAtlas(atlasEntries, aOpts);
-                if (ATLAS_RESULT.success)
+                // Build into a local result: a failed rebuild must not destroy the atlas that is on screen.
+                CohortAtlasResult built = runCohortAtlas(atlasEntries, aOpts);
+                if (built.success)
                 {
+                    ATLAS_RESULT = std::move(built);
                     activeAtlasTemplateMesh = ATLAS_RESULT.templateMesh.get();
                     activeAtlasTemplateGeom = ATLAS_RESULT.templateGeom.get();
                     activeShapeModel = ATLAS_RESULT.shapeModel;
@@ -2719,7 +2886,9 @@ void drawCohortAtlasTab()
                 }
                 else
                 {
-                    ATLAS_STATUS_MSG = "Atlas build failed: " + ATLAS_RESULT.errorMessage;
+                    ATLAS_STATUS_MSG = "Atlas build failed" +
+                                       std::string(HAVE_ATLAS_MODEL ? " (the atlas on screen is unchanged): " : ": ") +
+                                       built.errorMessage;
                 }
             }
         }
@@ -2737,8 +2906,21 @@ void drawCohortAtlasTab()
         {
             const std::string dir = ATLAS_LOAD_DIR_BUF;
             const std::string tplPath = (std::filesystem::path(dir) / "atlas_template.vtk").string();
-            std::tie(loadedAtlasTemplateMesh, loadedAtlasTemplateGeom) = readManifoldSurfaceMeshAuto(tplPath);
-            activeShapeModel = loadShapeModel(dir);
+            // Load into temporaries and commit only when both the template and the model loaded and agree.
+            std::unique_ptr<ManifoldSurfaceMesh> newTplMesh;
+            std::unique_ptr<VertexPositionGeometry> newTplGeom;
+            std::tie(newTplMesh, newTplGeom) = readManifoldSurfaceMeshAuto(tplPath);
+            ShapeModel newModel = loadShapeModel(dir);
+            if (static_cast<size_t>(newModel.nVertices) != newTplMesh->nVertices())
+            {
+                throw std::runtime_error("atlas_template.vtk and ssm_modes.bin disagree on the number of vertices");
+            }
+            // Subjects of a previously built cohort belong to a different atlas; they must not be browsed or
+            // exported against this template.
+            ATLAS_RESULT = CohortAtlasResult{};
+            loadedAtlasTemplateMesh = std::move(newTplMesh);
+            loadedAtlasTemplateGeom = std::move(newTplGeom);
+            activeShapeModel = std::move(newModel);
             activeAtlasTemplateMesh = loadedAtlasTemplateMesh.get();
             activeAtlasTemplateGeom = loadedAtlasTemplateGeom.get();
             HAVE_ATLAS_MODEL = true;
@@ -2918,15 +3100,22 @@ void drawCohortAtlasTab()
                 ImGui::Separator();
                 if (ImGui::Button("Export Full Slicer Atlas Bundle"))
                 {
-                    CohortAtlasOptions eOpts;
-                    eOpts.exportPcaModes = ATLAS_PCA_EXPORT_MODES;
-                    if (exportCohortAtlasBundle(ATLAS_RESULT, ATLAS_OUTPUT_DIR_BUF, eOpts))
+                    try
                     {
-                        ATLAS_STATUS_MSG = std::string("Exported Slicer atlas bundle to ") + ATLAS_OUTPUT_DIR_BUF;
+                        CohortAtlasOptions eOpts;
+                        eOpts.exportPcaModes = ATLAS_PCA_EXPORT_MODES;
+                        if (exportCohortAtlasBundle(ATLAS_RESULT, ATLAS_OUTPUT_DIR_BUF, eOpts))
+                        {
+                            ATLAS_STATUS_MSG = std::string("Exported Slicer atlas bundle to ") + ATLAS_OUTPUT_DIR_BUF;
+                        }
+                        else
+                        {
+                            ATLAS_STATUS_MSG = "Failed to export atlas bundle.";
+                        }
                     }
-                    else
+                    catch (const std::exception& e)
                     {
-                        ATLAS_STATUS_MSG = "Failed to export atlas bundle.";
+                        ATLAS_STATUS_MSG = std::string("Export error: ") + e.what();
                     }
                 }
             }
@@ -2949,14 +3138,32 @@ void callback()
         }
         appliedInitialTab = true;
 
+        // Last-resort barrier: an exception thrown by a handler must become a message, not end the session
+        // (Polyscope rethrows from the frame callback, which used to terminate the process).
         if (ImGui::BeginTabItem("Pairwise Matching", nullptr, pairFlags))
         {
-            drawPairwiseTab();
+            try
+            {
+                drawPairwiseTab();
+            }
+            catch (const std::exception& e)
+            {
+                PHI_STATUS_MSG = std::string("Error: ") + e.what();
+                std::cerr << "[GUI] Pairwise tab error: " << e.what() << std::endl;
+            }
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Cohort Atlas & SSM", nullptr, atlasFlags))
         {
-            drawCohortAtlasTab();
+            try
+            {
+                drawCohortAtlasTab();
+            }
+            catch (const std::exception& e)
+            {
+                ATLAS_STATUS_MSG = std::string("Error: ") + e.what();
+                std::cerr << "[GUI] Atlas tab error: " << e.what() << std::endl;
+            }
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -3040,6 +3247,7 @@ static int runMain(int argc, char** argv)
     args::ValueFlag<std::string> landmarksAFlag(group, "path", "Source landmarks file (.pinned, .mrk.json, or .fcsv).", {"landmarks-a"});
     args::ValueFlag<std::string> landmarksBFlag(group, "path", "Target landmarks file (.pinned, .mrk.json, or .fcsv).", {"landmarks-b"});
     args::Flag keepLargestFlag(group, "keep-largest-component", "Drop detached island components before matching/atlas.", {"keep-largest-component"});
+    args::Flag allowIncompleteFlag(group, "allow-incomplete", "Exit 0 even when the result fails the quality check (outputs are written either way; default exit code is 3).", {"allow-incomplete"});
     args::ValueFlag<int> exportMorphFlag(group, "N", "Export N-frame pairwise morph sequence (.vtk) with POINT_DATA.", {"export-morph"});
     args::ValueFlag<std::string> morphModeFlag(group, "mode", "Morph interpolation mode: linear or arap (default: linear).", {"morph-mode"});
     args::ValueFlag<std::string> outputDirFlag(group, "dir", "Output directory for exports, atlas bundle, or projection.", {"output"});
@@ -3216,6 +3424,7 @@ static int runMain(int argc, char** argv)
         CLI_MAX_ITERS = maxIters;
     }
     if (threadsFlag) CLI_NUM_THREADS = args::get(threadsFlag);
+    if (allowIncompleteFlag) ALLOW_INCOMPLETE = true;
     if (atlasItersFlag) ATLAS_OUTER_ITERS = std::max(1, args::get(atlasItersFlag));
     if (formSpaceFlag) ATLAS_SPACE_MODE = 1;
     if (pcaModesFlag) ATLAS_PCA_EXPORT_MODES = std::max(0, args::get(pcaModesFlag));
@@ -3242,6 +3451,9 @@ static int runMain(int argc, char** argv)
         pOpts.bandRings = BAND_RINGS;
         pOpts.numThreads = CLI_NUM_THREADS;
         pOpts.verbose = VERBOSE;
+        if (!EPS_SCHEDULE.empty()) pOpts.epsSchedule = EPS_SCHEDULE;
+        else if (EPS_OVERRIDDEN) pOpts.epsSchedule = {static_cast<double>(EPSCOEF)};
+        if (CLI_MAX_ITERS > 0) pOpts.maxIterations = CLI_MAX_ITERS;
 
         const std::string tplLm = landmarksAFlag ? args::get(landmarksAFlag) : "";
         const std::string subLm = landmarksBFlag ? args::get(landmarksBFlag) : "";
@@ -3251,6 +3463,7 @@ static int runMain(int argc, char** argv)
             std::cerr << "Projection failed: " << proj.errorMessage << std::endl;
             return EXIT_FAILURE;
         }
+        const RegistrationQAVerdict projQa = evaluateSubjectQA(proj.registrationQA);
         std::cout << "[Projection] Subject='" << proj.subjectName
                   << "' | meanResidual=" << std::fixed << std::setprecision(3) << proj.projection.meanResidualMM
                   << "mm, median=" << proj.projection.medianResidualMM
@@ -3259,6 +3472,18 @@ static int runMain(int argc, char** argv)
                   << "mm | mahal=" << proj.projection.mahalanobisDist
                   << " | t=" << std::setprecision(0) << proj.totalMs << "ms"
                   << " -> " << outDir << std::endl;
+        std::cout << formatRegistrationQA(projQa, "registration of '" + proj.subjectName + "' to the atlas template")
+                  << std::endl;
+        if (!projQa.passed())
+        {
+            if (!ALLOW_INCOMPLETE)
+            {
+                std::cerr << "The projection was written, but its registration failed the quality check above (exit code "
+                          << kExitQaFailure << "). Pass --allow-incomplete to accept it." << std::endl;
+                return kExitQaFailure;
+            }
+            std::cerr << "[QA] Accepted because --allow-incomplete was given." << std::endl;
+        }
         return EXIT_SUCCESS;
     }
 
@@ -3284,6 +3509,29 @@ static int runMain(int argc, char** argv)
         aOpts.exportPcaModes = ATLAS_PCA_EXPORT_MODES;
         aOpts.numThreads = CLI_NUM_THREADS;
         aOpts.verbose = VERBOSE;
+        if (!EPS_SCHEDULE.empty()) aOpts.epsSchedule = EPS_SCHEDULE;
+        else if (EPS_OVERRIDDEN) aOpts.epsSchedule = {static_cast<double>(EPSCOEF)};
+        if (CLI_MAX_ITERS > 0) aOpts.maxIterations = CLI_MAX_ITERS;
+
+        // Flags that only make sense for a single pair are named, not silently dropped.
+        {
+            std::vector<std::string> ignored;
+            if (phiFlag) ignored.push_back("--phi");
+            if (metricsJsonFlag) ignored.push_back("--metrics-json");
+            if (landmarksAFlag) ignored.push_back("--landmarks-a");
+            if (landmarksBFlag) ignored.push_back("--landmarks-b");
+            if (exportMorphFlag) ignored.push_back("--export-morph");
+            if (morphModeFlag) ignored.push_back("--morph-mode");
+            if (denseFlag) ignored.push_back("--dense");
+            if (coarseToFineFlag) ignored.push_back("--coarse-to-fine");
+            if (noFlatHolonomyFlag) ignored.push_back("--no-flat-holonomy");
+            if (!ignored.empty())
+            {
+                std::cerr << "[CohortAtlas] Warning: these flags apply to pairwise matching and are ignored with --atlas:";
+                for (const auto& f : ignored) std::cerr << " " << f;
+                std::cerr << " (landmarks are read from files next to each subject mesh)." << std::endl;
+            }
+        }
 
         if (templateFlag)
         {
@@ -3318,6 +3566,47 @@ static int runMain(int argc, char** argv)
                           << ", total=" << std::fixed << std::setprecision(0) << atlas.totalMs << "ms"
                           << ", PeakRSS=" << std::setprecision(1) << atlas.peakRssMB << "MB"
                           << " -> " << atlasOut << std::endl;
+
+                // Shared quality gate, one verdict per subject. Identical warnings are reported once.
+                size_t nFail = 0, nWarn = 0;
+                std::map<std::string, std::vector<std::string>> warnBySubject;
+                for (const auto& q : atlas.finalSubjectQA)
+                {
+                    const RegistrationQAVerdict v = evaluateSubjectQA(q);
+                    if (!v.passed())
+                    {
+                        ++nFail;
+                        std::cout << formatRegistrationQA(v, "subject '" + q.name + "'") << std::endl;
+                    }
+                    else if (!v.warnings.empty())
+                    {
+                        ++nWarn;
+                    }
+                    if (v.passed())
+                    {
+                        for (const auto& w : v.warnings) warnBySubject[w].push_back(q.name);
+                    }
+                }
+                std::cout << "[QA] " << (nFail ? "FAIL" : (nWarn ? "WARN" : "PASS")) << ": "
+                          << (atlas.finalSubjectQA.size() - nFail - nWarn) << " subject(s) passed, " << nWarn
+                          << " with warnings, " << nFail << " failed. Per-subject verdicts are in atlas_report.json."
+                          << std::endl;
+                for (const auto& kv : warnBySubject)
+                {
+                    std::cout << "  WARN (" << kv.second.size() << " subject" << (kv.second.size() == 1 ? "" : "s")
+                              << "): " << kv.first << std::endl;
+                }
+                if (nFail > 0)
+                {
+                    if (!ALLOW_INCOMPLETE)
+                    {
+                        std::cerr << "The atlas bundle was written, but " << nFail
+                                  << " registration(s) failed the quality check and are part of the model (exit code "
+                                  << kExitQaFailure << "). Pass --allow-incomplete to accept it." << std::endl;
+                        return kExitQaFailure;
+                    }
+                    std::cerr << "[QA] Accepted because --allow-incomplete was given." << std::endl;
+                }
                 return EXIT_SUCCESS;
             }
             catch (const std::exception& e)
@@ -3740,7 +4029,7 @@ static int runMain(int argc, char** argv)
             if (USE_COARSE_TO_FINE)
             {
                 runCoarseToFinePipeline();
-                saveOBJ();
+                if (!saveOBJ()) return EXIT_FAILURE;
 
                 if (HAVE_C2F_RESULT && LAST_C2F_RESULT.finePhi.size() > 0)
                 {
@@ -3769,13 +4058,26 @@ static int runMain(int argc, char** argv)
                 const double extractMs = cs.fineExtractMs;
                 const double totalMs = std::chrono::duration<double, std::milli>(tTotalEnd - tTotalStart).count();
 
+                // The quality check runs on every headless solve, not only when a metrics file is requested.
+                const MatcherMetricsSummary summary = computeCorrespondenceMetrics();
+                const RegistrationQAVerdict qa = evaluatePairwiseQA(summary);
                 if (!METRICS_JSON_PATH.empty())
                 {
-                    MatcherMetricsSummary summary = computeCorrespondenceMetrics();
-                    if (!writeMetricsJson(METRICS_JSON_PATH, summary, initMs, solveMs, extractMs, totalMs))
+                    if (!writeMetricsJson(METRICS_JSON_PATH, summary, initMs, solveMs, extractMs, totalMs, &qa))
                     {
                         return EXIT_FAILURE;
                     }
+                }
+                std::cout << formatRegistrationQA(qa) << std::endl;
+                if (!qa.passed())
+                {
+                    if (!ALLOW_INCOMPLETE)
+                    {
+                        std::cerr << "The outputs were written, but the result failed the quality check above (exit code "
+                                  << kExitQaFailure << "). Pass --allow-incomplete to accept it." << std::endl;
+                        return kExitQaFailure;
+                    }
+                    std::cerr << "[QA] Accepted because --allow-incomplete was given." << std::endl;
                 }
             }
             else
@@ -3800,7 +4102,7 @@ static int runMain(int argc, char** argv)
                 extractVertexCorrespondence();
                 const auto tExtEnd = std::chrono::high_resolution_clock::now();
 
-                saveOBJ();
+                if (!saveOBJ()) return EXIT_FAILURE;
 
                 if (minimalMatcher->genus() >= 1 && minimalMatcher->poincare().isBuilt())
                 {
@@ -3828,13 +4130,26 @@ static int runMain(int argc, char** argv)
                 const double extractMs = std::chrono::duration<double, std::milli>(tExtEnd - tExtStart).count();
                 const double totalMs = std::chrono::duration<double, std::milli>(tTotalEnd - tTotalStart).count();
 
+                // The quality check runs on every headless solve, not only when a metrics file is requested.
+                const MatcherMetricsSummary summary = computeCorrespondenceMetrics();
+                const RegistrationQAVerdict qa = evaluatePairwiseQA(summary);
                 if (!METRICS_JSON_PATH.empty())
                 {
-                    MatcherMetricsSummary summary = computeCorrespondenceMetrics();
-                    if (!writeMetricsJson(METRICS_JSON_PATH, summary, initMs, solveMs, extractMs, totalMs))
+                    if (!writeMetricsJson(METRICS_JSON_PATH, summary, initMs, solveMs, extractMs, totalMs, &qa))
                     {
                         return EXIT_FAILURE;
                     }
+                }
+                std::cout << formatRegistrationQA(qa) << std::endl;
+                if (!qa.passed())
+                {
+                    if (!ALLOW_INCOMPLETE)
+                    {
+                        std::cerr << "The outputs were written, but the result failed the quality check above (exit code "
+                                  << kExitQaFailure << "). Pass --allow-incomplete to accept it." << std::endl;
+                        return kExitQaFailure;
+                    }
+                    std::cerr << "[QA] Accepted because --allow-incomplete was given." << std::endl;
                 }
             }
         }

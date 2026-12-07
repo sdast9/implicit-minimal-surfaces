@@ -436,6 +436,17 @@ namespace minimalmatching
             out.qa.slicesTotalA = meshA.nVertices();
 
             const bool isOpen = (meshA.nBoundaryLoops() > 0 || meshB.nBoundaryLoops() > 0);
+            out.qa.nLandmarks = landmarks.size();
+
+            // Filled by runClosedSolve for the shared quality gate.
+            int solvedGenus = 0;
+            bool stokesChecked = false;
+            size_t stokesFailedA = 0, stokesFailedB = 0;
+            auto recordStokes = [&](const CoarseToFineStats& cs) {
+                stokesChecked = true;
+                stokesFailedA = (cs.fineVA > cs.collarDegOkA) ? (cs.fineVA - cs.collarDegOkA) : 0;
+                stokesFailedB = (cs.fineVB > cs.collarDegOkB) ? (cs.fineVB - cs.collarDegOkB) : 0;
+            };
 
             auto runClosedSolve = [&](ManifoldSurfaceMesh& sMeshA,
                                       VertexPositionGeometry& sGeomA,
@@ -454,6 +465,7 @@ namespace minimalmatching
                                       bool& outPhiExact,
                                       bool& outUsedWS) {
                 const int g = sMeshA.genus();
+                solvedGenus = g;
                 const size_t maxV = std::max(sMeshA.nVertices(), sMeshB.nVertices());
 
                 // Fast warm-started banded refinement for closed g >= 1 on outerIter >= 2
@@ -466,6 +478,8 @@ namespace minimalmatching
                         c2fOpts.doubleWellCoeff = opts.doubleWellCoeff;
                         c2fOpts.numThreads = opts.numThreads;
                         c2fOpts.verbose = false;
+                        if (!opts.epsSchedule.empty()) c2fOpts.fineEpsSchedule = opts.epsSchedule;
+                        if (opts.maxIterations > 0) c2fOpts.fineMaxIterations = opts.maxIterations;
                         c2fOpts.bandRings = opts.warmStartBandRings;
                         c2fOpts.fineMaxRecenterPasses = (maxV > 5000) ? 1 : 2;
 
@@ -559,6 +573,7 @@ namespace minimalmatching
                             outPhiSymp = wsRes.stats.finePhiSymplectic;
                             outPhiExact = wsRes.finePhiExact;
                             outUsedWS = true;
+                            recordStokes(wsRes.stats);
                             return;
                         }
                         if (opts.verbose)
@@ -598,6 +613,12 @@ namespace minimalmatching
                     c2fOpts.doubleWellCoeff = opts.doubleWellCoeff;
                     c2fOpts.numThreads = opts.numThreads;
                     c2fOpts.verbose = false;
+                    if (!opts.epsSchedule.empty()) c2fOpts.fineEpsSchedule = opts.epsSchedule;
+                    if (opts.maxIterations > 0)
+                    {
+                        c2fOpts.coarseMaxIterations = opts.maxIterations;
+                        c2fOpts.fineMaxIterations = opts.maxIterations;
+                    }
 
                     CoarseToFineResult res = runCoarseToFineMatching(
                         sMeshA, sGeomA, sMeshB, sGeomB, sLandmarks, c2fOpts);
@@ -607,6 +628,7 @@ namespace minimalmatching
                     outExtStats = res.stats.extractionStats;
                     outPhiSymp = res.stats.finePhiSymplectic;
                     outPhiExact = res.finePhiExact;
+                    recordStokes(res.stats);
                     return;
                 }
 
@@ -628,7 +650,7 @@ namespace minimalmatching
                 solver.options.numThreads = opts.numThreads;
                 solver.options.doubleWellCoeff = (g >= 1) ? opts.doubleWellCoeff : 1.0;
                 solver.options.poincareBaseCurvature = opts.baseCurvature;
-                solver.options.maxIterations = (g >= 1) ? 350 : 300;
+                solver.options.maxIterations = (opts.maxIterations > 0) ? opts.maxIterations : ((g >= 1) ? 350 : 300);
 
                 if (!sLandmarks.empty())
                 {
@@ -695,12 +717,19 @@ namespace minimalmatching
                 solver.initializationSection.resize(0);
                 releaseUnusedHeapPages();
 
-                if (g >= 1)
+                if (!opts.epsSchedule.empty())
+                {
+                    for (double e : opts.epsSchedule) solver.optimize(e);
+                }
+                else if (g >= 1)
                 {
                     for (double e : solver.recommendedEpsilonSchedule()) solver.optimize(e);
                 }
                 else
                 {
+                    // Genus 0 keeps the fixed coefficient. The resolution-aware schedule removes the bias on
+                    // identical meshes but loosens landmark agreement on the bundled hands example
+                    // (0.39 h -> 0.57 h), so it is available through opts.epsSchedule, not the default.
                     solver.optimize(100.0);
                 }
 
@@ -797,6 +826,10 @@ namespace minimalmatching
                 out.qa.slicesUniqueA = extStats.uniquePlusOneA;
                 out.qa.slicesTotalA = extStats.nSlicesA;
                 out.qa.missingA = extStats.missingA;
+                out.qa.genus = solvedGenus;
+                out.qa.stokesChecked = stokesChecked;
+                out.qa.stokesFailedA = stokesFailedA;
+                out.qa.stokesFailedB = stokesFailedB;
                 out.qa.symDirichletA = computeMapDistortionAndInversions(
                     meshA, geomA, meshB, geomB, out.extPosA, out.qa.invertedFacesA);
                 out.qa.succeeded = (out.qa.missingA == 0);
@@ -1207,6 +1240,8 @@ namespace minimalmatching
                     qa.totalFacesA = res.templateMesh->nFaces();
                     qa.symDirichletA = 2.0;
                     qa.runtimeMs = 0.0;
+                    qa.genus = res.topologyCheck.expectedGenus;
+                    qa.nLandmarks = 3; // the template mapped to itself is exact; no landmark caveat applies
                     iterQA[i] = qa;
                     continue;
                 }
@@ -1495,6 +1530,7 @@ namespace minimalmatching
                     << ", \"totalFaces\": " << q.totalFacesA
                     << ", \"symDirichlet\": " << q.symDirichletA
                     << ", \"phiExact\": " << (q.phiExact ? "true" : "false")
+                    << ", \"qa\": " << registrationQAToJson(evaluateSubjectQA(q))
                     << ", \"runtimeMs\": " << q.runtimeMs << "}"
                     << ((i + 1 < atlas.finalSubjectQA.size()) ? "," : "") << "\n";
             }
@@ -1684,6 +1720,7 @@ namespace minimalmatching
                     jout << "  \"invertedFaces\": " << out.registrationQA.invertedFacesA << ",\n";
                     jout << "  \"symDirichlet\": " << out.registrationQA.symDirichletA << ",\n";
                     jout << "  \"phiExact\": " << (out.registrationQA.phiExact ? "true" : "false") << ",\n";
+                    jout << "  \"qa\": " << registrationQAToJson(evaluateSubjectQA(out.registrationQA)) << ",\n";
                     jout << "  \"totalMs\": " << out.totalMs << "\n";
                     jout << "}\n";
                 }

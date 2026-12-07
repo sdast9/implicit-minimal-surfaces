@@ -1,0 +1,204 @@
+#pragma once
+
+// One definition of "this registration can be trusted", shared by the pairwise command line, the cohort
+// atlas and out-of-sample projection. Before this header each of those applied its own, weaker test
+// (the atlas accepted any result with no unmapped vertex; the pairwise tool accepted everything).
+
+#include <cstddef>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace minimalmatching
+{
+    // Process exit code when a run completes and writes its outputs, but the result fails the quality gate.
+    // (1 is kept for usage errors and failures that produce no result.)
+    constexpr int kExitQaFailure = 3;
+
+    struct RegistrationQAThresholds
+    {
+        double minUniqueSliceFraction = 0.99;  // slices (one per source vertex) with exactly one +1 vortex
+        double maxInvertedFaceFraction = 0.01; // source faces whose image is flipped or collapsed
+        bool requirePhiExact = true;           // genus >= 1: the map must induce the homology map it was solved with
+    };
+
+    // Counts describing one registration. Fields that do not apply to a code path keep their defaults.
+    struct RegistrationQAInput
+    {
+        int genus = 0;
+        size_t nLandmarks = 0;
+
+        // Slices of A x B, one per source vertex.
+        size_t nSlicesA = 0, uniqueA = 0, missingA = 0;
+        size_t nSlicesB = 0, uniqueB = 0, missingB = 0;
+        bool haveSideB = true; // the atlas evaluates template -> subject only
+
+        // Mapped triangles.
+        size_t facesA = 0, invertedA = 0;
+        size_t facesB = 0, invertedB = 0;
+
+        // Homology map, genus >= 1.
+        bool phiChecked = false;
+        bool phiExact = false;
+
+        // Coarse-to-fine winding gate: slices whose band did not enclose net winding +1 before the fine solve.
+        bool stokesChecked = false;
+        size_t stokesFailedA = 0, stokesFailedB = 0;
+
+        // Open surfaces: vertices left unmapped after the virtual caps are removed.
+        size_t uncapMissingA = 0, uncapMissingB = 0;
+
+        // Initialization caveats reported by the automatic initializer.
+        bool poseAmbiguous = false; // several initial poses fit equally well (symmetric shape)
+        bool phiRepaired = false;   // the homology map needed repair and has no independent confirmation
+    };
+
+    struct RegistrationQAVerdict
+    {
+        std::vector<std::string> failures; // the result should not be used as it stands
+        std::vector<std::string> warnings; // usable, with a caveat the user must see
+
+        bool passed() const { return failures.empty(); }
+        const char* status() const { return failures.empty() ? (warnings.empty() ? "PASS" : "WARN") : "FAIL"; }
+    };
+
+    namespace qa_detail
+    {
+        inline std::string percent(size_t part, size_t whole)
+        {
+            std::ostringstream os;
+            os << std::fixed << std::setprecision(2)
+               << (whole > 0 ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0) << " %";
+            return os.str();
+        }
+
+        inline void checkSide(const char* side, size_t nSlices, size_t unique, size_t missing, size_t faces,
+                              size_t inverted, size_t stokesFailed, bool stokesChecked, size_t uncapMissing,
+                              const RegistrationQAThresholds& th, RegistrationQAVerdict& v)
+        {
+            std::ostringstream os;
+            if (missing > 0)
+            {
+                os << missing << " of " << nSlices << " vertices of " << side << " have no correspondence";
+                v.failures.push_back(os.str());
+                os.str("");
+            }
+            if (uncapMissing > 0)
+            {
+                os << uncapMissing << " vertices of " << side << " were left unmapped when the boundary caps were removed";
+                v.failures.push_back(os.str());
+                os.str("");
+            }
+            if (stokesChecked && stokesFailed > 0)
+            {
+                os << "the winding check failed on " << stokesFailed << " of " << nSlices << " slices of " << side
+                   << "; their correspondences are not reliable";
+                v.failures.push_back(os.str());
+                os.str("");
+            }
+            if (nSlices > 0 && unique < nSlices)
+            {
+                const double frac = static_cast<double>(unique) / static_cast<double>(nSlices);
+                os << (nSlices - unique) << " of " << nSlices << " slices of " << side << " ("
+                   << percent(nSlices - unique, nSlices) << ") did not resolve to a single correspondence";
+                (frac < th.minUniqueSliceFraction ? v.failures : v.warnings).push_back(os.str());
+                os.str("");
+            }
+            if (faces > 0 && inverted > 0)
+            {
+                const double frac = static_cast<double>(inverted) / static_cast<double>(faces);
+                os << inverted << " of " << faces << " faces of " << side << " (" << percent(inverted, faces)
+                   << ") are inverted or collapsed under the map";
+                (frac > th.maxInvertedFaceFraction ? v.failures : v.warnings).push_back(os.str());
+                os.str("");
+            }
+        }
+    } // namespace qa_detail
+
+    inline RegistrationQAVerdict evaluateRegistrationQA(const RegistrationQAInput& in,
+                                                        const RegistrationQAThresholds& th = {})
+    {
+        RegistrationQAVerdict v;
+        qa_detail::checkSide("A", in.nSlicesA, in.uniqueA, in.missingA, in.facesA, in.invertedA, in.stokesFailedA,
+                             in.stokesChecked, in.uncapMissingA, th, v);
+        if (in.haveSideB)
+        {
+            qa_detail::checkSide("B", in.nSlicesB, in.uniqueB, in.missingB, in.facesB, in.invertedB, in.stokesFailedB,
+                                 in.stokesChecked, in.uncapMissingB, th, v);
+        }
+
+        if (in.genus >= 1 && in.phiChecked && !in.phiExact)
+        {
+            const std::string msg =
+                "the computed map does not induce the homology map it was solved with (phiExact = false); "
+                "at least one handle may be matched in the wrong class";
+            (th.requirePhiExact ? v.failures : v.warnings).push_back(msg);
+        }
+        if (in.phiRepaired)
+        {
+            v.warnings.push_back("the homology map was repaired from the reverse direction and has no independent "
+                                 "confirmation; check the result on each handle or supply landmarks");
+        }
+        if (in.poseAmbiguous)
+        {
+            v.warnings.push_back("several initial poses fit equally well (the shape looks symmetric); the result may "
+                                 "be a symmetry of the intended map. Add landmarks to settle it");
+        }
+        if (in.genus == 0 && in.nLandmarks < 3)
+        {
+            std::ostringstream os;
+            os << "genus 0 with " << in.nLandmarks << " landmark" << (in.nLandmarks == 1 ? "" : "s")
+               << ": a sphere-like surface needs at least 3 landmark pairs to fix the map; "
+               << "without them the result depends on the initial pose";
+            v.warnings.push_back(os.str());
+        }
+        return v;
+    }
+
+    // Multi-line, human-readable summary: "[QA] PASS" or "[QA] FAIL" followed by one line per reason.
+    inline std::string formatRegistrationQA(const RegistrationQAVerdict& v, const std::string& label = "")
+    {
+        std::ostringstream os;
+        os << "[QA] " << v.status();
+        if (!label.empty()) os << " (" << label << ")";
+        for (const auto& f : v.failures) os << "\n  FAIL: " << f;
+        for (const auto& w : v.warnings) os << "\n  WARN: " << w;
+        return os.str();
+    }
+
+    namespace qa_detail
+    {
+        inline std::string jsonEscape(const std::string& s)
+        {
+            std::string out;
+            out.reserve(s.size() + 8);
+            for (char c : s)
+            {
+                switch (c)
+                {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\n': out += "\\n"; break;
+                case '\t': out += "\\t"; break;
+                default: out.push_back(c);
+                }
+            }
+            return out;
+        }
+    } // namespace qa_detail
+
+    // JSON object {"status": "...", "failures": [...], "warnings": [...]} for embedding in a report.
+    inline std::string registrationQAToJson(const RegistrationQAVerdict& v)
+    {
+        std::ostringstream os;
+        os << "{\"status\": \"" << v.status() << "\", \"failures\": [";
+        for (size_t i = 0; i < v.failures.size(); ++i)
+            os << (i ? ", " : "") << "\"" << qa_detail::jsonEscape(v.failures[i]) << "\"";
+        os << "], \"warnings\": [";
+        for (size_t i = 0; i < v.warnings.size(); ++i)
+            os << (i ? ", " : "") << "\"" << qa_detail::jsonEscape(v.warnings[i]) << "\"";
+        os << "]}";
+        return os.str();
+    }
+} // namespace minimalmatching

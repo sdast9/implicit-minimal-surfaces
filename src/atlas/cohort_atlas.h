@@ -1,6 +1,7 @@
 #pragma once
 
 #include "atlas/shape_model.h"
+#include "utilities/registration_qa.h"
 #include "matching/coarse_to_fine.h"
 #include "matching/minimal_matching.h"
 #include "topology/topology_preflight.h"
@@ -42,6 +43,11 @@ namespace minimalmatching
         bool verbose = true;
         double earlyStopShiftInEdges = 0.05;
         bool computeLOO = true;
+
+        // Explicit unit-norm penalty schedule (--eps / --eps-schedule). Empty = automatic: the
+        // resolution-aware schedule for genus >= 1 and the fixed coefficient 100 for genus 0.
+        std::vector<double> epsSchedule;
+        int maxIterations = 0; // --max-iters; 0 = solver default
     };
 
     struct SubjectRegistrationQA
@@ -60,7 +66,48 @@ namespace minimalmatching
         double symDirichletA = 0.0;
         double runtimeMs = 0.0;
         std::string errorMessage;
+
+        // Inputs to the shared quality gate (utilities/registration_qa.h).
+        int genus = 0;              // genus of the closed (capped) surface that was solved
+        size_t nLandmarks = 0;      // landmark pairs supplied by the user for this subject
+        bool stokesChecked = false; // true when the coarse-to-fine winding check ran
+        size_t stokesFailedA = 0;   // template-side slices that failed it
+        size_t stokesFailedB = 0;   // subject-side slices that failed it
     };
+
+    // The verdict of the shared quality gate for one template -> subject registration.
+    // `succeeded` only says that every template vertex received a correspondence; this says whether the
+    // correspondence should be trusted.
+    inline RegistrationQAVerdict evaluateSubjectQA(const SubjectRegistrationQA& q,
+                                                   const RegistrationQAThresholds& th = {})
+    {
+        RegistrationQAInput in;
+        in.genus = q.genus;
+        in.nLandmarks = q.nLandmarks;
+        in.haveSideB = false;
+        in.nSlicesA = q.slicesTotalA;
+        in.uniqueA = q.slicesUniqueA;
+        in.missingA = q.missingA;
+        in.facesA = q.totalFacesA;
+        in.invertedA = q.invertedFacesA;
+        in.phiChecked = (q.genus >= 1) && q.succeeded;
+        in.phiExact = q.phiExact;
+        in.stokesChecked = q.stokesChecked;
+        in.stokesFailedA = q.stokesFailedA;
+        RegistrationQAVerdict v = evaluateRegistrationQA(in, th);
+        if (q.stokesChecked && q.stokesFailedB > 0)
+        {
+            // Only the template -> subject direction is resampled, but a failed check in the reverse
+            // direction means the two directions disagree somewhere.
+            v.failures.push_back("the winding check failed on " + std::to_string(q.stokesFailedB) +
+                                 " slices in the subject -> template direction");
+        }
+        if (!q.succeeded && v.failures.empty())
+        {
+            v.failures.push_back(q.errorMessage.empty() ? std::string("registration did not complete") : q.errorMessage);
+        }
+        return v;
+    }
 
     struct CohortAtlasResult
     {
