@@ -88,15 +88,57 @@ namespace minimalmatching
         return detail::toLowerCopy(filename.substr(dot)) == ".vtk";
     }
 
+    // What a mesh file says about itself, for callers that must reconcile it with other data
+    // (e.g. Slicer fiducials, which may be stored in LPS or RAS).
+    struct MeshFileInfo
+    {
+        std::string title;            // VTK title line, empty for non-VTK files
+        std::string coordinateSystem; // "LPS", "RAS", or "" when the file does not say
+        size_t filePointCount = 0;    // POINTS count in the file (0 for non-VTK)
+    };
+
+    namespace detail
+    {
+        // Extract the coordinate system from a legacy VTK title line such as
+        // "3D Slicer output. SPACE=LPS". Case-insensitive; returns "LPS", "RAS", or "".
+        inline std::string parseVTKSpaceToken(const std::string& title)
+        {
+            const std::string lower = toLowerCopy(title);
+            const std::string key = "space";
+            size_t pos = 0;
+            while ((pos = lower.find(key, pos)) != std::string::npos)
+            {
+                const bool wordStart = (pos == 0) || !std::isalnum(static_cast<unsigned char>(lower[pos - 1]));
+                size_t p = pos + key.size();
+                while (p < lower.size() && (lower[p] == ' ' || lower[p] == '\t')) ++p;
+                if (wordStart && p < lower.size() && lower[p] == '=')
+                {
+                    ++p;
+                    while (p < lower.size() && (lower[p] == ' ' || lower[p] == '\t')) ++p;
+                    const std::string token = lower.substr(p, 3);
+                    const bool wordEnd =
+                        (p + 3 >= lower.size()) || !std::isalnum(static_cast<unsigned char>(lower[p + 3]));
+                    if (wordEnd && token == "lps") return "LPS";
+                    if (wordEnd && token == "ras") return "RAS";
+                }
+                pos += key.size();
+            }
+            return "";
+        }
+    } // namespace detail
+
     // Read a legacy VTK PolyData (.vtk) file (BINARY big-endian or ASCII, float or double points,
     // POLYGONS with triangles or higher-degree polygons fan-triangulated) directly into
     // geometry-central ManifoldSurfaceMesh + VertexPositionGeometry.
+    // If `info` is given it receives the title line, the SPACE=LPS|RAS token and the POINTS count.
     inline std::tuple<std::unique_ptr<geometrycentral::surface::ManifoldSurfaceMesh>,
                       std::unique_ptr<geometrycentral::surface::VertexPositionGeometry>>
-    readVTKManifoldSurfaceMesh(const std::string& filename)
+    readVTKManifoldSurfaceMesh(const std::string& filename, MeshFileInfo* info = nullptr)
     {
         using namespace geometrycentral;
         using namespace geometrycentral::surface;
+
+        if (info != nullptr) *info = MeshFileInfo{};
 
         std::ifstream in(filename, std::ios::binary);
         if (!in)
@@ -114,6 +156,11 @@ namespace minimalmatching
         if (!detail::readLineStripCR(in, line))
         {
             throw std::runtime_error("readVTKManifoldSurfaceMesh: unexpected EOF reading title in " + filename);
+        }
+        if (info != nullptr)
+        {
+            info->title = line;
+            info->coordinateSystem = detail::parseVTKSpaceToken(line);
         }
 
         // Line 3: ASCII or BINARY
@@ -195,6 +242,7 @@ namespace minimalmatching
                 {
                     throw std::runtime_error("readVTKManifoldSurfaceMesh: POINTS count is zero in " + filename);
                 }
+                if (info != nullptr) info->filePointCount = nPoints;
 
                 vertices.resize(nPoints);
                 if (isBinary)
@@ -944,11 +992,12 @@ namespace minimalmatching
 
     inline std::tuple<std::unique_ptr<geometrycentral::surface::ManifoldSurfaceMesh>,
                       std::unique_ptr<geometrycentral::surface::VertexPositionGeometry>>
-    readManifoldSurfaceMeshAuto(const std::string& filename)
+    readManifoldSurfaceMeshAuto(const std::string& filename, MeshFileInfo* info = nullptr)
     {
+        if (info != nullptr) *info = MeshFileInfo{};
         if (isVTKFilename(filename))
         {
-            return readVTKManifoldSurfaceMesh(filename);
+            return readVTKManifoldSurfaceMesh(filename, info);
         }
         return geometrycentral::surface::readManifoldSurfaceMesh(filename);
     }
