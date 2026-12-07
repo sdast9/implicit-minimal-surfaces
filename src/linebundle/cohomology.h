@@ -5,6 +5,8 @@
 #include "geometrycentral/surface/manifold_surface_mesh.h"
 
 #include <Eigen/Dense>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace minimalmatching
@@ -20,6 +22,16 @@ namespace minimalmatching
         int unanimousColsBtoA = 0;
         int repairedColsAtoB = 0;
         int repairedColsBtoA = 0;
+
+        // Evidence recorded BEFORE any repair, cross-direction candidate injection or fallback.
+        // The fields above describe the RETURNED matrices: after a repair, reverseConsistent can hold
+        // by construction (the repaired direction is pulled onto the inverse of the other one), so it
+        // is independent evidence only when rawReverseConsistent is also true.
+        // (For genus 0, inferHomologyMapConsensus() sets the three raw* flags true and antiSymplecticAtoB false.)
+        bool rawSymplecticAtoB = false;    // top-vote A->B matrix is symplectic on its own
+        bool rawSymplecticBtoA = false;    // top-vote B->A matrix is symplectic on its own
+        bool rawReverseConsistent = false; // raw top-vote matrices are mutually inverse (independent evidence)
+        bool antiSymplecticAtoB = false;   // raw A->B satisfies Phi^T J_B Phi == -J_A (orientation-reversing map)
     };
 
     struct CohomologyBasis
@@ -32,6 +44,10 @@ namespace minimalmatching
 
         // 2g generator edges from Erickson-Whittlesey shortest-loop tree-cotree decomposition
         std::vector<geometrycentral::surface::Edge> generatorEdges;
+
+        // (tail, tip) vertex indices of each oriented generator edge e_k.halfedge(), in generator order.
+        // Filled by build(); plain indices, so it stays valid after the mesh is gone (used by basisFingerprint()).
+        std::vector<std::pair<size_t, size_t>> generatorEdgeEndpoints;
 
         // 2g oriented simple closed primal homology basis loops c_0, ..., c_{2g-1}
         std::vector<std::vector<geometrycentral::surface::Halfedge>> loops;
@@ -111,6 +127,20 @@ namespace minimalmatching
         static bool isSymplectic(const Eigen::MatrixXi& Phi,
                                  const Eigen::MatrixXi& J_A,
                                  const Eigen::MatrixXi& J_B);
+
+        // Verify Phi^T * J_B * Phi == -J_A (exact integer arithmetic): the homology action of an
+        // orientation-REVERSING map. Same shape rules as isSymplectic(); for genus 0 (empty matrices)
+        // both predicates are vacuously true.
+        static bool isAntiSymplectic(const Eigen::MatrixXi& Phi,
+                                     const Eigen::MatrixXi& J_A,
+                                     const Eigen::MatrixXi& J_B);
+
+        // Identity of this basis as 16 lowercase hex characters: 64-bit FNV-1a over nV, nE, nF, genus and,
+        // for each generator in order, the tail and tip vertex indices of its oriented generator edge
+        // (every value hashed as 8 little-endian bytes). Deterministic for a fixed mesh; changes when
+        // generator order, orientation or vertex numbering changes. A Phi matrix is only meaningful
+        // together with the two bases it was expressed in: isSymplectic() is necessary, not sufficient.
+        std::string basisFingerprint() const;
 
         // Exact unimodular integer matrix inversion for skew-symmetric/unimodular C (|det(C)| == 1).
         static Eigen::MatrixXi invertUnimodularIntegerMatrix(const Eigen::MatrixXi& C);

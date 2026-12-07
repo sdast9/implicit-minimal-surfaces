@@ -848,6 +848,10 @@ namespace minimalmatching
                 res.symplecticAtoB = true;
                 res.symplecticBtoA = true;
                 res.reverseConsistent = true;
+                res.rawSymplecticAtoB = true;
+                res.rawSymplecticBtoA = true;
+                res.rawReverseConsistent = true;
+                res.antiSymplecticAtoB = false; // no homology, hence no orientation evidence
                 return res;
             }
 
@@ -860,6 +864,14 @@ namespace minimalmatching
             res.PhiBtoA = bwd.Phi;
             res.unanimousColsAtoB = fwd.unanimousCols;
             res.unanimousColsBtoA = bwd.unanimousCols;
+
+            // Raw evidence: computed from the top-vote matrices alone, BEFORE any dual-candidate
+            // injection, repair or cross-direction fallback below. Read-only; nothing after this
+            // point depends on these four flags.
+            res.rawSymplecticAtoB = CohomologyBasis::isSymplectic(fwd.Phi, cohomA.J, cohomB.J);
+            res.rawSymplecticBtoA = CohomologyBasis::isSymplectic(bwd.Phi, cohomB.J, cohomA.J);
+            res.rawReverseConsistent = checkExactIntegerIdentityProduct(bwd.Phi, fwd.Phi);
+            res.antiSymplecticAtoB = CohomologyBasis::isAntiSymplectic(fwd.Phi, cohomA.J, cohomB.J);
 
             // Inject dual-derived cross-direction candidates into each column's vote pool:
             //   Phi_AtoB_from_B = -cupB * Phi_BtoA^T * J_A
@@ -1122,6 +1134,7 @@ namespace minimalmatching
         rootVertexIndex = 0;
 
         generatorEdges.clear();
+        generatorEdgeEndpoints.clear();
         loops.clear();
         loopLengths.clear();
 
@@ -1304,6 +1317,7 @@ namespace minimalmatching
         // 4. Construct localized primal basis loops c_k (trimmed at LCA in T) and dual integer 1-cocycles n_k
         loops.resize(static_cast<size_t>(twoG));
         loopLengths.resize(static_cast<size_t>(twoG), 0.0);
+        generatorEdgeEndpoints.resize(static_cast<size_t>(twoG));
 
         for (int k = 0; k < twoG; ++k)
         {
@@ -1311,6 +1325,7 @@ namespace minimalmatching
             Halfedge hk = ek.halfedge(); // u_k -> v_k
             const size_t uIdx = geom.vertexIndices[hk.tailVertex()];
             const size_t vIdx = geom.vertexIndices[hk.tipVertex()];
+            generatorEdgeEndpoints[static_cast<size_t>(k)] = {uIdx, vIdx}; // recorded for basisFingerprint()
 
             // Primal simple loop c_k: hk (u_k -> v_k), then simple tree path in T from v_k back to u_k via LCA
             std::vector<Halfedge> upFromV;
@@ -1632,5 +1647,47 @@ namespace minimalmatching
         Eigen::Matrix<int64_t, Eigen::Dynamic, Eigen::Dynamic> lhs =
             Phi.cast<int64_t>().transpose() * J_B.cast<int64_t>() * Phi.cast<int64_t>();
         return lhs == J_A.cast<int64_t>();
+    }
+
+    bool CohomologyBasis::isAntiSymplectic(const Eigen::MatrixXi& Phi,
+                                           const Eigen::MatrixXi& J_A,
+                                           const Eigen::MatrixXi& J_B)
+    {
+        if (Phi.rows() != J_B.rows() || Phi.cols() != J_A.rows()) return false;
+        Eigen::Matrix<int64_t, Eigen::Dynamic, Eigen::Dynamic> lhs =
+            Phi.cast<int64_t>().transpose() * J_B.cast<int64_t>() * Phi.cast<int64_t>();
+        return lhs == -J_A.cast<int64_t>();
+    }
+
+    std::string CohomologyBasis::basisFingerprint() const
+    {
+        // 64-bit FNV-1a; every value is fed as 8 little-endian bytes so the result does not
+        // depend on the host byte order or on sizeof(size_t).
+        uint64_t h = 14695981039346656037ULL;
+        auto feed = [&h](uint64_t value) {
+            for (int b = 0; b < 8; ++b)
+            {
+                h ^= (value >> (8 * b)) & 0xFFULL;
+                h *= 1099511628211ULL;
+            }
+        };
+
+        feed(static_cast<uint64_t>(nV));
+        feed(static_cast<uint64_t>(nE));
+        feed(static_cast<uint64_t>(nF));
+        feed(static_cast<uint64_t>(static_cast<int64_t>(genus)));
+        for (const auto& endpoints : generatorEdgeEndpoints)
+        {
+            feed(static_cast<uint64_t>(endpoints.first));  // tail of e_k.halfedge()
+            feed(static_cast<uint64_t>(endpoints.second)); // tip of e_k.halfedge()
+        }
+
+        static const char kHexDigits[] = "0123456789abcdef";
+        std::string out(16, '0');
+        for (int i = 0; i < 16; ++i)
+        {
+            out[static_cast<size_t>(i)] = kHexDigits[(h >> (60 - 4 * i)) & 0xFULL];
+        }
+        return out;
     }
 } // namespace minimalmatching
