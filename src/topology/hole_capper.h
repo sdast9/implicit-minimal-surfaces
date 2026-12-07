@@ -40,6 +40,10 @@ namespace minimalmatching
         size_t missing = 0;
         double meanClampDist = 0.0;
         double maxClampDist = 0.0;
+        // Pairs of consecutive source boundary vertices, both clamped onto a target boundary loop,
+        // that ended up closer than 1e-3 of the minimum-separation target along that loop
+        // (effectively the same point). Recorded, never thrown; 0 for a sound result.
+        size_t boundarySeparationViolations = 0;
     };
 
     // Close all b >= 1 boundary loops of an open manifold triangle mesh by inserting smooth

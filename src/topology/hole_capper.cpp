@@ -944,10 +944,12 @@ namespace minimalmatching
             const double Ls = dstParam.totalLength;
             if (Ls <= 1e-15) continue;
 
-            // Project every vertex k on source loop r to arc-length uRaw[k] in [0, Ls)
+            // Project every vertex k on source loop r to arc-length uRaw[k] in [0, Ls).
+            // hasCoord[k] stays 0 for unmapped vertices: they have no arc coordinate and must not
+            // take part in the orientation vote or in any run.
             std::vector<double> uRaw(M, 0.0);
             std::vector<uint8_t> isFixed(M, 0);
-            size_t nFixed = 0;
+            std::vector<uint8_t> hasCoord(M, 0);
             for (size_t k = 0; k < M; ++k)
             {
                 const size_t vi = srcLoop[k];
@@ -955,65 +957,181 @@ namespace minimalmatching
                 if (wasClamped[vi] && clampedTargetLoop[vi] == static_cast<int>(sBest))
                 {
                     uRaw[k] = clampedTargetArc[vi];
+                    hasCoord[k] = 1;
                 }
                 else if (outMap[vOrig] != SurfacePoint())
                 {
                     const Vector3 p = outMap[vOrig].interpolate(origOpenGeomDst.vertexPositions);
                     uRaw[k] = dstParam.project(p, origOpenMeshDst, origOpenGeomDst).first;
+                    hasCoord[k] = 1;
                 }
                 if (!wasClamped[vi] && outMap[vOrig] != SurfacePoint())
                 {
                     isFixed[k] = 1;
-                    ++nFixed;
                 }
             }
 
-            // Detect cyclic orientation along target loop s (+1 or -1)
-            double signedStepSum = 0.0;
-            for (size_t k = 0; k < M; ++k)
-            {
-                signedStepSum += dstParam.wrapSigned(uRaw[(k + 1) % M] - uRaw[k]);
-            }
-            const bool reverseDir = (signedStepSum < 0.0);
-
-            std::vector<double> uEff(M, 0.0);
-            for (size_t k = 0; k < M; ++k)
-            {
-                uEff[k] = reverseDir ? dstParam.wrapArc(Ls - uRaw[k]) : dstParam.wrapArc(uRaw[k]);
-            }
+            // Detect cyclic orientation along target loop s (+1 or -1) from the vertices flagged in `use`
+            auto detectReverse = [&](const std::vector<uint8_t>& use) -> bool {
+                double signedStepSum = 0.0;
+                size_t first = M;
+                size_t prev = M;
+                for (size_t k = 0; k < M; ++k)
+                {
+                    if (!use[k]) continue;
+                    if (prev == M)
+                    {
+                        first = k;
+                    }
+                    else
+                    {
+                        signedStepSum += dstParam.wrapSigned(uRaw[k] - uRaw[prev]);
+                    }
+                    prev = k;
+                }
+                if (prev != M)
+                {
+                    signedStepSum += dstParam.wrapSigned(uRaw[first] - uRaw[prev]);
+                }
+                return signedStepSum < 0.0;
+            };
 
             const double dMin = std::min(0.22 * dstParam.meanEdge, 0.5 * Ls / static_cast<double>(M));
+            const double zeroSpanTol = 1e-9 * Ls;
+
+            // Validate the fixed anchors before any run is processed. The forward spans between
+            // consecutive anchors always add up to a whole number of perimeters. Spans the run loop
+            // below treats as a local reversal (same test as its guard) each take one of them; the
+            // anchors are usable when at least one perimeter is left for the ordinary runs and no
+            // run with free vertices has a zero span. Otherwise anchors are demoted one at a time:
+            // a demoted anchor keeps its Pass 1 position and is ignored from here on (inPlay = 0).
+            // Loops with usable anchors and no unmapped vertex are processed exactly as before.
+            bool reverseDir = detectReverse(hasCoord);
+            std::vector<double> uEff(M, 0.0);
+            std::vector<uint8_t> inPlay;
+            std::vector<size_t> anchors;
+            for (int attempt = 0; attempt < 2; ++attempt)
+            {
+                for (size_t k = 0; k < M; ++k)
+                {
+                    uEff[k] = reverseDir ? dstParam.wrapArc(Ls - uRaw[k]) : dstParam.wrapArc(uRaw[k]);
+                }
+
+                inPlay = hasCoord;
+                anchors.clear();
+                for (size_t k = 0; k < M; ++k)
+                {
+                    if (isFixed[k]) anchors.push_back(k);
+                }
+
+                bool demotedAny = false;
+                while (anchors.size() >= 2)
+                {
+                    const size_t n = anchors.size();
+                    std::vector<uint8_t> isReversal(n, 0);
+                    double spanSum = 0.0;
+                    size_t nReversal = 0;
+                    size_t victim = n;
+                    for (size_t i = 0; i < n; ++i)
+                    {
+                        const size_t a = anchors[i];
+                        const size_t b = anchors[(i + 1) % n];
+                        size_t nFree = 0;
+                        for (size_t k = (a + 1) % M; k != b; k = (k + 1) % M)
+                        {
+                            if (inPlay[k]) ++nFree;
+                        }
+                        const double span = dstParam.wrapArc(uEff[b] - uEff[a]);
+                        spanSum += span;
+                        if (span > 0.90 * Ls && nFree * 2 < M)
+                        {
+                            isReversal[i] = 1;
+                            ++nReversal;
+                        }
+                        else if (victim == n && nFree > 0 && span <= zeroSpanTol)
+                        {
+                            // Free vertices between two anchors that share one arc coordinate
+                            victim = (i + 1) % n;
+                        }
+                    }
+
+                    if (victim == n)
+                    {
+                        // Whole turns left for the ordinary runs once the local reversals are set aside
+                        const long long turns = std::llround(spanSum / Ls) - static_cast<long long>(nReversal);
+                        if (turns >= 1) break;
+
+                        // The reversal spans use up the whole perimeter, so the remaining runs would be
+                        // squeezed into the small gaps between them: drop the end anchor of the first one
+                        for (size_t i = 0; i < n; ++i)
+                        {
+                            if (isReversal[i])
+                            {
+                                victim = (i + 1) % n;
+                                break;
+                            }
+                        }
+                        if (victim == n) victim = n - 1;
+                    }
+
+                    inPlay[anchors[victim]] = 0;
+                    anchors.erase(anchors.begin() + static_cast<std::vector<size_t>::difference_type>(victim));
+                    demotedAny = true;
+                }
+
+                // A demoted anchor has already voted on the orientation; vote again without it and
+                // redo the validation once if the direction flips
+                if (!demotedAny || attempt == 1) break;
+                const bool reverseAfter = detectReverse(inPlay);
+                if (reverseAfter == reverseDir) break;
+                reverseDir = reverseAfter;
+            }
+
             std::vector<double> uNew = uEff;
 
-            if (nFixed == 0)
+            if (anchors.size() <= 1)
             {
-                // All boundary vertices on loop r were clamped: unwrap monotonically around [uEff[0], uEff[0] + Ls)
-                std::vector<double> z(M, 0.0);
-                z[0] = uEff[0];
-                for (size_t k = 1; k < M; ++k)
+                // No anchor pair to bound a run: unwrap monotonically once around the full perimeter,
+                // [uEff[start], uEff[start] + Ls). With a single anchor the loop starts there, so the
+                // anchor keeps its own coordinate and every other vertex gets the whole perimeter.
+                const size_t start = anchors.empty() ? 0 : anchors[0];
+                std::vector<size_t> order;
+                order.reserve(M);
+                for (size_t j = 0; j < M; ++j)
                 {
-                    double step = dstParam.wrapSigned(uEff[k] - uEff[k - 1]);
-                    if (step < -0.25 * Ls) step += Ls;
-                    z[k] = z[k - 1] + step;
+                    const size_t k = (start + j) % M;
+                    if (inPlay[k]) order.push_back(k);
                 }
-                auto y = solveMonotoneSeparated1D(z, z[0], z[0] + Ls - dMin, dMin);
-                for (size_t k = 0; k < M; ++k) uNew[k] = dstParam.wrapArc(y[k]);
+                const size_t nOrder = order.size();
+                if (nOrder > 0)
+                {
+                    std::vector<double> z(nOrder, 0.0);
+                    z[0] = uEff[order[0]];
+                    for (size_t i = 1; i < nOrder; ++i)
+                    {
+                        double step = dstParam.wrapSigned(uEff[order[i]] - uEff[order[i - 1]]);
+                        if (step < -0.25 * Ls) step += Ls;
+                        z[i] = z[i - 1] + step;
+                    }
+                    auto y = solveMonotoneSeparated1D(z, z[0], z[0] + Ls - dMin, dMin);
+                    for (size_t i = 0; i < nOrder; ++i) uNew[order[i]] = dstParam.wrapArc(y[i]);
+                }
             }
             else
             {
                 // Process every maximal contiguous run of clamped vertices bounded by fixed anchors a and b
-                std::vector<size_t> fixedIndices;
-                fixedIndices.reserve(nFixed);
-                for (size_t k = 0; k < M; ++k)
+                std::vector<size_t> run;
+                run.reserve(M);
+                for (size_t fi = 0; fi < anchors.size(); ++fi)
                 {
-                    if (isFixed[k]) fixedIndices.push_back(k);
-                }
-
-                for (size_t fi = 0; fi < fixedIndices.size(); ++fi)
-                {
-                    const size_t a = fixedIndices[fi];
-                    const size_t b = fixedIndices[(fi + 1) % fixedIndices.size()];
-                    const size_t runLen = (b > a) ? (b - a - 1) : (M - a - 1 + b);
+                    const size_t a = anchors[fi];
+                    const size_t b = anchors[(fi + 1) % anchors.size()];
+                    run.clear();
+                    for (size_t k = (a + 1) % M; k != b; k = (k + 1) % M)
+                    {
+                        if (inPlay[k]) run.push_back(k);
+                    }
+                    const size_t runLen = run.size();
                     if (runLen == 0) continue;
 
                     const double uA = uEff[a];
@@ -1028,7 +1146,7 @@ namespace minimalmatching
                         const double halfSpan = 0.5 * dMin * static_cast<double>(runLen + 1);
                         for (size_t j = 0; j < runLen; ++j)
                         {
-                            const size_t k = (a + 1 + j) % M;
+                            const size_t k = run[j];
                             const double frac = static_cast<double>(j + 1) / static_cast<double>(runLen + 1);
                             uNew[k] = dstParam.wrapArc(mid - halfSpan + frac * (2.0 * halfSpan));
                         }
@@ -1039,7 +1157,7 @@ namespace minimalmatching
                     std::vector<double> z(runLen, 0.0);
                     for (size_t j = 0; j < runLen; ++j)
                     {
-                        const size_t k = (a + 1 + j) % M;
+                        const size_t k = run[j];
                         const double rel = dstParam.wrapArc(uEff[k] - uA);
                         if (rel <= forwardSpan)
                         {
@@ -1072,7 +1190,7 @@ namespace minimalmatching
                     }
                     for (size_t j = 0; j < runLen; ++j)
                     {
-                        const size_t k = (a + 1 + j) % M;
+                        const size_t k = run[j];
                         uNew[k] = dstParam.wrapArc(y[j]);
                     }
                 }
@@ -1088,6 +1206,18 @@ namespace minimalmatching
                 if (spNew != SurfacePoint())
                 {
                     outMap[origOpenMeshSrc.vertex(vi)] = spNew;
+                }
+            }
+
+            // Verify the separation of consecutive rewritten boundary vertices (recorded, not enforced)
+            const double sepTol = 1e-3 * dMin;
+            for (size_t k = 0; k < M; ++k)
+            {
+                const size_t kNext = (k + 1) % M;
+                if (!wasClamped[srcLoop[k]] || !wasClamped[srcLoop[kNext]]) continue;
+                if (std::abs(dstParam.wrapSigned(uNew[kNext] - uNew[k])) < sepTol)
+                {
+                    st.boundarySeparationViolations++;
                 }
             }
         }

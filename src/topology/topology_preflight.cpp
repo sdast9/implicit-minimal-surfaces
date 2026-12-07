@@ -318,26 +318,44 @@ namespace minimalmatching
             }
         }
 
-        std::vector<size_t> oldToNewV(nV, nV);
-        std::vector<Vector3> newVerts;
-        std::vector<std::vector<size_t>> newFaces;
-        newVerts.reserve(nV);
-        newFaces.reserve(compFaceCounts[static_cast<size_t>(bestComp)]);
-
+        // Mark the vertices of the kept component
+        std::vector<char> keepVertex(nV, 0);
         for (Face f : mesh->faces())
         {
             if (faceComp[fInd[f]] != bestComp) continue;
+            for (Vertex v : f.adjacentVertices())
+            {
+                keepVertex[vInd[v]] = 1;
+            }
+        }
+
+        // Renumber kept vertices in increasing old-index order (preserves their relative order)
+        const size_t kRemoved = ComponentCleanupResult::kRemoved;
+        res.oldToNewVertex.assign(nV, kRemoved);
+        std::vector<Vector3> newVerts;
+        newVerts.reserve(nV);
+        for (Vertex v : mesh->vertices())
+        {
+            const size_t oi = vInd[v];
+            if (!keepVertex[oi]) continue;
+            res.oldToNewVertex[oi] = newVerts.size();
+            newVerts.push_back(geom->vertexPositions[v]);
+        }
+
+        // Renumber kept faces in increasing old-index order
+        res.oldToNewFace.assign(nF, kRemoved);
+        std::vector<std::vector<size_t>> newFaces;
+        newFaces.reserve(compFaceCounts[static_cast<size_t>(bestComp)]);
+        for (Face f : mesh->faces())
+        {
+            const size_t fi = fInd[f];
+            if (faceComp[fi] != bestComp) continue;
             std::vector<size_t> poly;
             for (Vertex v : f.adjacentVertices())
             {
-                const size_t oi = vInd[v];
-                if (oldToNewV[oi] == nV)
-                {
-                    oldToNewV[oi] = newVerts.size();
-                    newVerts.push_back(geom->vertexPositions[v]);
-                }
-                poly.push_back(oldToNewV[oi]);
+                poly.push_back(res.oldToNewVertex[vInd[v]]);
             }
+            res.oldToNewFace[fi] = newFaces.size();
             newFaces.push_back(std::move(poly));
         }
 

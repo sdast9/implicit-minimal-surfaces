@@ -35,10 +35,19 @@ namespace minimalmatching
 
     struct ComponentCleanupResult
     {
+        // Marks a removed element in oldToNewVertex / oldToNewFace.
+        static constexpr size_t kRemoved = static_cast<size_t>(-1);
+
         bool modified = false;
         size_t originalComponents = 0;
         size_t removedVertices = 0;
         size_t removedFaces = 0;
+
+        // Filled only when `modified` is true (empty otherwise). Sized to the vertex / face count
+        // of the mesh before cleanup: entry i is the index of old element i in the cleaned mesh,
+        // or kRemoved. Kept elements keep their relative order (increasing old index).
+        std::vector<size_t> oldToNewVertex;
+        std::vector<size_t> oldToNewFace;
     };
 
     struct CohortTopologyCheck
@@ -62,6 +71,8 @@ namespace minimalmatching
 
     // If a mesh has multiple connected components (e.g. detached CT marching-cubes islands),
     // cleanly extract and replace (mesh, geom) with its largest face-connected manifold component.
+    // Kept vertices and faces are renumbered in increasing old-index order, and the old -> new
+    // index maps are returned so index-based data (e.g. .pinned landmarks) can be remapped.
     ComponentCleanupResult keepLargestConnectedComponent(
         std::unique_ptr<geometrycentral::surface::ManifoldSurfaceMesh>& mesh,
         std::unique_ptr<geometrycentral::surface::VertexPositionGeometry>& geom);
