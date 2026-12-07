@@ -51,6 +51,16 @@ namespace minimalmatching
         double maxEigResidualB = 0.0;
     };
 
+    // Options for the PCA-candidate branch of computeProcrustesInitialization (the branch taken
+    // when fewer than three landmark centroids are available). detectMirror and mirrorDetectRatio
+    // only add diagnostics; poseTieRelTol changes the chosen pose only when several candidates tie.
+    struct ProcrustesInitOptions
+    {
+        bool detectMirror = true;        // also score the reflected (improper) PCA candidates; never used as the pose
+        double mirrorDetectRatio = 0.75; // mirrorSuspected if bestImproperPoseCost < ratio * bestProperPoseCost
+        double poseTieRelTol = 0.02;     // proper candidates within this relative cost of the best are tied; <= 0 disables
+    };
+
     struct ProcrustesInitResult
     {
         geometrycentral::surface::VertexData<geometrycentral::Vector3> alignedPosA;
@@ -63,6 +73,20 @@ namespace minimalmatching
         Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
         Eigen::Vector3d translation = Eigen::Vector3d::Zero();
         double rmsSurfaceErr = 0.0;
+
+        // Mirror detector (PCA-candidate branch only; all stay at their defaults in the
+        // three-or-more-landmark branch and, for the improper cost and the flag, when
+        // opts.detectMirror is false). Both costs are the lowest pose cost after the same
+        // pipeline: score every PCA candidate, keep the best four, 6 ICP iterations each.
+        double bestProperPoseCost = 0.0;
+        double bestImproperPoseCost = 0.0;      // lowest cost over reflected candidates
+        bool mirrorSuspected = false;           // bestImproperPoseCost < opts.mirrorDetectRatio * bestProperPoseCost
+                                                // (and bestProperPoseCost above a 1e-9 * var(B) noise floor)
+
+        // Pose ambiguity, counted on the PCA candidates as scored before any ICP.
+        int nearTiedProperPoses = 1;            // candidates within opts.poseTieRelTol of the best, including the best
+        bool poseAmbiguous = false;             // nearTiedProperPoses > 1
+        double chosenRotationAngleDeg = 0.0;    // rotation angle of the chosen alignment
     };
 
     // Compute the lowest kMax non-trivial generalized eigenpairs of the unit-area-normalized
@@ -149,6 +173,11 @@ namespace minimalmatching
     // centroids are available, otherwise PCA principal-axis alignment across proper SO(3) candidates
     // + normal-aware bidirectional ICP). Pass extGeomA/extGeomB when meshA/meshB are intrinsic
     // triangulations so true extrinsic surface normals are used.
+    //
+    // In the PCA branch the result also reports whether B looks like a mirror image of A
+    // (mirrorSuspected) and whether several proper poses fit equally well (poseAmbiguous).
+    // Neither condition throws; the caller decides. With several tied poses the one with the
+    // smallest rotation angle is chosen; with a single clear winner the pose is unaffected by opts.
     ProcrustesInitResult computeProcrustesInitialization(
         geometrycentral::surface::ManifoldSurfaceMesh& meshA,
         const geometrycentral::surface::VertexData<geometrycentral::Vector3>& posA,
@@ -158,5 +187,6 @@ namespace minimalmatching
         int icpIterations = 25,
         int numThreads = 0,
         geometrycentral::surface::VertexPositionGeometry* extGeomA = nullptr,
-        geometrycentral::surface::VertexPositionGeometry* extGeomB = nullptr);
+        geometrycentral::surface::VertexPositionGeometry* extGeomB = nullptr,
+        const ProcrustesInitOptions& opts = {});
 } // namespace minimalmatching

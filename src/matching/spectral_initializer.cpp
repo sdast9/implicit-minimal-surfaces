@@ -1271,6 +1271,17 @@ namespace minimalmatching
                 32);
             return nn;
         }
+
+        // Rotation angle in degrees, in [0, 180], of a rotation matrix. The atan2 form stays
+        // finite and accurate at R ~ I and at 180 degrees, where acos((trace - 1) / 2) is
+        // ill-conditioned and can receive an argument just outside [-1, 1].
+        double rotationAngleDeg(const Eigen::Matrix3d& R)
+        {
+            const Eigen::Vector3d twoSinAxis(R(2, 1) - R(1, 2), R(0, 2) - R(2, 0), R(1, 0) - R(0, 1));
+            const double sinAngle = 0.5 * twoSinAxis.norm();
+            const double cosAngle = 0.5 * (R.trace() - 1.0);
+            return std::atan2(sinAngle, cosAngle) * (180.0 / 3.14159265358979323846);
+        }
     } // namespace
 
     ProcrustesInitResult computeProcrustesInitialization(
@@ -1282,7 +1293,8 @@ namespace minimalmatching
         int icpIterations,
         int numThreads,
         VertexPositionGeometry* extGeomA,
-        VertexPositionGeometry* extGeomB)
+        VertexPositionGeometry* extGeomB,
+        const ProcrustesInitOptions& opts)
     {
         ProcrustesInitResult res;
         VertexData<size_t> vIndA = meshA.getVertexIndices();
@@ -1380,6 +1392,11 @@ namespace minimalmatching
         const Eigen::Vector3d muB = PB.colwise().mean().transpose();
         const double varB = std::max(1e-12, (PB.rowwise() - muB.transpose()).squaredNorm() / static_cast<double>(std::max<size_t>(1, nVB)));
         const double candNormalW = 0.05 * varB;
+
+        // Pose costs below this are numerical zero (an RMS residual of about 3e-5 of B's RMS radius).
+        // The tie and mirror tests use it so that two rounding-level costs, as on an exact copy of a
+        // symmetric shape, compare as equal instead of by their rounding noise.
+        const double poseCostFloor = 1e-9 * varB;
 
         // Helper: symmetric bidirectional Chamfer + normal-consistency cost for a candidate (s, R, t)
         auto evaluatePoseCost = [&](double sCand, const Eigen::Matrix3d& RCand, const Eigen::Vector3d& tCand) -> double {
@@ -1602,9 +1619,32 @@ namespace minimalmatching
                 return a.cost < b.cost;
             });
 
+            // Pose ambiguity: count the proper candidates whose cost, as scored above (before any
+            // ICP), is within poseTieRelTol of the best. The list is sorted, so they form a prefix.
+            auto withinTieTol = [&](double cost, double best) {
+                return cost <= best + opts.poseTieRelTol * std::max(best, poseCostFloor);
+            };
+            size_t nTied = 1;
+            if (opts.poseTieRelTol > 0.0 && !scored.empty() && std::isfinite(scored[0].cost))
+            {
+                while (nTied < scored.size() && withinTieTol(scored[nTied].cost, scored[0].cost)) ++nTied;
+            }
+            const bool poseTied = (nTied > 1);
+            if (poseTied)
+            {
+                // Least motion first among the tied candidates, so the smallest rotations are the ones
+                // refined below. With a single clear winner the order from std::sort is left as it is.
+                std::stable_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(nTied),
+                                 [](const PoseCand& a, const PoseCand& b) {
+                                     return rotationAngleDeg(a.R) < rotationAngleDeg(b.R);
+                                 });
+            }
+
             // Quick 6-iter ICP on top 4 candidates to resolve any PCA axis tilt between anatomical subjects
             const size_t nRefine = std::min<size_t>(4, scored.size());
             double bestPostCost = std::numeric_limits<double>::infinity();
+            std::vector<PoseCand> refined; // refined poses; only consulted when poseTied
+            refined.reserve(nRefine);
             for (size_t k = 0; k < nRefine; ++k)
             {
                 double sc = scored[k].s;
@@ -1612,6 +1652,7 @@ namespace minimalmatching
                 Eigen::Vector3d tc = scored[k].t;
                 runICP(sc, Rc, tc, 6);
                 const double postCost = evaluatePoseCost(sc, Rc, tc);
+                refined.push_back(PoseCand{postCost, sc, Rc, tc});
                 if (postCost < bestPostCost)
                 {
                     bestPostCost = postCost;
@@ -1619,6 +1660,141 @@ namespace minimalmatching
                     R = Rc;
                     t = tc;
                 }
+            }
+
+            if (poseTied && std::isfinite(bestPostCost))
+            {
+                // Among the refined candidates that are still within tolerance of the best refined
+                // cost, take the smallest rotation. One that refinement separated from the best by
+                // more than the tolerance loses on cost, as it did before.
+                double leastAngle = std::numeric_limits<double>::infinity();
+                for (const PoseCand& cand : refined)
+                {
+                    if (!withinTieTol(cand.cost, bestPostCost)) continue;
+                    const double angle = rotationAngleDeg(cand.R);
+                    if (angle < leastAngle)
+                    {
+                        leastAngle = angle;
+                        scale = cand.s;
+                        R = cand.R;
+                        t = cand.t;
+                    }
+                }
+            }
+
+            if (std::isfinite(bestPostCost)) res.bestProperPoseCost = bestPostCost;
+            res.nearTiedProperPoses = static_cast<int>(nTied);
+            res.poseAmbiguous = poseTied;
+
+            if (opts.detectMirror)
+            {
+                // Mirror detector. The reflected candidates are M = VB * P * VA^T with det(P) = -1.
+                // The cost and ICP helpers above only produce proper rotations, so the source is
+                // reflected instead (x -> -x, written F) and the proper rotations M * F are searched
+                // on it: M * p == (M * F) * (F * p). The helpers run unchanged and the reflected
+                // candidates get the same pipeline as the proper ones (score all, keep the best
+                // four, 6 ICP iterations each). Nothing computed here is written to scale / R / t.
+                Eigen::Matrix3d reflectX = Eigen::Matrix3d::Identity();
+                reflectX(0, 0) = -1.0;
+
+                std::vector<Eigen::Matrix3d> mirrorRs;
+                if (!nearDegA && !nearDegB)
+                {
+                    const double mirrorSigns[4][3] = {
+                        {-1.0, 1.0, 1.0}, {1.0, -1.0, 1.0}, {1.0, 1.0, -1.0}, {-1.0, -1.0, -1.0}
+                    };
+                    mirrorRs.reserve(4);
+                    for (int f = 0; f < 4; ++f)
+                    {
+                        Eigen::Matrix3d D =
+                            Eigen::Vector3d(mirrorSigns[f][0], mirrorSigns[f][1], mirrorSigns[f][2]).asDiagonal();
+                        mirrorRs.push_back(VB * D * VA.transpose() * reflectX);
+                    }
+                }
+                else
+                {
+                    // The 24 improper signed permutation matrices (the other coset of the octahedral group)
+                    mirrorRs.reserve(24);
+                    const int perms[6][3] = {{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+                    for (int p = 0; p < 6; ++p)
+                    {
+                        for (int s0i : {-1, 1})
+                        {
+                            for (int s1i : {-1, 1})
+                            {
+                                for (int s2i : {-1, 1})
+                                {
+                                    Eigen::Matrix3d P = Eigen::Matrix3d::Zero();
+                                    P(perms[p][0], 0) = static_cast<double>(s0i);
+                                    P(perms[p][1], 1) = static_cast<double>(s1i);
+                                    P(perms[p][2], 2) = static_cast<double>(s2i);
+                                    if (P.determinant() < -0.5)
+                                    {
+                                        mirrorRs.push_back(VB * P * VA.transpose() * reflectX);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const Eigen::Vector3d muAReflected(-muA(0), muA(1), muA(2));
+                double bestMirrorPostCost = std::numeric_limits<double>::infinity();
+                {
+                    // Reflects PA / NA / lmA in place for this scope only. Multiplying by -1 is exact,
+                    // so leaving the scope restores them bit for bit before the final ICP reads them.
+                    struct ScopedReflectX
+                    {
+                        Eigen::MatrixXd& P;
+                        Eigen::MatrixXd& N;
+                        std::vector<Eigen::Vector3d>& lm;
+                        ScopedReflectX(Eigen::MatrixXd& P_, Eigen::MatrixXd& N_, std::vector<Eigen::Vector3d>& lm_)
+                            : P(P_), N(N_), lm(lm_)
+                        {
+                            flip();
+                        }
+                        ~ScopedReflectX() { flip(); }
+                        ScopedReflectX(const ScopedReflectX&) = delete;
+                        ScopedReflectX& operator=(const ScopedReflectX&) = delete;
+                        void flip()
+                        {
+                            P.col(0) *= -1.0;
+                            N.col(0) *= -1.0;
+                            for (Eigen::Vector3d& q : lm) q(0) *= -1.0;
+                        }
+                    };
+                    ScopedReflectX reflectedSource(PA, NA, lmA);
+
+                    std::vector<PoseCand> mirrorScored;
+                    mirrorScored.reserve(mirrorRs.size());
+                    for (const Eigen::Matrix3d& candR : mirrorRs)
+                    {
+                        const Eigen::Vector3d candT = muB - s0 * (candR * muAReflected);
+                        const double c = evaluatePoseCost(s0, candR, candT);
+                        mirrorScored.push_back(PoseCand{c, s0, candR, candT});
+                    }
+                    std::sort(mirrorScored.begin(), mirrorScored.end(), [](const PoseCand& a, const PoseCand& b) {
+                        return a.cost < b.cost;
+                    });
+
+                    const size_t nMirrorRefine = std::min<size_t>(4, mirrorScored.size());
+                    for (size_t k = 0; k < nMirrorRefine; ++k)
+                    {
+                        double sc = mirrorScored[k].s;
+                        Eigen::Matrix3d Rc = mirrorScored[k].R;
+                        Eigen::Vector3d tc = mirrorScored[k].t;
+                        runICP(sc, Rc, tc, 6);
+                        const double postCost = evaluatePoseCost(sc, Rc, tc);
+                        if (postCost < bestMirrorPostCost) bestMirrorPostCost = postCost;
+                    }
+                }
+
+                if (std::isfinite(bestMirrorPostCost)) res.bestImproperPoseCost = bestMirrorPostCost;
+                // The floor keeps two rounding-level costs (an exact copy of a shape that has a
+                // mirror plane) from being compared by their rounding noise.
+                res.mirrorSuspected = std::isfinite(bestPostCost) && std::isfinite(bestMirrorPostCost) &&
+                                      bestPostCost > poseCostFloor &&
+                                      bestMirrorPostCost < opts.mirrorDetectRatio * bestPostCost;
             }
         }
 
@@ -1660,6 +1836,7 @@ namespace minimalmatching
         res.scale = scale;
         res.rotation = R;
         res.translation = t;
+        res.chosenRotationAngleDeg = rotationAngleDeg(R);
         return res;
     }
 
