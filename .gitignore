@@ -4,8 +4,15 @@ build/
 # Generated correspondence exports
 examples/*/export/
 
-# OS and editor noise
+# Houdini HDA local scratch/backups
+houdini_hda/backup/
+houdini_hda/test_work/
+
+# Local AI/editor state and OS noise
+.claude/
 .DS_Store
+.polyscope.ini
+imgui.ini
 
 # Python bytecode
 __pycache__/

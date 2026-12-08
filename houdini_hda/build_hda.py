@@ -1,0 +1,755 @@
+"""Build script for Sop: stevenabramowitch::dev::ImplicitMinimalSurfaces::1.0 (.hdanc).
+
+Run via hython from the repository root:
+    hython houdini_hda/build_hda.py
+
+Or inside Houdini's Python Shell:
+    exec(open("/path/to/implicit-minimal-surfaces/houdini_hda/build_hda.py").read())
+
+Creates:
+    houdini_hda/sop_stevenabramowitch.dev.ImplicitMinimalSurfaces.1.0.hdanc
+"""
+
+import os
+import hou
+
+SCRIPT_DIR = (
+    os.path.dirname(os.path.abspath(__file__))
+    if "__file__" in globals()
+    else os.path.abspath("houdini_hda")
+)
+SRC_DIR = os.path.join(SCRIPT_DIR, "src")
+HDA_FILE = os.path.join(
+    SCRIPT_DIR,
+    "sop_stevenabramowitch.dev.ImplicitMinimalSurfaces.1.0.hdanc",
+)
+NODE_TYPE_NAME = "stevenabramowitch::dev::ImplicitMinimalSurfaces::1.0"
+NODE_LABEL = "Implicit Minimal Surfaces (Dev)"
+DEFAULT_BINARY = ""
+
+
+def _assemble_python_module():
+    order = ["ims_io.py", "ims_topology.py", "ims_runner.py", "ims_cook.py"]
+    parts = [
+        '"""Bundled PythonModule for stevenabramowitch::dev::ImplicitMinimalSurfaces::1.0."""\n'
+    ]
+    for fname in order:
+        fpath = os.path.join(SRC_DIR, fname)
+        with open(fpath, "r", encoding="utf-8") as f:
+            code = f.read()
+        parts.append(f"\n# ==================== {fname} ====================\n")
+        parts.append(code)
+    return "\n".join(parts)
+
+
+INTERNAL_COOK_SCRIPT = '''"""Internal Python SOP cook delegating to parent HDA PythonModule."""
+node = hou.pwd()
+parent = node.parent()
+geo = node.geometry()
+
+# Touch reactive parameters so Houdini tracks cook dependencies on sliders/menus
+for _pname in (
+    "mode", "result_version", "passthrough",
+    "pairwise_view", "pairwise_color", "morph_driver", "morph_start_frame",
+    "morph_t", "morph_mode",
+    "morph_procrustes", "morph_align_scale",
+    "show_landmarks", "num_landmarks", "show_boundary_loops",
+    "atlas_view", "atlas_color", "atlas_model_dir",
+    "pca_mode_1", "pca_mode_2", "pca_mode_3",
+    "pca_mode_4", "pca_mode_5", "pca_mode_6",
+    "atlas_subject_idx", "atlas_morph_t",
+    "project_color_residual",
+):
+    _p = parent.parm(_pname)
+    if _p is not None:
+        _p.eval()
+
+# Mark node time-dependent when driving pairwise morph via Houdini's timeline
+if (
+    parent.parm("mode").evalAsString() == "pairwise"
+    and parent.parm("pairwise_view").evalAsString() == "morph"
+    and parent.parm("morph_driver") is not None
+    and parent.parm("morph_driver").evalAsString() == "timeline"
+):
+    hou.frame()
+
+try:
+    parent.hdaModule().cook(parent, geo)
+except hou.Error:
+    raise
+except Exception as exc:
+    raise hou.NodeError(f"ImplicitMinimalSurfaces cook error: {exc}")
+'''
+
+
+def _select_action_script(input_index):
+    return (
+        "import soputils\n"
+        "node = kwargs['node']\n"
+        "idx = kwargs.get('script_multiparm_index', '')\n"
+        "lm_type_parm = node.parm('lm_type' + str(idx))\n"
+        "is_curve = (lm_type_parm is not None and lm_type_parm.evalAsString() == 'curve')\n"
+        "kwargs['geometrytype'] = (hou.geometryType.Points,)\n"
+        f"kwargs['inputindex'] = {input_index}\n"
+        "kwargs['ordered'] = is_curve\n"
+        "soputils.selectGroupParm(kwargs)\n"
+    )
+
+
+def _build_parm_template_group():
+    ptg = hou.ParmTemplateGroup()
+
+    def _btn(name, label, cb, join=False):
+        t = hou.ButtonParmTemplate(name, label, script_callback=cb,
+                                   script_callback_language=hou.scriptLanguage.Python)
+        t.setJoinWithNext(join)
+        return t
+
+    # =========================================================================
+    # Tab 1: Run
+    # =========================================================================
+    tab_run = hou.FolderParmTemplate("tab_run", "Run", folder_type=hou.folderType.Tabs)
+
+    p_mode = hou.MenuParmTemplate(
+        "mode", "Mode",
+        menu_items=("pairwise", "atlas", "project"),
+        menu_labels=("Pairwise Matching", "Cohort Atlas & SSM", "Out-of-Sample Projection"),
+        default_value=0,
+    )
+    tab_run.addParmTemplate(p_mode)
+
+    p_bin = hou.StringParmTemplate(
+        "matcher_bin", "Matcher Binary", 1,
+        default_value=(DEFAULT_BINARY,),
+        string_type=hou.stringParmType.FileReference,
+        file_type=hou.fileType.Any,
+    )
+    tab_run.addParmTemplate(p_bin)
+
+    p_wdir = hou.StringParmTemplate(
+        "work_dir", "Work Folder", 1,
+        default_value=("",),
+        string_type=hou.stringParmType.FileReference,
+        file_type=hou.fileType.Directory,
+    )
+    tab_run.addParmTemplate(p_wdir)
+
+    tab_run.addParmTemplate(hou.SeparatorParmTemplate("sep_run1"))
+    tab_run.addParmTemplate(_btn("run_btn", "Run Solver", "hou.phm().run_solver(kwargs)", join=True))
+    tab_run.addParmTemplate(_btn("cancel_btn", "Cancel", "hou.phm().cancel_solver(kwargs)", join=True))
+    tab_run.addParmTemplate(_btn("reload_btn", "Reload Result", "hou.phm().reload_result(kwargs)"))
+    tab_run.addParmTemplate(_btn("show_log_btn", "View Log", "hou.phm().show_log(kwargs)", join=True))
+    tab_run.addParmTemplate(_btn("open_dir_btn", "Open Work Folder", "hou.phm().open_work_dir(kwargs)", join=True))
+    tab_run.addParmTemplate(_btn("clear_btn", "Delete Generated Files", "hou.phm().clear_files(kwargs)"))
+
+    tab_run.addParmTemplate(hou.SeparatorParmTemplate("sep_run2"))
+    p_bg = hou.ToggleParmTemplate("background", "Run in Background", default_value=True)
+    p_bg.setJoinWithNext(True)
+    tab_run.addParmTemplate(p_bg)
+    tab_run.addParmTemplate(hou.ToggleParmTemplate("autoload", "Load Result When Finished", default_value=True))
+
+    p_pass = hou.MenuParmTemplate(
+        "passthrough", "Before First Run Show",
+        menu_items=("input0", "empty"),
+        menu_labels=("Input 0 Passthrough", "Empty Geometry"),
+        default_value=0,
+    )
+    tab_run.addParmTemplate(p_pass)
+
+    p_status = hou.StringParmTemplate("status", "Status", 1, default_value=("Ready",))
+    tab_run.addParmTemplate(p_status)
+
+    p_qa = hou.StringParmTemplate("qa_report", "QA Verdict & Report", 1, default_value=("",))
+    p_qa.setTags({"editor": "1", "editorlines": "4-10"})
+    tab_run.addParmTemplate(p_qa)
+
+    p_ver = hou.IntParmTemplate("result_version", "Result Version", 1, default_value=(0,), min=0)
+    tab_run.addParmTemplate(p_ver)
+
+    ptg.append(tab_run)
+
+    # =========================================================================
+    # Tab 2: Pairwise Matching
+    # =========================================================================
+    tab_pw = hou.FolderParmTemplate("tab_pairwise", "Pairwise", folder_type=hou.folderType.Tabs)
+
+    p_pw_view = hou.MenuParmTemplate(
+        "pairwise_view", "Viewport Display",
+        menu_items=("morph", "mapped_a", "mapped_b", "input_a", "input_b", "both_inputs"),
+        menu_labels=(
+            "Live Morph (A -> B)", "Mapped Mesh A (-> B)", "Mapped Mesh B (-> A)",
+            "Input 0 (Mesh A)", "Input 1 (Mesh B)", "Both Inputs + Landmarks",
+        ),
+        default_value=0,
+    )
+    tab_pw.addParmTemplate(p_pw_view)
+
+    p_pw_col = hou.MenuParmTemplate(
+        "pairwise_color", "Color By",
+        menu_items=("displacement_mm", "mapped_valid", "none"),
+        menu_labels=("Displacement (mm)", "Mapped Valid", "None"),
+        default_value=0,
+    )
+    tab_pw.addParmTemplate(p_pw_col)
+
+    tab_pw.addParmTemplate(hou.SeparatorParmTemplate("sep_pw_morph"))
+    p_mdrv = hou.MenuParmTemplate(
+        "morph_driver", "Morph Driven By",
+        menu_items=("timeline", "slider"),
+        menu_labels=("Houdini Timeline ($F)", "Manual Morph t Slider"),
+        default_value=0,
+    )
+    tab_pw.addParmTemplate(p_mdrv)
+    p_msf = hou.IntParmTemplate("morph_start_frame", "Start Frame", 1, default_value=(1,), min=1, max=10000)
+    p_msf.setJoinWithNext(True)
+    tab_pw.addParmTemplate(p_msf)
+    p_upb = hou.ToggleParmTemplate("update_playbar", "Set Playbar End Frame on Solve/Reload", default_value=True)
+    p_upb.setJoinWithNext(True)
+    tab_pw.addParmTemplate(p_upb)
+    tab_pw.addParmTemplate(_btn("set_playbar_btn", "Set Playbar Range", "hou.phm().set_playbar_button(kwargs)"))
+    p_mt = hou.FloatParmTemplate("morph_t", "Morph t", 1, default_value=(0.0,), min=0.0, max=1.0,
+                                 min_is_strict=True, max_is_strict=True)
+    tab_pw.addParmTemplate(p_mt)
+
+    p_mmode = hou.MenuParmTemplate(
+        "morph_mode", "Morph Mode",
+        menu_items=("linear", "arap"),
+        menu_labels=("Linear (Instant)", "ARAP Polar-SLERP"),
+        default_value=1,
+    )
+    tab_pw.addParmTemplate(p_mmode)
+
+    p_mproc = hou.ToggleParmTemplate("morph_procrustes", "Procrustes Align B -> A (Linear)", default_value=True)
+    p_mproc.setJoinWithNext(True)
+    tab_pw.addParmTemplate(p_mproc)
+    tab_pw.addParmTemplate(hou.ToggleParmTemplate("morph_align_scale", "Align Scale", default_value=False))
+
+    p_emorph = hou.ToggleParmTemplate("export_morph", "Export ARAP/Linear Morph Frames", default_value=True)
+    p_emorph.setJoinWithNext(True)
+    tab_pw.addParmTemplate(p_emorph)
+    tab_pw.addParmTemplate(hou.IntParmTemplate("morph_frames", "Frames", 1, default_value=(11,), min=2, max=100))
+
+    tab_pw.addParmTemplate(hou.SeparatorParmTemplate("sep_pw_files"))
+    p_fa = hou.StringParmTemplate(
+        "mesh_a_file", "Mesh A File (optional override)", 1, default_value=("",),
+        string_type=hou.stringParmType.FileReference,
+    )
+    p_fb = hou.StringParmTemplate(
+        "mesh_b_file", "Mesh B File (optional override)", 1, default_value=("",),
+        string_type=hou.stringParmType.FileReference,
+    )
+    p_phi = hou.StringParmTemplate(
+        "phi_file", "Explicit .phi Homology Map (optional)", 1, default_value=("",),
+        string_type=hou.stringParmType.FileReference,
+    )
+    tab_pw.addParmTemplate(p_fa)
+    tab_pw.addParmTemplate(p_fb)
+    tab_pw.addParmTemplate(p_phi)
+
+    ptg.append(tab_pw)
+
+    # =========================================================================
+    # Tab 3: Landmarks (Interactive Viewport Picking + Slicer I/O)
+    # =========================================================================
+    tab_lm = hou.FolderParmTemplate("tab_landmarks", "Landmarks", folder_type=hou.folderType.Tabs)
+
+    p_show_lm = hou.ToggleParmTemplate("show_landmarks", "Show Landmarks in Viewport", default_value=True)
+    tab_lm.addParmTemplate(p_show_lm)
+
+    # Multiparm matching PolyFEM sideset selection pattern
+    mp_lm = hou.FolderParmTemplate(
+        "num_landmarks", "Landmarks", folder_type=hou.folderType.MultiparmBlock
+    )
+    mp_lm.addParmTemplate(hou.StringParmTemplate("lm_label#", "Label", 1, default_value=("L-#",)))
+    mp_lm.addParmTemplate(hou.MenuParmTemplate(
+        "lm_type#", "Type",
+        menu_items=("point", "curve"),
+        menu_labels=("Point", "Geodesic Curve (Ordered)"),
+        default_value=0,
+    ))
+    p_lma = hou.StringParmTemplate("lm_a#", "Mesh A Points (Input 0)", 1, default_value=("",))
+    p_lma.setTags({
+        "script_action": _select_action_script(0),
+        "script_action_help": "Pick point(s) on Mesh A (Input 0) in the viewport.",
+        "script_action_icon": "BUTTONS_reselect",
+    })
+    mp_lm.addParmTemplate(p_lma)
+
+    p_lmb = hou.StringParmTemplate("lm_b#", "Mesh B Points (Input 1)", 1, default_value=("",))
+    p_lmb.setTags({
+        "script_action": _select_action_script(1),
+        "script_action_help": "Pick point(s) on Mesh B (Input 1) in the viewport.",
+        "script_action_icon": "BUTTONS_reselect",
+    })
+    mp_lm.addParmTemplate(p_lmb)
+    tab_lm.addParmTemplate(mp_lm)
+
+    tab_lm.addParmTemplate(hou.SeparatorParmTemplate("sep_lm_io"))
+    p_lfa = hou.StringParmTemplate(
+        "lm_file_a", "Landmark File A (.mrk.json/.fcsv/.pinned)", 1, default_value=("",),
+        string_type=hou.stringParmType.FileReference,
+    )
+    p_lfb = hou.StringParmTemplate(
+        "lm_file_b", "Landmark File B (.mrk.json/.fcsv/.pinned)", 1, default_value=("",),
+        string_type=hou.stringParmType.FileReference,
+    )
+    tab_lm.addParmTemplate(p_lfa)
+    tab_lm.addParmTemplate(p_lfb)
+
+    p_lfmt = hou.MenuParmTemplate(
+        "lm_export_fmt", "Export Format",
+        menu_items=("mrk_json", "pinned"),
+        menu_labels=("3D Slicer (.mrk.json)", "Vertex Indices (.pinned)"),
+        default_value=0,
+    )
+    tab_lm.addParmTemplate(p_lfmt)
+    tab_lm.addParmTemplate(_btn("lm_import_btn", "Import Files -> Multiparm", "hou.phm().import_landmarks(kwargs)", join=True))
+    tab_lm.addParmTemplate(_btn("lm_export_btn", "Export Multiparm -> Files", "hou.phm().export_landmarks(kwargs)", join=True))
+    tab_lm.addParmTemplate(_btn("lm_clear_btn", "Clear All", "hou.phm().clear_landmarks(kwargs)"))
+
+    ptg.append(tab_lm)
+
+    # =========================================================================
+    # Tab 4: Cohort Atlas & SSM
+    # =========================================================================
+    tab_at = hou.FolderParmTemplate("tab_atlas", "Atlas & SSM", folder_type=hou.folderType.Tabs)
+
+    tab_at.addParmTemplate(hou.MenuParmTemplate(
+        "cohort_source", "Cohort Source",
+        menu_items=("inputs", "folder"),
+        menu_labels=("Wired SOP Inputs (2..64)", "Directory or Manifest File"),
+        default_value=0,
+    ))
+    tab_at.addParmTemplate(hou.StringParmTemplate(
+        "cohort_path", "Cohort Directory / Manifest", 1, default_value=("",),
+        string_type=hou.stringParmType.FileReference,
+        file_type=hou.fileType.Any,
+    ))
+    tab_at.addParmTemplate(hou.MenuParmTemplate(
+        "atlas_space", "GPA Space",
+        menu_items=("shape", "form"),
+        menu_labels=("Shape Space (Rigid + Scale)", "Form Space (Rigid Only, Physical mm)"),
+        default_value=0,
+    ))
+    p_ait = hou.IntParmTemplate("atlas_iters", "Atlas Iterations", 1, default_value=(2,), min=1, max=10)
+    p_ait.setJoinWithNext(True)
+    tab_at.addParmTemplate(p_ait)
+    p_pm = hou.IntParmTemplate("pca_modes", "Export PCA Modes (0=all N-1)", 1, default_value=(0,), min=0, max=63)
+    p_pm.setJoinWithNext(True)
+    tab_at.addParmTemplate(p_pm)
+    p_psd = hou.MenuParmTemplate(
+        "pca_export_sd", "Export SD Range",
+        menu_items=("1", "2", "3"),
+        menu_labels=("±1 SD", "±2 SD", "±3 SD"),
+        default_value=1,
+    )
+    tab_at.addParmTemplate(p_psd)
+    tab_at.addParmTemplate(hou.StringParmTemplate("atlas_template", "Initial Template (optional path/index)", 1, default_value=("",)))
+    tab_at.addParmTemplate(hou.StringParmTemplate(
+        "atlas_model_dir", "Atlas Model Dir (blank = Work Folder)", 1, default_value=("",),
+        string_type=hou.stringParmType.FileReference,
+        file_type=hou.fileType.Directory,
+    ))
+
+    tab_at.addParmTemplate(hou.SeparatorParmTemplate("sep_at_exp"))
+    p_sact = hou.IntParmTemplate("ssm_active_modes", "Active SSM Modes", 1, default_value=(6,), min=0, max=63, is_hidden=True)
+    tab_at.addParmTemplate(p_sact)
+    p_ssum = hou.StringParmTemplate("ssm_summary", "SSM Summary", 1, default_value=("Run Atlas & SSM or Reload to inspect available modes.",))
+    p_ssum.setTags({"editor": "1", "editorlines": "3-7"})
+    tab_at.addParmTemplate(p_ssum)
+    tab_at.addParmTemplate(hou.MenuParmTemplate(
+        "atlas_view", "Explorer View",
+        menu_items=("pca", "subject_morph", "template", "inputs"),
+        menu_labels=("PCA Mode Explorer", "Mean <-> Subject Morph", "Fréchet Mean Template", "Wired Cohort Inputs"),
+        default_value=0,
+    ))
+    tab_at.addParmTemplate(hou.MenuParmTemplate(
+        "atlas_color", "Colormap",
+        menu_items=("rms_displacement_mm", "pointwise_variance", "mode_displacement_mm", "none"),
+        menu_labels=("RMS Displacement (mm)", "Pointwise Variance", "Mode Displacement (mm)", "None"),
+        default_value=0,
+    ))
+
+    for k in range(1, 7):
+        p_mk = hou.FloatParmTemplate(
+            f"pca_mode_{k}", f"Mode {k} (SD)", 1, default_value=(0.0,), min=-3.0, max=3.0
+        )
+        p_mk.setConditional(hou.parmCondType.HideWhen, f"{{ ssm_active_modes < {k} }}")
+        tab_at.addParmTemplate(p_mk)
+    tab_at.addParmTemplate(_btn("reset_pca_btn", "Reset PCA Modes", "hou.phm().reset_pca_modes(kwargs)", join=True))
+    tab_at.addParmTemplate(_btn("export_pca_btn", "Export Mode VTKs (±SD)", "hou.phm().export_pca_modes_button(kwargs)"))
+
+    tab_at.addParmTemplate(hou.SeparatorParmTemplate("sep_at_subj"))
+    p_sidx = hou.IntParmTemplate("atlas_subject_idx", "Subject Index", 1, default_value=(0,), min=0, max=63)
+    p_sidx.setJoinWithNext(True)
+    tab_at.addParmTemplate(p_sidx)
+    tab_at.addParmTemplate(hou.FloatParmTemplate("atlas_morph_t", "Mean <-> Subject t", 1, default_value=(0.0,), min=0.0, max=1.0))
+
+    ptg.append(tab_at)
+
+    # =========================================================================
+    # Tab 5: Out-of-Sample Projection
+    # =========================================================================
+    tab_pr = hou.FolderParmTemplate("tab_project", "Projection", folder_type=hou.folderType.Tabs)
+    tab_pr.addParmTemplate(hou.StringParmTemplate(
+        "project_mesh_file", "Subject Mesh File (blank = Input 0)", 1, default_value=("",),
+        string_type=hou.stringParmType.FileReference,
+    ))
+    tab_pr.addParmTemplate(hou.ToggleParmTemplate("project_color_residual", "Color by Residual (mm)", default_value=True))
+    ptg.append(tab_pr)
+
+    # =========================================================================
+    # Tab 6: Topology & Solver
+    # =========================================================================
+    tab_slv = hou.FolderParmTemplate("tab_solver", "Topology & Solver", folder_type=hou.folderType.Tabs)
+
+    tab_slv.addParmTemplate(_btn("check_topo_btn", "Run Topology Pre-Flight", "hou.phm().check_topology(kwargs)", join=True))
+    tab_slv.addParmTemplate(hou.ToggleParmTemplate("show_boundary_loops", "Highlight Boundary Loops", default_value=False))
+    p_trep = hou.StringParmTemplate("topology_report", "Topology Pre-Flight", 1, default_value=("",))
+    p_trep.setTags({"editor": "1", "editorlines": "4-8"})
+    tab_slv.addParmTemplate(p_trep)
+
+    tab_slv.addParmTemplate(hou.SeparatorParmTemplate("sep_slv1"))
+    tab_slv.addParmTemplate(hou.MenuParmTemplate(
+        "init_mode", "Initialization Mode",
+        menu_items=("auto", "spectral", "procrustes", "closest"),
+        menu_labels=("Auto (0-landmark)", "Spectral", "Procrustes", "Closest Point"),
+        default_value=0,
+    ))
+    tab_slv.addParmTemplate(hou.MenuParmTemplate(
+        "solver_res_mode", "Resolution Mode",
+        menu_items=("auto", "coarse_to_fine", "dense"),
+        menu_labels=("Auto", "Coarse-to-Fine + Banded", "Dense"),
+        default_value=0,
+    ))
+    p_ct = hou.IntParmTemplate("coarse_target", "Coarse Target Vertices", 1, default_value=(1600,), min=100, max=20000)
+    p_ct.setJoinWithNext(True)
+    tab_slv.addParmTemplate(p_ct)
+    tab_slv.addParmTemplate(hou.IntParmTemplate("band_rings", "Band Rings (0=auto)", 1, default_value=(0,), min=0, max=20))
+
+    p_eps = hou.FloatParmTemplate("eps", "Epsilon (0=default)", 1, default_value=(0.0,), min=0.0, max=10.0)
+    p_eps.setJoinWithNext(True)
+    tab_slv.addParmTemplate(p_eps)
+    tab_slv.addParmTemplate(hou.IntParmTemplate("max_iters", "Max Iters (0=default)", 1, default_value=(0,), min=0, max=2000))
+    tab_slv.addParmTemplate(hou.StringParmTemplate("eps_schedule", "Eps Schedule (optional)", 1, default_value=("",)))
+
+    p_klc = hou.ToggleParmTemplate("keep_largest_component", "Keep Largest Component", default_value=False)
+    p_klc.setJoinWithNext(True)
+    tab_slv.addParmTemplate(p_klc)
+    tab_slv.addParmTemplate(hou.ToggleParmTemplate("allow_incomplete", "Allow Incomplete (QA Gate)", default_value=False))
+
+    tab_slv.addParmTemplate(hou.IntParmTemplate("threads", "Threads (0=all cores)", 1, default_value=(0,), min=0, max=64))
+    tab_slv.addParmTemplate(hou.StringParmTemplate("extra_cli_args", "Additional CLI Options", 1, default_value=("",)))
+
+    ptg.append(tab_slv)
+    _apply_tooltips(ptg)
+    return ptg
+
+
+_PARM_HELP = {
+    # --- Tab 1: Run ---
+    "mode": (
+        "Choose which workflow to run:\n"
+        "- Pairwise Matching: Find a smooth point-to-point correspondence and morph between two shapes (Input 0 and Input 1).\n"
+        "- Cohort Atlas & SSM: Build an average template shape (Frechet mean) and PCA Statistical Shape Model from 2 or more shapes.\n"
+        "- Out-of-Sample Projection: Fit a new shape (Input 0) onto an already-built Atlas & SSM to measure how it differs from the population."
+    ),
+    "matcher_bin": (
+        "Path to the compiled 'implicit-minimal-matcher' command-line solver. "
+        "Leave blank to auto-detect from $IMS_MATCHER_BIN, ../build/bin/implicit-minimal-matcher relative to this HDA, or PATH."
+    ),
+    "work_dir": (
+        "Folder where exported input meshes, solver logs, and output VTK/SSM files are saved. "
+        "Leave blank to automatically create an 'ims_work/<node_name>' folder next to your .hipnc file."
+    ),
+    "run_btn": (
+        "Export the wired input mesh(es) and launch the solver for the currently selected Mode. "
+        "Watch the Status field below for progress."
+    ),
+    "cancel_btn": "Stop a solver run that is currently running in the background.",
+    "reload_btn": (
+        "Clear the node's memory cache and re-read the output meshes/SSM files from the Work Folder. "
+        "Useful if you ran the solver externally or edited files on disk."
+    ),
+    "show_log_btn": "Open a popup showing the solver's console output and any warnings or error messages.",
+    "open_dir_btn": "Open the current Work Folder in macOS Finder so you can inspect or copy exported VTK, JSON, and CSV files.",
+    "clear_btn": "Delete all temporary inputs, logs, and generated results inside the Work Folder to start fresh.",
+    "background": (
+        "When enabled, the solver runs in the background so Houdini stays interactive while solving. "
+        "Turn off if you want Houdini to wait until the solve finishes (useful for scripting/batching)."
+    ),
+    "autoload": "Automatically load and display the new result in the viewport as soon as the solver finishes.",
+    "passthrough": (
+        "What to show in the viewport before you have run the solver for the first time: "
+        "either pass Input 0 straight through, or output empty geometry."
+    ),
+    "status": "Live progress and final exit verdict (PASS, QA FAIL, or ERROR) of the most recent solver run.",
+    "qa_report": (
+        "Quality-assurance summary from the solver. Checks for unmapped vertices, inverted triangles, "
+        "winding/homology issues, and symmetry warnings."
+    ),
+    "result_version": (
+        "Internal counter automatically incremented each time a solve finishes or Reload Result is clicked "
+        "to force Houdini to refresh the viewport."
+    ),
+
+    # --- Tab 2: Pairwise ---
+    "pairwise_view": (
+        "Choose what to inspect in the viewport in Pairwise mode:\n"
+        "- Live Morph (A -> B): Scrub smoothly from Mesh A to Mesh B using Morph t.\n"
+        "- Mapped Mesh A / B: View the final corresponding surface.\n"
+        "- Input 0 / Input 1 / Both Inputs: Inspect raw inputs, boundary loops, and picked landmarks before solving."
+    ),
+    "pairwise_color": (
+        "Color the mesh in the viewport by a computed point attribute:\n"
+        "- Displacement (mm): How far each vertex moved from Mesh A.\n"
+        "- Mapped Valid: Highlights any vertices that failed to find a valid correspondence.\n"
+        "- None: Default uncolored surface."
+    ),
+    "morph_driver": (
+        "Choose how to scrub the pairwise morph:\n"
+        "- Houdini Timeline ($F): Play or scrub Houdini's timeline from Start Frame to Start Frame + Frames - 1 to view each exported morph frame.\n"
+        "- Manual Morph t Slider: Scrub the Morph t slider directly without depending on the timeline."
+    ),
+    "morph_start_frame": "First Houdini timeline frame corresponding to Mesh A (morph_000.vtk, t = 0). Default is 1.",
+    "update_playbar": (
+        "Automatically set Houdini's global and playback timeline end frame to match the number of exported morph frames "
+        "whenever a Pairwise solve finishes or Reload Result is clicked."
+    ),
+    "set_playbar_btn": "Immediately update Houdini's playbar start and end frames to match the exported pairwise morph sequence.",
+    "morph_t": (
+        "Blend factor from Mesh A (t = 0) to Mesh B (t = 1). "
+        "Drag interactively in the viewport after solving—no re-solving needed."
+    ),
+    "morph_mode": (
+        "Interpolation style for Morph t:\n"
+        "- ARAP Polar-SLERP: As-Rigid-As-Possible rotation-aware morph (avoids shrinking/collapsing during large bends; uses exported morph frames).\n"
+        "- Linear (Instant): Straight-line blending between corresponding vertices computed live in memory."
+    ),
+    "morph_procrustes": (
+        "In Linear morph mode, rigidly align Mapped Mesh B onto Mesh A first so the morph shows pure shape change "
+        "rather than rigid translation/rotation."
+    ),
+    "morph_align_scale": "Also match overall size (isotropic scale) when Procrustes-aligning Mesh B to Mesh A in Linear morph mode.",
+    "export_morph": (
+        "Save a sequence of intermediate .vtk morph frames during the solve. "
+        "Keep enabled if you want to scrub smooth ARAP morphs in the viewport or open them in ParaView."
+    ),
+    "morph_frames": "Number of evenly spaced frames to precompute for ARAP morph scrubbing (default 11 gives 0.0, 0.1, ..., 1.0).",
+    "mesh_a_file": (
+        "Optional path to a .vtk, .obj, .ply, or .off file for Mesh A. "
+        "Leave blank to use whatever geometry is wired into Input 0."
+    ),
+    "mesh_b_file": (
+        "Optional path to a .vtk, .obj, .ply, or .off file for Mesh B. "
+        "Leave blank to use whatever geometry is wired into Input 1."
+    ),
+    "phi_file": (
+        "Optional precomputed .phi homology-map file for high-genus shapes (g >= 1). "
+        "Leave blank to let the solver infer the handle correspondence automatically."
+    ),
+
+    # --- Tab 3: Landmarks ---
+    "show_landmarks": (
+        "Draw picked landmark points, geodesic curves, and correspondence lines in the viewport "
+        "when viewing Input 0, Input 1, or Both Inputs."
+    ),
+    "num_landmarks": (
+        "Optional paired landmarks to guide registration (especially helpful on symmetric or genus-0 shapes). "
+        "Click '+' to add a pair, then use the arrow buttons to pick matching points directly on Mesh A and Mesh B."
+    ),
+    "lm_label#": "Human-readable name for this landmark (e.g., 'ASIS', 'PubicSym', or 'Ridge1'). Used when exporting to 3D Slicer.",
+    "lm_type#": (
+        "Point: A single matching vertex on Mesh A and Mesh B.\n"
+        "Geodesic Curve (Ordered): An ordered chain of 2 or more vertices traced along a ridge or boundary on both meshes."
+    ),
+    "lm_a#": (
+        "Vertex index (or space-separated indices) on Mesh A (Input 0). "
+        "Click the reselect arrow button on the right to pick point(s) directly in the viewport, then press Enter."
+    ),
+    "lm_b#": (
+        "Matching vertex index (or space-separated indices) on Mesh B (Input 1). "
+        "Click the reselect arrow button on the right to pick the corresponding point(s) in the viewport, then press Enter."
+    ),
+    "lm_file_a": "Optional landmark file for Mesh A (.mrk.json or .fcsv from 3D Slicer, or .pinned vertex indices).",
+    "lm_file_b": "Optional matching landmark file for Mesh B (.mrk.json, .fcsv, or .pinned). Must be provided together with Landmark File A.",
+    "lm_export_fmt": (
+        "File format used by 'Export Multiparm -> Files':\n"
+        "- 3D Slicer (.mrk.json): 3D coordinates compatible with 3D Slicer Markups.\n"
+        "- Vertex Indices (.pinned): Exact vertex indices for this specific mesh connectivity."
+    ),
+    "lm_import_btn": "Load Landmark File A and B, snap coordinates to the nearest vertices on Input 0/1, and populate the Landmarks list above.",
+    "lm_export_btn": "Save the landmarks picked in the list above to files in your Work Folder so you can reuse them or open them in 3D Slicer.",
+    "lm_clear_btn": "Remove all entries from the Landmarks list above.",
+
+    # --- Tab 4: Atlas & SSM ---
+    "cohort_source": (
+        "Where to get the collection of shapes for building the Atlas & SSM:\n"
+        "- Wired SOP Inputs: Use all meshes wired into this node's inputs (2 to 64 shapes).\n"
+        "- Directory or Manifest File: Read meshes (and optional sidecar landmark files) from a folder or text list on disk."
+    ),
+    "cohort_path": "Folder containing .vtk/.obj/.ply/.off cohort meshes, or a text manifest listing one mesh path per line (used when Cohort Source is Directory/Manifest).",
+    "atlas_space": (
+        "How subjects are aligned before computing the mean shape and PCA modes:\n"
+        "- Shape Space: Removes position, rotation, and overall size differences (focuses purely on shape).\n"
+        "- Form Space: Removes only position and rotation, preserving true physical size (e.g., mm)."
+    ),
+    "atlas_iters": "Number of outer Frechet-mean refinement passes (default 2: pass 1 builds the initial mean, pass 2 refines with fast warm-started alignment).",
+    "pca_modes": (
+        "How many principal component modes to export as .vtk meshes into pca_modes/. "
+        "With N shapes there are at most N - 1 modes; leave at 0 (Auto) to export all available N - 1 modes."
+    ),
+    "pca_export_sd": (
+        "Standard deviation range (+/-1 SD, +/-2 SD, or +/-3 SD) used when exporting PCA mode meshes "
+        "(mode_XX_minus<SD>sd.vtk / mode_XX_plus<SD>sd.vtk) to pca_modes/."
+    ),
+    "ssm_active_modes": "Internal count of available PCA modes in the loaded SSM (up to N - 1), used to hide unused Mode sliders.",
+    "ssm_summary": "Displays how many subjects and PCA modes (max N - 1) are in the loaded Statistical Shape Model, plus each mode's percent explained variance.",
+    "export_pca_btn": "Immediately write +/-1, +/-2, or +/-3 SD .vtk meshes for the loaded SSM into pca_modes/ without re-running the Atlas solve.",
+    "atlas_template": (
+        "Optional starting template subject (filename or 0-based index). "
+        "Leave blank to automatically pick the most central (medoid) subject in the cohort."
+    ),
+    "atlas_model_dir": (
+        "Path to an existing Atlas folder containing 'ssm_modes.bin' and 'atlas_template.vtk'. "
+        "Leave blank to use the Atlas built in this node's Work Folder."
+    ),
+    "atlas_view": (
+        "Choose what to view in Atlas & SSM mode:\n"
+        "- PCA Mode Explorer: Deform the average shape live with the Mode 1-6 sliders.\n"
+        "- Mean <-> Subject Morph: Blend between the average template and any individual cohort subject.\n"
+        "- Frechet Mean Template: View the undeformed average shape.\n"
+        "- Wired Cohort Inputs: Preview all raw wired input meshes together."
+    ),
+    "atlas_color": (
+        "Color the Atlas mesh by:\n"
+        "- RMS Displacement (mm): Average shape variation across the cohort at each vertex.\n"
+        "- Pointwise Variance: Total 3D coordinate variance at each vertex.\n"
+        "- Mode Displacement (mm): How far each vertex moved from the mean under your current PCA slider settings.\n"
+        "- None: Uncolored surface."
+    ),
+    "pca_mode_1": "Deform the average shape along Principal Component 1 (the largest mode of shape variation) in standard deviations (-3 to +3 SD).",
+    "pca_mode_2": "Deform the average shape along Principal Component 2 in standard deviations (-3 to +3 SD).",
+    "pca_mode_3": "Deform the average shape along Principal Component 3 in standard deviations (-3 to +3 SD).",
+    "pca_mode_4": "Deform the average shape along Principal Component 4 in standard deviations (-3 to +3 SD).",
+    "pca_mode_5": "Deform the average shape along Principal Component 5 in standard deviations (-3 to +3 SD).",
+    "pca_mode_6": "Deform the average shape along Principal Component 6 in standard deviations (-3 to +3 SD).",
+    "reset_pca_btn": "Reset all PCA Mode sliders (Modes 1-6) back to 0.0 (the undeformed average shape).",
+    "atlas_subject_idx": "0-based index of which registered cohort subject to morph toward when Explorer View is set to 'Mean <-> Subject Morph'.",
+    "atlas_morph_t": "Blend from the average template (0.0) to the selected cohort subject (1.0) in 'Mean <-> Subject Morph' view.",
+
+    # --- Tab 5: Projection ---
+    "project_mesh_file": (
+        "Optional path to a new subject mesh (.vtk/.obj/.ply/.off) to project onto the Atlas. "
+        "Leave blank to use the mesh wired into Input 0."
+    ),
+    "project_color_residual": (
+        "Color the projected mesh by 'residual_mm' (the local error that the PCA shape model could not explain), "
+        "highlighting anatomical anomalies or out-of-distribution regions."
+    ),
+
+    # --- Tab 6: Topology & Solver ---
+    "check_topo_btn": (
+        "Inspect all wired input meshes for vertex/face counts, disconnected pieces, holes (boundary loops b), "
+        "and handles (genus g). Shapes should share the same genus g and boundary count b before solving."
+    ),
+    "show_boundary_loops": "Highlight open boundary edges/holes in bright red on the input mesh so you can spot unintended holes before solving.",
+    "topology_report": "Summary of vertex/face counts, connected components, genus (g), and open boundary loops (b) for every wired input.",
+    "init_mode": (
+        "How the solver creates the starting guess before optimization:\n"
+        "- Auto: Recommended default (0-landmark automatic initialization).\n"
+        "- Spectral / Procrustes / Closest: Alternative initializers if Auto struggles on an unusual shape."
+    ),
+    "solver_res_mode": (
+        "Controls speed vs. memory for large meshes:\n"
+        "- Auto: Automatically uses Coarse-to-Fine for high-genus meshes with >2,500 vertices.\n"
+        "- Coarse-to-Fine + Banded: Fast, low-memory multi-resolution solve.\n"
+        "- Dense: Full-resolution direct solve (best only for small meshes)."
+    ),
+    "coarse_target": "Target vertex count for the coarse level when Coarse-to-Fine mode is active (default 1600).",
+    "band_rings": "Number of vertex neighborhood rings for the sparse banded refinement pass (0 = choose automatically).",
+    "eps": "Regularization parameter epsilon controlling map smoothness (0 = use the solver's built-in default).",
+    "max_iters": "Maximum optimizer iterations per stage (0 = use the solver's built-in default).",
+    "eps_schedule": "Optional comma-separated coarse-to-fine epsilon schedule (e.g., '0.5,0.1,0.02'). Leave blank for default.",
+    "keep_largest_component": (
+        "Automatically discard small floating mesh islands (common after marching-cubes segmentation) "
+        "and keep only the main connected surface."
+    ),
+    "allow_incomplete": (
+        "If enabled, treat a QA gate failure (exit code 3) as a completed run instead of flagging FAIL. "
+        "Useful when inspecting partial or difficult registrations."
+    ),
+    "threads": "Number of CPU threads for parallel Atlas builds (0 = automatically use all available CPU cores).",
+    "extra_cli_args": "Advanced: any additional command-line flags passed straight through to implicit-minimal-matcher.",
+}
+
+
+def _apply_tooltips(ptg):
+    """Attach novice-friendly tooltips to every non-separator/non-tab parameter."""
+    missing = []
+
+    def _walk(templates):
+        out = []
+        for t in templates:
+            kind = t.type()
+            if kind == hou.parmTemplateType.Folder:
+                if t.name() in _PARM_HELP:
+                    t.setHelp(_PARM_HELP[t.name()])
+                children = _walk(t.parmTemplates())
+                t.setParmTemplates(children)
+            elif kind != hou.parmTemplateType.Separator:
+                h = _PARM_HELP.get(t.name())
+                if h:
+                    t.setHelp(h)
+                else:
+                    missing.append(t.name())
+            out.append(t)
+        return out
+
+    new_entries = _walk(ptg.entries())
+    ptg.clear()
+    for e in new_entries:
+        ptg.append(e)
+    if missing:
+        raise RuntimeError(f"Missing tooltips for parameters: {missing}")
+
+
+def build():
+    os.makedirs(SCRIPT_DIR, exist_ok=True)
+    if os.path.exists(HDA_FILE):
+        os.remove(HDA_FILE)
+
+    obj = hou.node("/obj")
+    tmp_geo = obj.createNode("geo", "__ims_build_tmp")
+    try:
+        subnet = tmp_geo.createNode("subnet", "ims_builder")
+        py_sop = subnet.createNode("python", "ims_cook")
+        py_sop.parm("python").set(INTERNAL_COOK_SCRIPT)
+        py_sop.setInput(0, subnet.indirectInputs()[0])
+
+        out_sop = subnet.createNode("output", "output0")
+        out_sop.setInput(0, py_sop)
+        out_sop.setDisplayFlag(True)
+        out_sop.setRenderFlag(True)
+        subnet.layoutChildren()
+
+        hda_node = subnet.createDigitalAsset(
+            name=NODE_TYPE_NAME,
+            hda_file_name=HDA_FILE,
+            description=NODE_LABEL,
+            min_num_inputs=0,
+            max_num_inputs=64,
+        )
+        defn = hda_node.type().definition()
+        defn.setParmTemplateGroup(_build_parm_template_group())
+        defn.addSection("PythonModule", _assemble_python_module())
+        defn.updateFromNode(hda_node)
+        defn.save(HDA_FILE)
+        hou.hda.installFile(HDA_FILE)
+        print(f"Built and installed {NODE_TYPE_NAME} -> {HDA_FILE}")
+    finally:
+        tmp_geo.destroy()
+
+
+if __name__ == "__main__" or "__file__" not in globals():
+    build()

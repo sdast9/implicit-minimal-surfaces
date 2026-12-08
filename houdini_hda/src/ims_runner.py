@@ -1,0 +1,1009 @@
+"""Subprocess runner, QA parser, and UI callbacks for ImplicitMinimalSurfaces SOP HDA.
+
+Mirrors the fTetWild_PolyFEM background runner pattern (process registry,
+event-loop poller, cancel, log viewer, result_version bump) and adds:
+- Pairwise Matching, Cohort Atlas & SSM, and Out-of-Sample Projection CLI builders
+- Multi-input SOP export (up to 64 wired subjects for Cohort Atlas)
+- Landmark multiparm import/export (.pinned, .mrk.json, .fcsv)
+- Topology pre-flight report
+"""
+
+import glob
+import json
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import time
+import numpy as np
+import hou
+
+
+DEFAULT_BINARY = ""
+
+_PROCS = {}          # node.path() -> dict(proc, start, log, mode, out_dir, metrics_json)
+_CALLBACK_ON = [False]
+
+
+# ---------------------------------------------------------------------------
+# Path helpers
+# ---------------------------------------------------------------------------
+
+def _binary_path(node):
+    p = node.evalParm("matcher_bin").strip()
+    if p:
+        return os.path.expanduser(p)
+    env_bin = os.environ.get("IMS_MATCHER_BIN", "").strip()
+    if env_bin:
+        return os.path.expanduser(env_bin)
+    exe_name = (
+        "implicit-minimal-matcher.exe"
+        if platform.system() == "Windows"
+        else "implicit-minimal-matcher"
+    )
+    try:
+        defn = node.type().definition()
+        if defn is not None:
+            hda_dir = os.path.dirname(os.path.abspath(defn.libraryFilePath()))
+            for rel in (
+                os.path.join("..", "build", "bin", exe_name),
+                os.path.join("..", "implicit-minimal-surfaces", "build", "bin", exe_name),
+            ):
+                candidate = os.path.normpath(os.path.join(hda_dir, rel))
+                if os.path.isfile(candidate):
+                    return candidate
+    except Exception:
+        pass
+    found = shutil.which(exe_name)
+    if found:
+        return found
+    return DEFAULT_BINARY or exe_name
+
+
+def _work_dir(node):
+    d = node.evalParm("work_dir").strip()
+    if not d:
+        hip_dir = os.path.dirname(hou.hipFile.path()) or os.path.expanduser("~")
+        d = os.path.join(hip_dir, "ims_work", node.name())
+    return os.path.abspath(os.path.expanduser(d))
+
+
+def _mode_output_dir(node, mode=None):
+    if mode is None:
+        mode = node.parm("mode").evalAsString()
+    base = _work_dir(node)
+    if mode == "pairwise":
+        return os.path.join(base, "pairwise_out")
+    if mode == "atlas":
+        return os.path.join(base, "atlas_out")
+    return os.path.join(base, "projection_out")
+
+
+def _log_path(node, mode=None):
+    if mode is None:
+        mode = node.parm("mode").evalAsString()
+    return os.path.join(_work_dir(node), f"ims_{mode}.log")
+
+
+def _set_parm_safe(node, name, value):
+    try:
+        p = node.parm(name)
+        if p is not None:
+            p.set(value)
+    except hou.OperationFailed:
+        pass
+
+
+def _bump_result_version(node):
+    try:
+        p = node.parm("result_version")
+        if p is not None:
+            p.set(int(p.eval()) + 1)
+    except hou.OperationFailed:
+        pass
+
+
+def _morph_frame_count(node):
+    """Return the number of exported morph_*.vtk frames, or the morph_frames parm fallback."""
+    out_dir = _mode_output_dir(node, "pairwise")
+    frames = sorted(glob.glob(os.path.join(out_dir, "morph", "morph_*.vtk")))
+    if len(frames) >= 2:
+        return len(frames)
+    try:
+        return max(2, int(node.evalParm("morph_frames")))
+    except Exception:
+        return 11
+
+
+def sync_playbar_to_morph(node, force=False):
+    """Set Houdini's global and playback timeline range to match the pairwise morph frames."""
+    if not force:
+        p_upd = node.parm("update_playbar")
+        if p_upd is not None and not p_upd.eval():
+            return None
+    if node.parm("mode").evalAsString() != "pairwise":
+        return None
+    n_frames = _morph_frame_count(node)
+    start = int(node.evalParm("morph_start_frame")) if node.parm("morph_start_frame") else 1
+    end = start + max(1, n_frames - 1)
+    try:
+        hou.playbar.setFrameRange(start, end)
+        hou.playbar.setPlaybackRange(start, end)
+        cur = hou.frame()
+        if cur < start or cur > end:
+            hou.setFrame(start)
+    except Exception:
+        pass
+    return (start, end, n_frames)
+
+
+def set_playbar_button(kwargs):
+    node = kwargs["node"]
+    res = sync_playbar_to_morph(node, force=True)
+    if res is not None:
+        start, end, n_frames = res
+        _set_parm_safe(node, "status", f"Playbar set to frames {start}-{end} ({n_frames} morph frames).")
+
+
+def _msg(text, severity=hou.severityType.Message):
+    if hou.isUIAvailable():
+        hou.ui.displayMessage(text, severity=severity)
+    else:
+        print(f"[IMS] {text}")
+
+
+# ---------------------------------------------------------------------------
+# Topology Pre-Flight
+# ---------------------------------------------------------------------------
+
+def check_topology(kwargs):
+    node = kwargs["node"]
+    inputs = node.inputs()
+    lines = []
+    if not inputs:
+        lines.append("No SOP inputs wired.")
+        _set_parm_safe(node, "topology_report", "\n".join(lines))
+        return
+
+    ref_genus = None
+    ref_bnd = None
+    mismatches = []
+    for i, inp in enumerate(inputs):
+        if inp is None:
+            continue
+        geo = inp.geometry()
+        if geo is None:
+            lines.append(f"Input {i} ({inp.name()}): <empty>")
+            continue
+        stats = analyze_geometry_topology(geo)
+        lines.append(format_topology_line(f"In{i} [{inp.name()}]", stats))
+        if ref_genus is None:
+            ref_genus = stats["genus"]
+            ref_bnd = stats["boundary_loops"]
+        else:
+            if stats["genus"] != ref_genus or stats["boundary_loops"] != ref_bnd:
+                mismatches.append(f"In{i} (g={stats['genus']}, b={stats['boundary_loops']})")
+        if stats["components"] > 1:
+            lines.append(
+                f"  -> Warning: {stats['components']} components "
+                f"(enable Keep Largest Component if detached islands)."
+            )
+
+    if mismatches:
+        lines.append(
+            f"\nTOPOLOGY MISMATCH vs In0 (g={ref_genus}, b={ref_bnd}): "
+            + ", ".join(mismatches)
+        )
+    elif ref_genus is not None:
+        lines.append(f"\nOK: All wired inputs match (g={ref_genus}, b={ref_bnd}).")
+
+    _set_parm_safe(node, "topology_report", "\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
+# Landmark multiparm helpers & Slicer I/O callbacks
+# ---------------------------------------------------------------------------
+
+def _collect_multiparm_landmarks(node, geo_a, geo_b):
+    """Return (lists_a, lists_b, labels, is_any_curve) from num_landmarks multiparm."""
+    n = int(node.evalParm("num_landmarks"))
+    n_a = len(geo_a.points()) if geo_a is not None else 0
+    n_b = len(geo_b.points()) if geo_b is not None else 0
+    lists_a, lists_b, labels = [], [], []
+    for i in range(1, n + 1):
+        sa = node.evalParm(f"lm_a{i}").strip()
+        sb = node.evalParm(f"lm_b{i}").strip()
+        if not sa or not sb:
+            continue
+        ia = parse_point_selection_string(sa, n_a)
+        ib = parse_point_selection_string(sb, n_b)
+        if not ia or not ib:
+            continue
+        lbl = node.evalParm(f"lm_label{i}").strip() or f"L-{i}"
+        lists_a.append(ia)
+        lists_b.append(ib)
+        labels.append(lbl)
+    return lists_a, lists_b, labels
+
+
+def import_landmarks(kwargs):
+    node = kwargs["node"]
+    path_a = node.evalParm("lm_file_a").strip()
+    path_b = node.evalParm("lm_file_b").strip()
+    if not path_a or not path_b:
+        _msg("Set both Landmark File A and Landmark File B before importing.",
+             hou.severityType.Warning)
+        return
+    if not os.path.isfile(path_a) or not os.path.isfile(path_b):
+        _msg("One or both landmark files do not exist on disk.", hou.severityType.Error)
+        return
+
+    inputs = node.inputs()
+    if len(inputs) < 2 or inputs[0] is None or inputs[1] is None:
+        _msg("Wire Input 0 (Mesh A) and Input 1 (Mesh B) before importing landmarks.",
+             hou.severityType.Warning)
+        return
+
+    rows_a = read_landmarks_to_indices(path_a, inputs[0].geometry())
+    rows_b = read_landmarks_to_indices(path_b, inputs[1].geometry())
+    count = min(len(rows_a), len(rows_b))
+    node.parm("num_landmarks").set(count)
+    for i in range(count):
+        lbl_a, idxs_a, mtype_a = rows_a[i]
+        _lbl_b, idxs_b, _mtype_b = rows_b[i]
+        k = i + 1
+        node.parm(f"lm_label{k}").set(lbl_a)
+        node.parm(f"lm_type{k}").set("curve" if (len(idxs_a) > 1 or mtype_a.lower() != "fiducial") else "point")
+        node.parm(f"lm_a{k}").set(" ".join(str(x) for x in idxs_a))
+        node.parm(f"lm_b{k}").set(" ".join(str(x) for x in idxs_b))
+    _set_parm_safe(node, "status", f"Imported {count} landmark(s) into multiparm.")
+
+
+def export_landmarks(kwargs):
+    node = kwargs["node"]
+    inputs = node.inputs()
+    if len(inputs) < 2 or inputs[0] is None or inputs[1] is None:
+        _msg("Wire Input 0 (Mesh A) and Input 1 (Mesh B) to export landmarks.",
+             hou.severityType.Warning)
+        return
+    geo_a = inputs[0].geometry()
+    geo_b = inputs[1].geometry()
+    lists_a, lists_b, labels = _collect_multiparm_landmarks(node, geo_a, geo_b)
+    if not lists_a:
+        _msg("No valid paired landmarks to export.", hou.severityType.Warning)
+        return
+
+    out_dir = _work_dir(node)
+    os.makedirs(out_dir, exist_ok=True)
+    fmt = node.parm("lm_export_fmt").evalAsString()
+    if fmt == "pinned":
+        pa = os.path.join(out_dir, "landmarks_a.pinned")
+        pb = os.path.join(out_dir, "landmarks_b.pinned")
+        write_pinned_landmarks(pa, lists_a)
+        write_pinned_landmarks(pb, lists_b)
+    else:
+        pa = os.path.join(out_dir, "landmarks_a.mrk.json")
+        pb = os.path.join(out_dir, "landmarks_b.mrk.json")
+        pts_a = [geo_a.point(idxs[0]).position() for idxs in lists_a]
+        pts_b = [geo_b.point(idxs[0]).position() for idxs in lists_b]
+        write_slicer_mrk_json(pa, labels, pts_a, "Fiducial")
+        write_slicer_mrk_json(pb, labels, pts_b, "Fiducial")
+    _set_parm_safe(node, "lm_file_a", pa)
+    _set_parm_safe(node, "lm_file_b", pb)
+    _set_parm_safe(node, "status", f"Exported {len(lists_a)} landmark(s) to {out_dir}")
+
+
+def clear_landmarks(kwargs):
+    node = kwargs["node"]
+    node.parm("num_landmarks").set(0)
+    _set_parm_safe(node, "status", "Cleared multiparm landmarks.")
+
+
+def reset_pca_modes(kwargs):
+    node = kwargs["node"]
+    for k in range(1, 7):
+        _set_parm_safe(node, f"pca_mode_{k}", 0.0)
+
+
+def _atlas_dir_for_node(node):
+    d = node.evalParm("atlas_model_dir").strip()
+    return os.path.abspath(d) if d else _mode_output_dir(node, "atlas")
+
+
+def export_pca_mode_vtks(node, atlas_dir=None):
+    """Export +/- {1, 2, or 3} SD .vtk mode meshes into <atlas_dir>/pca_modes/."""
+    if atlas_dir is None:
+        atlas_dir = _atlas_dir_for_node(node)
+    tmpl_path = os.path.join(atlas_dir, "atlas_template.vtk")
+    if not os.path.isfile(tmpl_path) or not os.path.isfile(os.path.join(atlas_dir, "ssm_modes.bin")):
+        return 0
+    tmpl = read_surface_mesh(tmpl_path)
+    ssm = load_ssm_model(atlas_dir)
+    n_avail = int(ssm["nModes"])
+    if n_avail <= 0:
+        return 0
+
+    req = int(node.evalParm("pca_modes"))
+    k_count = n_avail if req <= 0 else min(req, n_avail)
+    sd_parm = node.parm("pca_export_sd")
+    sd_mult = int(sd_parm.evalAsString()) if sd_parm is not None else 2
+
+    out_sub = os.path.join(atlas_dir, "pca_modes")
+    os.makedirs(out_sub, exist_ok=True)
+    mean_pts = ssm["meanShape"]
+    faces = tmpl["faces"]
+
+    written = 0
+    for m in range(k_count):
+        delta = (float(sd_mult) * float(ssm["stdDevs"][m])) * ssm["modes"][m]
+        for sign, tag in ((-1.0, f"minus{sd_mult}sd"), (1.0, f"plus{sd_mult}sd")):
+            dvec = sign * delta
+            pts = mean_pts + dvec
+            dmag = np.linalg.norm(dvec, axis=1)
+            fname = f"mode_{m + 1:02d}_{tag}.vtk"
+            write_vtk_polydata(
+                os.path.join(out_sub, fname),
+                pts,
+                faces,
+                scalars={"mode_displacement_mm": dmag},
+                vectors={"mode_displacement_vec": dvec},
+                title=f"PCA Mode {m + 1} ({'+' if sign > 0 else '-'}{sd_mult} SD)",
+            )
+            written += 1
+    return written
+
+
+def export_pca_modes_button(kwargs):
+    node = kwargs["node"]
+    atlas_dir = _atlas_dir_for_node(node)
+    sd_mult = int(node.parm("pca_export_sd").evalAsString())
+    n_files = export_pca_mode_vtks(node, atlas_dir)
+    if n_files == 0:
+        _msg(f"No SSM model found in {atlas_dir}. Run Atlas & SSM first.", hou.severityType.Warning)
+        return
+    _set_parm_safe(node, "status", f"Exported {n_files} PCA mode VTKs (+/-{sd_mult} SD) to pca_modes/.")
+
+
+def sync_atlas_ui(node, export_vtks=False):
+    """Update ssm_active_modes (hiding unused Mode sliders) and ssm_summary from ssm_modes.bin."""
+    atlas_dir = _atlas_dir_for_node(node)
+    bin_path = os.path.join(atlas_dir, "ssm_modes.bin")
+    if not os.path.isfile(bin_path):
+        return None
+    try:
+        ssm = load_ssm_model(atlas_dir)
+    except Exception:
+        return None
+
+    n_sub = int(ssm["nSubjects"])
+    n_modes = int(ssm["nModes"])
+    max_rank = max(0, n_sub - 1)
+    space = "Shape Space (Rigid+Scale)" if ssm["shapeSpace"] else "Form Space (Rigid Only)"
+    _set_parm_safe(node, "ssm_active_modes", n_modes)
+    for k in range(n_modes + 1, 7):
+        _set_parm_safe(node, f"pca_mode_{k}", 0.0)
+
+    lines = [f"{n_sub} subjects -> {n_modes} PCA mode(s) (max N-1 = {max_rank}) | {space}"]
+    for m in range(min(n_modes, 6)):
+        pct = 100.0 * float(ssm["explained"][m])
+        cum = 100.0 * float(ssm["cumulative"][m])
+        sd = float(ssm["stdDevs"][m])
+        lines.append(f"  Mode {m + 1}: {pct:5.1f}% var (cum {cum:5.1f}%, 1 SD = {sd:.3f})")
+    _set_parm_safe(node, "ssm_summary", "\n".join(lines))
+
+    if export_vtks:
+        export_pca_mode_vtks(node, atlas_dir)
+    return ssm
+
+
+# ---------------------------------------------------------------------------
+# Command construction for Pairwise, Atlas, and Projection
+# ---------------------------------------------------------------------------
+
+def _common_solver_flags(node, mode):
+    args = []
+    init_mode = node.parm("init_mode").evalAsString()
+    if init_mode:
+        args += ["--init-mode", init_mode]
+    if node.evalParm("keep_largest_component"):
+        args.append("--keep-largest-component")
+    if node.evalParm("allow_incomplete"):
+        args.append("--allow-incomplete")
+
+    eps = float(node.evalParm("eps"))
+    eps_sched = node.evalParm("eps_schedule").strip()
+    if eps_sched:
+        args += ["--eps-schedule", eps_sched]
+    elif eps > 0.0:
+        args += ["--eps", f"{eps:g}"]
+
+    max_iters = int(node.evalParm("max_iters"))
+    if max_iters > 0:
+        args += ["--max-iters", str(max_iters)]
+
+    threads = int(node.evalParm("threads"))
+    if threads >= 0 and mode == "atlas":
+        args += ["--threads", str(threads)]
+
+    extra = node.evalParm("extra_cli_args").strip()
+    if extra:
+        args += shlex.split(extra)
+    return args
+
+
+def _build_pairwise_command(node, binary):
+    wdir = _work_dir(node)
+    out_dir = _mode_output_dir(node, "pairwise")
+    os.makedirs(out_dir, exist_ok=True)
+    in_dir = os.path.join(wdir, "inputs")
+    os.makedirs(in_dir, exist_ok=True)
+
+    inputs = node.inputs()
+    file_a = node.evalParm("mesh_a_file").strip()
+    file_b = node.evalParm("mesh_b_file").strip()
+
+    geo_a = inputs[0].geometry() if len(inputs) > 0 and inputs[0] is not None else None
+    geo_b = inputs[1].geometry() if len(inputs) > 1 and inputs[1] is not None else None
+
+    if geo_a is not None and not file_a:
+        path_a = os.path.join(in_dir, "mesh_a.obj")
+        write_geo_to_obj(geo_a, path_a)
+    elif file_a and os.path.isfile(file_a):
+        path_a = os.path.abspath(file_a)
+    else:
+        raise hou.NodeError("Pairwise mode requires Input 0 (Mesh A) or Mesh A File.")
+
+    if geo_b is not None and not file_b:
+        path_b = os.path.join(in_dir, "mesh_b.obj")
+        write_geo_to_obj(geo_b, path_b)
+    elif file_b and os.path.isfile(file_b):
+        path_b = os.path.abspath(file_b)
+    else:
+        raise hou.NodeError("Pairwise mode requires Input 1 (Mesh B) or Mesh B File.")
+
+    # CLI takes: <dir> <meshA_filename> <meshB_filename> when in same dir, or copy into in_dir
+    if os.path.dirname(path_a) != os.path.dirname(path_b):
+        dst_a = os.path.join(in_dir, "mesh_a" + os.path.splitext(path_a)[1])
+        dst_b = os.path.join(in_dir, "mesh_b" + os.path.splitext(path_b)[1])
+        if os.path.abspath(path_a) != os.path.abspath(dst_a):
+            shutil.copy2(path_a, dst_a)
+        if os.path.abspath(path_b) != os.path.abspath(dst_b):
+            shutil.copy2(path_b, dst_b)
+        data_dir = in_dir
+        name_a, name_b = os.path.basename(dst_a), os.path.basename(dst_b)
+    else:
+        data_dir = os.path.dirname(path_a)
+        name_a, name_b = os.path.basename(path_a), os.path.basename(path_b)
+
+    metrics_json = os.path.join(out_dir, "metrics.json")
+    cmd = [binary, data_dir, name_a, name_b, "--output", out_dir, "--metrics-json", metrics_json]
+
+    # Landmarks: multiparm takes priority if populated, else file paths
+    lists_a, lists_b, _labels = _collect_multiparm_landmarks(node, geo_a, geo_b)
+    if lists_a:
+        lm_a = os.path.join(in_dir, "picked_a.pinned")
+        lm_b = os.path.join(in_dir, "picked_b.pinned")
+        write_pinned_landmarks(lm_a, lists_a)
+        write_pinned_landmarks(lm_b, lists_b)
+        cmd += ["--landmarks-a", lm_a, "--landmarks-b", lm_b]
+    else:
+        lm_a = node.evalParm("lm_file_a").strip()
+        lm_b = node.evalParm("lm_file_b").strip()
+        if lm_a and lm_b:
+            cmd += ["--landmarks-a", os.path.abspath(lm_a), "--landmarks-b", os.path.abspath(lm_b)]
+
+    # Solver resolution mode
+    res_mode = node.parm("solver_res_mode").evalAsString()
+    if res_mode == "coarse_to_fine":
+        cmd.append("--coarse-to-fine")
+        ct = int(node.evalParm("coarse_target"))
+        if ct > 0:
+            cmd += ["--coarse-target", str(ct)]
+        br = int(node.evalParm("band_rings"))
+        if br > 0:
+            cmd += ["--band-rings", str(br)]
+    elif res_mode == "dense":
+        cmd.append("--dense")
+
+    phi_file = node.evalParm("phi_file").strip()
+    if phi_file and os.path.isfile(phi_file):
+        cmd += ["--phi", os.path.abspath(phi_file)]
+
+    # Morph export
+    if node.evalParm("export_morph"):
+        n_frames = max(2, int(node.evalParm("morph_frames")))
+        morph_mode = node.parm("morph_mode").evalAsString()
+        cmd += ["--export-morph", str(n_frames), "--morph-mode", morph_mode]
+
+    cmd += _common_solver_flags(node, "pairwise")
+    cmd.append("--headless")
+
+    # Record input stems so cook knows which *_mapped.* files to load
+    meta = {
+        "mode": "pairwise",
+        "stem_a": os.path.splitext(name_a)[0],
+        "stem_b": os.path.splitext(name_b)[0],
+        "path_a": os.path.join(data_dir, name_a),
+        "path_b": os.path.join(data_dir, name_b),
+        "out_dir": out_dir,
+        "metrics_json": metrics_json,
+    }
+    with open(os.path.join(out_dir, ".ims_run_meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+    return cmd, out_dir, metrics_json
+
+
+def _build_atlas_command(node, binary):
+    wdir = _work_dir(node)
+    out_dir = _mode_output_dir(node, "atlas")
+    os.makedirs(out_dir, exist_ok=True)
+
+    cohort_src = node.parm("cohort_source").evalAsString()
+    n_subjects_hint = None
+    if cohort_src == "inputs":
+        inputs = [inp for inp in node.inputs() if inp is not None]
+        if len(inputs) < 2:
+            raise hou.NodeError(
+                "Atlas mode with 'Wired Inputs' requires at least 2 SOP inputs."
+            )
+        n_subjects_hint = len(inputs)
+        cohort_dir = os.path.join(wdir, "cohort_inputs")
+        if os.path.isdir(cohort_dir):
+            shutil.rmtree(cohort_dir)
+        os.makedirs(cohort_dir, exist_ok=True)
+        for i, inp in enumerate(inputs):
+            safe_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in inp.name())
+            obj_path = os.path.join(cohort_dir, f"{i:02d}_{safe_name}.obj")
+            write_geo_to_obj(inp.geometry(), obj_path)
+        atlas_arg = cohort_dir
+    else:
+        atlas_arg = node.evalParm("cohort_path").strip()
+        if not atlas_arg or not os.path.exists(atlas_arg):
+            raise hou.NodeError("Specify an existing Cohort Directory or Manifest file.")
+        atlas_arg = os.path.abspath(atlas_arg)
+
+    req_modes = int(node.evalParm("pca_modes"))
+    if req_modes <= 0:
+        # Auto: export all available N - 1 modes
+        cli_pca_modes = max(1, n_subjects_hint - 1) if n_subjects_hint else 999
+    elif n_subjects_hint is not None:
+        cli_pca_modes = min(req_modes, max(1, n_subjects_hint - 1))
+    else:
+        cli_pca_modes = req_modes
+
+    cmd = [
+        binary,
+        "--atlas", atlas_arg,
+        "--output", out_dir,
+        "--atlas-iters", str(max(1, int(node.evalParm("atlas_iters")))),
+        "--pca-modes", str(cli_pca_modes),
+    ]
+    if node.parm("atlas_space").evalAsString() == "form":
+        cmd.append("--form-space")
+
+    tmpl = node.evalParm("atlas_template").strip()
+    if tmpl:
+        cmd += ["--template", tmpl]
+
+    cmd += _common_solver_flags(node, "atlas")
+    cmd.append("--headless")
+
+    report_json = os.path.join(out_dir, "atlas_report.json")
+    return cmd, out_dir, report_json
+
+
+def _build_project_command(node, binary):
+    wdir = _work_dir(node)
+    out_dir = _mode_output_dir(node, "project")
+    os.makedirs(out_dir, exist_ok=True)
+
+    inputs = node.inputs()
+    subj_file = node.evalParm("project_mesh_file").strip()
+    if len(inputs) > 0 and inputs[0] is not None and not subj_file:
+        in_dir = os.path.join(wdir, "inputs")
+        os.makedirs(in_dir, exist_ok=True)
+        subj_path = os.path.join(in_dir, "project_subject.obj")
+        write_geo_to_obj(inputs[0].geometry(), subj_path)
+    elif subj_file and os.path.isfile(subj_file):
+        subj_path = os.path.abspath(subj_file)
+    else:
+        raise hou.NodeError("Projection mode requires Input 0 or a Subject Mesh file.")
+
+    atlas_dir = node.evalParm("atlas_model_dir").strip()
+    if not atlas_dir:
+        atlas_dir = _mode_output_dir(node, "atlas")
+    atlas_dir = os.path.abspath(atlas_dir)
+    if not os.path.isfile(os.path.join(atlas_dir, "ssm_modes.bin")):
+        raise hou.NodeError(f"No ssm_modes.bin found in Atlas Model Dir: {atlas_dir}")
+
+    cmd = [
+        binary,
+        "--project-subject", subj_path,
+        "--atlas-model", atlas_dir,
+        "--output", out_dir,
+    ]
+    cmd += _common_solver_flags(node, "project")
+    cmd.append("--headless")
+
+    stem = os.path.splitext(os.path.basename(subj_path))[0]
+    proj_json = os.path.join(out_dir, f"{stem}_projection.json")
+    meta = {"mode": "project", "stem": stem, "atlas_dir": atlas_dir, "out_dir": out_dir}
+    with open(os.path.join(out_dir, ".ims_run_meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+    return cmd, out_dir, proj_json
+
+
+# ---------------------------------------------------------------------------
+# QA Summary Formatting
+# ---------------------------------------------------------------------------
+
+def _preflight_wired_inputs(node, mode):
+    """Check wired SOP inputs for genus/boundary/manifold mismatches before launching the solver.
+
+    Returns None if OK, or a human-readable error message explaining the mismatch.
+    """
+    if mode == "pairwise":
+        if node.evalParm("mesh_a_file").strip() or node.evalParm("mesh_b_file").strip():
+            return None
+        inputs = [inp for inp in node.inputs()[:2] if inp is not None]
+        if len(inputs) < 2:
+            return None
+    elif mode == "atlas":
+        if node.parm("cohort_source").evalAsString() != "inputs":
+            return None
+        inputs = [inp for inp in node.inputs() if inp is not None]
+        if len(inputs) < 2:
+            return None
+    else:
+        return None
+
+    keep_largest = bool(node.evalParm("keep_largest_component"))
+    lines = []
+    stats_list = []
+    for i, inp in enumerate(inputs):
+        geo = inp.geometry()
+        if geo is None or len(geo.points()) == 0:
+            return f"Input {i} [{inp.name()}] is empty. Wire a valid surface mesh before solving."
+        st = analyze_geometry_topology(geo)
+        stats_list.append((i, inp.name(), st))
+        lines.append(format_topology_line(f"In{i} [{inp.name()}]", st))
+
+    # If keep_largest_component is ON and a mesh has multiple components, let the C++ solver
+    # drop the detached islands first before judging genus/boundary counts.
+    has_multi_comp = any(st["components"] > 1 for _, _, st in stats_list)
+    if has_multi_comp and keep_largest:
+        _set_parm_safe(node, "topology_report", "\n".join(lines))
+        return None
+
+    problems = []
+    non_man = [
+        f"In{i} [{nm}] ({st['non_manifold_edges']} non-manifold edges)"
+        for i, nm, st in stats_list if st["non_manifold_edges"] > 0
+    ]
+    if non_man:
+        problems.append("Non-manifold geometry detected: " + ", ".join(non_man) + ".")
+
+    ref_i, ref_nm, ref_st = stats_list[0]
+    genus_diffs = []
+    bnd_diffs = []
+    for i, nm, st in stats_list[1:]:
+        if st["genus"] != ref_st["genus"]:
+            genus_diffs.append(f"In{i} [{nm}] has genus g={st['genus']}")
+        if st["boundary_loops"] != ref_st["boundary_loops"]:
+            bnd_diffs.append(f"In{i} [{nm}] has b={st['boundary_loops']} boundary loop(s)")
+
+    if genus_diffs:
+        problems.append(
+            f"Genus mismatch: In{ref_i} [{ref_nm}] has genus g={ref_st['genus']}, but "
+            + ", ".join(genus_diffs)
+            + ". All input shapes must have the same genus (number of handles/tunnels)."
+        )
+    if bnd_diffs:
+        problems.append(
+            f"Open-boundary mismatch: In{ref_i} [{ref_nm}] has b={ref_st['boundary_loops']} boundary loop(s), but "
+            + ", ".join(bnd_diffs)
+            + ". All input shapes must have the same number of open holes."
+        )
+
+    if not problems:
+        lines.append(f"\nOK: All wired inputs match (g={ref_st['genus']}, b={ref_st['boundary_loops']}).")
+        _set_parm_safe(node, "topology_report", "\n".join(lines))
+        return None
+
+    if has_multi_comp and not keep_largest:
+        problems.append(
+            "Tip: One or more inputs have multiple disconnected components. "
+            "If those are stray floating islands, enable 'Keep Largest Component' on the Topology & Solver tab."
+        )
+    else:
+        problems.append(
+            "Tip: Use the Topology & Solver tab ('Run Topology Pre-Flight' + 'Highlight Boundary Loops') "
+            "to inspect each mesh's genus g and holes b."
+        )
+
+    full_msg = "\n".join(problems) + "\n\n--- Topology Pre-Flight ---\n" + "\n".join(lines)
+    _set_parm_safe(node, "topology_report", "\n".join(lines) + "\n\n" + "\n".join(problems))
+    return full_msg
+
+
+def _extract_error_reason(log_path):
+    """Extract the most informative error line(s) from the solver log when exit code != 0."""
+    if not os.path.isfile(log_path):
+        return "", []
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f.readlines() if ln.strip() and not ln.startswith("CMD:")]
+    except OSError:
+        return "", []
+
+    keywords = (
+        "error", "exception", "what():", "genus", "mismatch", "topology",
+        "boundary", "non-manifold", "mirror", "abort", "failed", "cannot",
+        "invalid", "terminate called",
+    )
+    hits = [ln for ln in lines if any(k in ln.lower() for k in keywords)]
+    if hits:
+        headline = hits[-1]
+        if len(headline) > 140:
+            headline = headline[:137] + "..."
+        return headline, hits[-8:]
+    if lines:
+        headline = lines[-1]
+        if len(headline) > 140:
+            headline = headline[:137] + "..."
+        return headline, lines[-6:]
+    return "", []
+
+
+def _summarize_run_output(mode, rc, log_path, report_json, elapsed):
+    qa_lines = []
+    if os.path.isfile(log_path):
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                tail = f.readlines()[-50:]
+            for ln in tail:
+                s = ln.strip()
+                if s.startswith("[QA]") or "FAIL" in s or "WARN" in s:
+                    qa_lines.append(s)
+        except OSError:
+            pass
+
+    err_headline, err_lines = ("", [])
+    if rc not in (0, 3):
+        err_headline, err_lines = _extract_error_reason(log_path)
+
+    if rc == 0:
+        verdict = "PASS"
+    elif rc == 3:
+        verdict = "QA FAIL (exit 3)"
+    elif err_headline:
+        verdict = f"ERROR: {err_headline}"
+    else:
+        verdict = f"ERROR (exit {rc})"
+
+    header = f"Mode: {mode} | Exit: {rc} ({verdict}) | Elapsed: {elapsed:.1f}s"
+    body = [header]
+
+    if err_lines:
+        body.append("--- Error Details ---")
+        body.extend(err_lines)
+
+    if report_json and os.path.isfile(report_json):
+        try:
+            with open(report_json, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if "qa" in data and isinstance(data["qa"], dict):
+                    qa = data["qa"]
+                    body.append(f"QA Verdict: {qa.get('verdict', verdict)}")
+                    for r in qa.get("reasons", []):
+                        body.append(f"  - {r}")
+                if mode == "project":
+                    body.append(
+                        f"Residuals (mm): mean={data.get('meanResidualMM', 0):.3f}, "
+                        f"median={data.get('medianResidualMM', 0):.3f}, "
+                        f"p95={data.get('p95ResidualMM', 0):.3f}, "
+                        f"max={data.get('maxResidualMM', 0):.3f}"
+                    )
+                    if "mahalanobisDist" in data:
+                        body.append(f"Mahalanobis Distance: {data['mahalanobisDist']:.3f}")
+        except Exception:
+            pass
+
+    if qa_lines:
+        body.append("--- Log QA Lines ---")
+        body.extend(qa_lines[-10:])
+    return "\n".join(body), verdict
+
+
+# ---------------------------------------------------------------------------
+# Execution & Background Poller
+# ---------------------------------------------------------------------------
+
+def _poll_procs():
+    if not _PROCS:
+        if _CALLBACK_ON[0]:
+            try:
+                hou.ui.removeEventLoopCallback(_poll_procs)
+            except Exception:
+                pass
+            _CALLBACK_ON[0] = False
+        return
+
+    done_keys = []
+    for npath, rec in list(_PROCS.items()):
+        proc = rec["proc"]
+        rc = proc.poll()
+        node = hou.node(npath)
+        elapsed = time.time() - rec["start"]
+        if rc is None:
+            if node is not None:
+                _set_parm_safe(node, "status", f"Running ({rec['mode']})... {elapsed:.1f}s")
+            continue
+
+        done_keys.append(npath)
+        try:
+            rec["log_handle"].close()
+        except Exception:
+            pass
+
+        if node is not None:
+            summary, verdict = _summarize_run_output(
+                rec["mode"], rc, rec["log"], rec["report_json"], elapsed
+            )
+            _set_parm_safe(node, "status", f"{verdict} ({elapsed:.1f}s)")
+            _set_parm_safe(node, "qa_report", summary)
+            if rc not in (0, 3):
+                _msg(summary, hou.severityType.Error)
+            # Clear cached arrays for this node so reload reads fresh files
+            _clear_node_cache(node)
+            if node.evalParm("autoload") and rc in (0, 3):
+                if rec["mode"] == "pairwise":
+                    sync_playbar_to_morph(node)
+                elif rec["mode"] == "atlas":
+                    sync_atlas_ui(node, export_vtks=True)
+                _bump_result_version(node)
+
+    for k in done_keys:
+        _PROCS.pop(k, None)
+
+
+def run_solver(kwargs):
+    node = kwargs["node"]
+    npath = node.path()
+    if npath in _PROCS and _PROCS[npath]["proc"].poll() is None:
+        _msg("A solve is already running for this node. Click Cancel first.",
+             hou.severityType.Warning)
+        return
+
+    binary = _binary_path(node)
+    if not os.path.isfile(binary):
+        raise hou.NodeError(f"implicit-minimal-matcher binary not found: {binary}")
+
+    mode = node.parm("mode").evalAsString()
+    preflight_err = _preflight_wired_inputs(node, mode)
+    if preflight_err is not None:
+        first_line = preflight_err.splitlines()[0]
+        _set_parm_safe(node, "status", f"PRE-FLIGHT ERROR: {first_line}")
+        _set_parm_safe(node, "qa_report", preflight_err)
+        _msg(preflight_err, hou.severityType.Error)
+        return
+
+    if mode == "pairwise":
+        cmd, out_dir, report_json = _build_pairwise_command(node, binary)
+    elif mode == "atlas":
+        cmd, out_dir, report_json = _build_atlas_command(node, binary)
+    else:
+        cmd, out_dir, report_json = _build_project_command(node, binary)
+
+    log_file = _log_path(node, mode)
+    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+    log_handle = open(log_file, "w", encoding="utf-8")
+    log_handle.write("CMD: " + " ".join(shlex.quote(c) for c in cmd) + "\n\n")
+    log_handle.flush()
+
+    t0 = time.time()
+    use_bg = bool(node.evalParm("background")) and hou.isUIAvailable()
+
+    if use_bg:
+        proc = subprocess.Popen(
+            cmd, stdout=log_handle, stderr=subprocess.STDOUT, cwd=_work_dir(node)
+        )
+        _PROCS[npath] = {
+            "proc": proc,
+            "start": t0,
+            "log": log_file,
+            "log_handle": log_handle,
+            "mode": mode,
+            "out_dir": out_dir,
+            "report_json": report_json,
+        }
+        _set_parm_safe(node, "status", f"Started ({mode}) PID {proc.pid}...")
+        if not _CALLBACK_ON[0]:
+            hou.ui.addEventLoopCallback(_poll_procs)
+            _CALLBACK_ON[0] = True
+    else:
+        _set_parm_safe(node, "status", f"Running ({mode}) blocking...")
+        try:
+            proc = subprocess.run(
+                cmd, stdout=log_handle, stderr=subprocess.STDOUT, cwd=_work_dir(node)
+            )
+            rc = proc.returncode
+        finally:
+            log_handle.close()
+        elapsed = time.time() - t0
+        summary, verdict = _summarize_run_output(mode, rc, log_file, report_json, elapsed)
+        _set_parm_safe(node, "status", f"{verdict} ({elapsed:.1f}s)")
+        _set_parm_safe(node, "qa_report", summary)
+        if rc not in (0, 3):
+            _msg(summary, hou.severityType.Error)
+        _clear_node_cache(node)
+        if node.evalParm("autoload") and rc in (0, 3):
+            if mode == "pairwise":
+                sync_playbar_to_morph(node)
+            elif mode == "atlas":
+                sync_atlas_ui(node, export_vtks=True)
+            _bump_result_version(node)
+
+
+def cancel_solver(kwargs):
+    node = kwargs["node"]
+    rec = _PROCS.pop(node.path(), None)
+    if rec is None:
+        _set_parm_safe(node, "status", "No active run to cancel.")
+        return
+    try:
+        rec["proc"].terminate()
+    except Exception:
+        pass
+    try:
+        rec["log_handle"].close()
+    except Exception:
+        pass
+    _set_parm_safe(node, "status", "Cancelled.")
+
+
+def reload_result(kwargs):
+    node = kwargs["node"]
+    _clear_node_cache(node)
+    sync_playbar_to_morph(node)
+    if node.parm("mode").evalAsString() == "atlas":
+        sync_atlas_ui(node, export_vtks=False)
+    _bump_result_version(node)
+
+
+def show_log(kwargs):
+    node = kwargs["node"]
+    log_file = _log_path(node)
+    if not os.path.isfile(log_file):
+        _msg(f"No log file yet at:\n{log_file}", hou.severityType.Warning)
+        return
+    with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    if len(text) > 16000:
+        text = "...(truncated)...\n" + text[-16000:]
+    _msg(text, hou.severityType.Message)
+
+
+def open_work_dir(kwargs):
+    node = kwargs["node"]
+    wdir = _work_dir(node)
+    os.makedirs(wdir, exist_ok=True)
+    if platform.system() == "Darwin":
+        subprocess.Popen(["open", wdir])
+    elif platform.system() == "Windows":
+        os.startfile(wdir)
+    else:
+        subprocess.Popen(["xdg-open", wdir])
+
+
+def clear_files(kwargs):
+    node = kwargs["node"]
+    wdir = _work_dir(node)
+    if os.path.isdir(wdir):
+        shutil.rmtree(wdir, ignore_errors=True)
+    _clear_node_cache(node)
+    _set_parm_safe(node, "status", "Cleared work folder.")
+    _set_parm_safe(node, "qa_report", "")
+    _bump_result_version(node)
