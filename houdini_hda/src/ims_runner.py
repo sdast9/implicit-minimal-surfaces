@@ -307,8 +307,32 @@ def reset_pca_modes(kwargs):
 
 
 def _atlas_dir_for_node(node):
-    d = node.evalParm("atlas_model_dir").strip()
-    return os.path.abspath(d) if d else _mode_output_dir(node, "atlas")
+    """Resolve the atlas folder containing ssm_modes.bin.
+
+    Accepts: <atlas_out>, parent <work_dir> (auto-descends into atlas_out/), or a path
+    to ssm_session.json / ssm_modes.bin directly.
+    """
+    raw = node.evalParm("atlas_model_dir").strip()
+    if not raw:
+        return _mode_output_dir(node, "atlas")
+    p = os.path.abspath(os.path.expanduser(raw))
+    if os.path.isfile(p):
+        if os.path.basename(p) == "ssm_session.json":
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    rec = json.load(f)
+                ad = rec.get("atlas_dir", "")
+                if ad and os.path.isfile(os.path.join(ad, "ssm_modes.bin")):
+                    return os.path.abspath(ad)
+            except Exception:
+                pass
+        p = os.path.dirname(p)
+    if os.path.isfile(os.path.join(p, "ssm_modes.bin")):
+        return p
+    sub = os.path.join(p, "atlas_out")
+    if os.path.isfile(os.path.join(sub, "ssm_modes.bin")):
+        return sub
+    return p
 
 
 def export_pca_mode_vtks(node, atlas_dir=None):
@@ -365,8 +389,241 @@ def export_pca_modes_button(kwargs):
     _set_parm_safe(node, "status", f"Exported {n_files} PCA mode VTKs (+/-{sd_mult} SD) to pca_modes/.")
 
 
+def run_parallel_analysis_mc(ssm, n_trials=1000, threshold="p95", seed=42, method="permutation"):
+    """Parallel Analysis (Monte Carlo PCA noise floor) for 3D covariance-matrix SSMs.
+
+    Methods:
+      - 'permutation' (default, most rigorous — Buja & Eyuboglu 1992, SO(3)-invariant):
+        Reconstructs the exact Procrustes-aligned centered vertex displacement tensor
+        D (V, N, 3) from ssm_modes.bin and, in each Monte Carlo trial, independently
+        permutes each vertex's 3D displacement vector across the N subjects. This is
+        non-parametric, rotation-invariant in 3D, and preserves exact per-vertex
+        heteroscedasticity and total variance while destroying cross-vertex covariance.
+      - 'wishart' (Horn 1965 isotropic Gaussian null):
+        Exact Bartlett decomposition of W_{N-1}(I, p_eff) with p_eff = 3V - 7 (Shape)
+        or 3V - 6 (Form). Assumes equal isotropic noise variance across all vertices.
+
+    Returns dict with:
+      method, n_trials, p_eff, threshold, mean_pct (M,), p95_pct (M,), cutoff_pct (M,),
+      keep_mask (M,), n_significant (int), note (str)
+    """
+    n_sub = int(ssm["nSubjects"])
+    n_modes = int(ssm["nModes"])
+    n_v = int(ssm["nVertices"])
+    dof_removed = 7 if ssm["shapeSpace"] else 6
+    p_eff = max(n_modes + 1, 3 * n_v - dof_removed)
+    n_trials = max(10, int(n_trials))
+
+    if n_sub < 3 or n_modes <= 1:
+        ones = np.ones((n_modes,), dtype=np.float64) * 100.0
+        return {
+            "method": method,
+            "n_trials": n_trials,
+            "p_eff": p_eff,
+            "threshold": threshold,
+            "mean_pct": ones,
+            "p95_pct": ones,
+            "cutoff_pct": ones,
+            "keep_mask": np.ones((n_modes,), dtype=bool),
+            "n_significant": n_modes,
+            "note": "Parallel Analysis requires N >= 3 subjects (N = 2 has only 1 mode = 100% var).",
+        }
+
+    rng = np.random.default_rng(None if int(seed) == 0 else int(seed))
+    r = n_sub - 1
+
+    # Use permutation if requested AND modes + pcScores are available in ssm
+    can_permute = (
+        method == "permutation"
+        and "modes" in ssm and "pcScores" in ssm
+        and ssm["modes"].shape[0] >= n_modes
+        and ssm["pcScores"].shape == (n_sub, ssm["modes"].shape[0])
+    )
+
+    if can_permute:
+        # Exact centered aligned displacement matrix D: (N, V, 3) -> transpose to (V, N, 3)
+        modes_f32 = np.asarray(ssm["modes"], dtype=np.float32)       # (M, V, 3)
+        scores_f32 = np.asarray(ssm["pcScores"], dtype=np.float32)   # (N, M)
+        D_nv3 = np.tensordot(scores_f32, modes_f32, axes=([1], [0])) # (N, V, 3)
+        D_nv3 -= D_nv3.mean(axis=0, keepdims=True)
+        D_vn3 = np.ascontiguousarray(np.transpose(D_nv3, (1, 0, 2))) # (V, N, 3)
+
+        pct_trials = np.empty((n_trials, n_modes), dtype=np.float64)
+        for t in range(n_trials):
+            # Permute each vertex's 3D vector independently across the N subjects (SO(3)-invariant)
+            perm_vn3 = rng.permuted(D_vn3, axis=1)
+            P = np.transpose(perm_vn3, (1, 0, 2)).reshape(n_sub, 3 * n_v)
+            G = (P @ P.T).astype(np.float64)
+            evals = np.linalg.eigvalsh(G)[::-1]
+            evals = np.maximum(evals[:n_modes], 0.0)
+            tot = max(float(evals.sum()), 1e-30)
+            pct_trials[t] = 100.0 * (evals / tot)
+        used_method = "permutation"
+    else:
+        A = np.zeros((n_trials, r, r), dtype=np.float64)
+        for i in range(r):
+            df = max(1, p_eff - i)
+            A[:, i, i] = np.sqrt(rng.chisquare(df, size=n_trials))
+        tril_i, tril_j = np.tril_indices(r, k=-1)
+        if len(tril_i) > 0:
+            A[:, tril_i, tril_j] = rng.standard_normal(size=(n_trials, len(tril_i)))
+
+        G = np.matmul(A, np.swapaxes(A, -1, -2))
+        evals = np.maximum(np.linalg.eigvalsh(G)[:, ::-1], 0.0)
+        totals = np.maximum(evals.sum(axis=1, keepdims=True), 1e-30)
+        pct_trials = 100.0 * (evals / totals)[:, :n_modes]
+        used_method = "wishart"
+
+    mean_pct = pct_trials.mean(axis=0)
+    p95_pct = np.percentile(pct_trials, 95.0, axis=0)
+    cutoff_pct = p95_pct if threshold == "p95" else mean_pct
+
+    actual_pct = 100.0 * np.asarray(ssm["explained"][:n_modes], dtype=np.float64)
+    keep_mask = np.zeros((n_modes,), dtype=bool)
+    n_sig = 0
+    for m in range(n_modes):
+        if actual_pct[m] > cutoff_pct[m]:
+            keep_mask[m] = True
+            n_sig += 1
+        else:
+            break
+
+    return {
+        "method": used_method,
+        "n_trials": n_trials,
+        "p_eff": p_eff,
+        "threshold": threshold,
+        "mean_pct": mean_pct,
+        "p95_pct": p95_pct,
+        "cutoff_pct": cutoff_pct,
+        "keep_mask": keep_mask,
+        "n_significant": n_sig,
+        "note": "",
+    }
+
+
+def save_ssm_session(node, atlas_dir=None, ssm=None, mc_res=None):
+    """Write ssm_session.json into atlas_dir (and work_dir) so the SSM can be re-imported cleanly."""
+    if atlas_dir is None:
+        atlas_dir = _atlas_dir_for_node(node)
+    if not os.path.isfile(os.path.join(atlas_dir, "ssm_modes.bin")):
+        return None
+    if ssm is None:
+        ssm = load_ssm_model(atlas_dir)
+
+    session = {
+        "schema": "ims-ssm-session-v1",
+        "atlas_dir": os.path.abspath(atlas_dir),
+        "template_vtk": "atlas_template.vtk",
+        "modes_bin": "ssm_modes.bin",
+        "model_json": "ssm_model.json",
+        "n_subjects": int(ssm["nSubjects"]),
+        "n_vertices": int(ssm["nVertices"]),
+        "n_modes": int(ssm["nModes"]),
+        "shape_space": bool(ssm["shapeSpace"]),
+        "pca_export_sd": node.parm("pca_export_sd").evalAsString() if node.parm("pca_export_sd") else "2",
+        "slider_values": [float(node.evalParm(f"pca_mode_{k}")) for k in range(1, 7)],
+        "parallel_analysis": {
+            "enabled": bool(node.evalParm("mc_enable")) if node.parm("mc_enable") else True,
+            "method": node.parm("mc_method").evalAsString() if node.parm("mc_method") else "permutation",
+            "trials": int(node.evalParm("mc_trials")) if node.parm("mc_trials") else 1000,
+            "threshold": node.parm("mc_threshold").evalAsString() if node.parm("mc_threshold") else "p95",
+            "seed": int(node.evalParm("mc_seed")) if node.parm("mc_seed") else 42,
+        },
+    }
+    if mc_res is not None:
+        session["parallel_analysis"]["n_significant"] = int(mc_res["n_significant"])
+        session["parallel_analysis"]["cutoff_pct"] = [float(x) for x in mc_res["cutoff_pct"]]
+        session["parallel_analysis"]["keep_mask"] = [bool(x) for x in mc_res["keep_mask"]]
+
+    out_path = os.path.join(atlas_dir, "ssm_session.json")
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(session, f, indent=2)
+
+    # Also write a convenience copy at the top of work_dir if atlas_dir is work_dir/atlas_out
+    wdir = _work_dir(node)
+    if os.path.isdir(wdir) and os.path.abspath(os.path.dirname(atlas_dir)) == os.path.abspath(wdir):
+        try:
+            with open(os.path.join(wdir, "ssm_session.json"), "w", encoding="utf-8") as f:
+                json.dump(session, f, indent=2)
+        except OSError:
+            pass
+    return out_path
+
+
+def save_ssm_button(kwargs):
+    node = kwargs["node"]
+    path = save_ssm_session(node)
+    if path is None:
+        _msg("No SSM model found to save. Run Atlas & SSM first.", hou.severityType.Warning)
+        return
+    _set_parm_safe(node, "status", f"Saved SSM session -> {path}")
+
+
+def load_ssm_button(kwargs):
+    """Load an exported SSM folder (or work_dir / ssm_session.json) into the live PCA Mode Explorer."""
+    node = kwargs["node"]
+    atlas_dir = _atlas_dir_for_node(node)
+    bin_path = os.path.join(atlas_dir, "ssm_modes.bin")
+    tmpl_path = os.path.join(atlas_dir, "atlas_template.vtk")
+    if not os.path.isfile(bin_path) or not os.path.isfile(tmpl_path):
+        _msg(
+            f"Could not find ssm_modes.bin and atlas_template.vtk in:\n{atlas_dir}\n\n"
+            "Set 'Atlas Model Dir' to a previously exported work folder or atlas_out/ folder.",
+            hou.severityType.Warning,
+        )
+        return
+
+    # Restore saved session settings (Parallel Analysis + slider pose) if ssm_session.json exists
+    sess_path = os.path.join(atlas_dir, "ssm_session.json")
+    if os.path.isfile(sess_path):
+        try:
+            with open(sess_path, "r", encoding="utf-8") as f:
+                sess = json.load(f)
+            pa = sess.get("parallel_analysis", {})
+            if "enabled" in pa:
+                _set_parm_safe(node, "mc_enable", 1 if pa["enabled"] else 0)
+            if "method" in pa:
+                _set_parm_safe(node, "mc_method", str(pa["method"]))
+            if "trials" in pa:
+                _set_parm_safe(node, "mc_trials", int(pa["trials"]))
+            if "threshold" in pa:
+                _set_parm_safe(node, "mc_threshold", str(pa["threshold"]))
+            if "seed" in pa:
+                _set_parm_safe(node, "mc_seed", int(pa["seed"]))
+            if "pca_export_sd" in sess:
+                _set_parm_safe(node, "pca_export_sd", str(sess["pca_export_sd"]))
+            sliders = sess.get("slider_values", [])
+            for k, val in enumerate(sliders[:6], start=1):
+                _set_parm_safe(node, f"pca_mode_{k}", float(val))
+        except Exception:
+            pass
+
+    # Switch straight into interactive PCA Explorer (works with zero wired inputs)
+    _set_parm_safe(node, "atlas_model_dir", atlas_dir)
+    _set_parm_safe(node, "mode", "atlas")
+    _set_parm_safe(node, "atlas_view", "pca")
+    _clear_node_cache(node)
+    ssm = sync_atlas_ui(node, export_vtks=False)
+    _bump_result_version(node)
+    if ssm is not None:
+        _set_parm_safe(
+            node, "status",
+            f"Loaded SSM ({ssm['nSubjects']} subjects, {ssm['nModes']} modes) from {atlas_dir}"
+        )
+
+
+def run_mc_noise_filter_button(kwargs):
+    node = kwargs["node"]
+    res = sync_atlas_ui(node, export_vtks=False)
+    if res is None:
+        _msg("No SSM model found. Run Atlas & SSM first.", hou.severityType.Warning)
+        return
+    _bump_result_version(node)
+
+
 def sync_atlas_ui(node, export_vtks=False):
-    """Update ssm_active_modes (hiding unused Mode sliders) and ssm_summary from ssm_modes.bin."""
+    """Update ssm_active_modes (hiding unused/noise Mode sliders) and ssm_summary from ssm_modes.bin."""
     atlas_dir = _atlas_dir_for_node(node)
     bin_path = os.path.join(atlas_dir, "ssm_modes.bin")
     if not os.path.isfile(bin_path):
@@ -380,20 +637,53 @@ def sync_atlas_ui(node, export_vtks=False):
     n_modes = int(ssm["nModes"])
     max_rank = max(0, n_sub - 1)
     space = "Shape Space (Rigid+Scale)" if ssm["shapeSpace"] else "Form Space (Rigid Only)"
-    _set_parm_safe(node, "ssm_active_modes", n_modes)
-    for k in range(n_modes + 1, 7):
+
+    mc_enabled = bool(node.evalParm("mc_enable")) if node.parm("mc_enable") else False
+    mc_res = None
+    active_modes = n_modes
+    if mc_enabled and n_modes > 0:
+        n_trials = int(node.evalParm("mc_trials")) if node.parm("mc_trials") else 1000
+        thresh = node.parm("mc_threshold").evalAsString() if node.parm("mc_threshold") else "p95"
+        method = node.parm("mc_method").evalAsString() if node.parm("mc_method") else "permutation"
+        seed = int(node.evalParm("mc_seed")) if node.parm("mc_seed") else 42
+        mc_res = run_parallel_analysis_mc(
+            ssm, n_trials=n_trials, threshold=thresh, seed=seed, method=method
+        )
+        if n_sub >= 3:
+            active_modes = max(1, int(mc_res["n_significant"])) if mc_res["n_significant"] > 0 else 0
+
+    _set_parm_safe(node, "ssm_active_modes", active_modes)
+    for k in range(active_modes + 1, 7):
         _set_parm_safe(node, f"pca_mode_{k}", 0.0)
 
     lines = [f"{n_sub} subjects -> {n_modes} PCA mode(s) (max N-1 = {max_rank}) | {space}"]
+    if mc_res is not None:
+        if mc_res["note"]:
+            lines.append(f"Parallel Analysis ({mc_res['n_trials']} trials): {mc_res['note']}")
+        else:
+            lbl = "p95" if mc_res["threshold"] == "p95" else "mean"
+            m_lbl = "3D-Vertex Permutation (Buja-Eyuboglu)" if mc_res["method"] == "permutation" else "Isotropic Wishart (Horn)"
+            lines.append(
+                f"Parallel Analysis [{m_lbl}, {mc_res['n_trials']} trials, {lbl}]: "
+                f"{mc_res['n_significant']}/{n_modes} mode(s) above noise"
+            )
+
     for m in range(min(n_modes, 6)):
         pct = 100.0 * float(ssm["explained"][m])
         cum = 100.0 * float(ssm["cumulative"][m])
         sd = float(ssm["stdDevs"][m])
-        lines.append(f"  Mode {m + 1}: {pct:5.1f}% var (cum {cum:5.1f}%, 1 SD = {sd:.3f})")
+        if mc_res is not None and not mc_res["note"]:
+            cut = float(mc_res["cutoff_pct"][m])
+            tag = "KEEP" if mc_res["keep_mask"][m] else "NOISE"
+            lines.append(f"  Mode {m + 1}: {pct:5.1f}% var (cum {cum:5.1f}%, noise<{cut:4.1f}%) [{tag}]")
+        else:
+            lines.append(f"  Mode {m + 1}: {pct:5.1f}% var (cum {cum:5.1f}%, 1 SD = {sd:.3f})")
+
     _set_parm_safe(node, "ssm_summary", "\n".join(lines))
 
     if export_vtks:
         export_pca_mode_vtks(node, atlas_dir)
+        save_ssm_session(node, atlas_dir=atlas_dir, ssm=ssm, mc_res=mc_res)
     return ssm
 
 
@@ -581,6 +871,20 @@ def _build_atlas_command(node, binary):
     ]
     if node.parm("atlas_space").evalAsString() == "form":
         cmd.append("--form-space")
+
+    p_aw = node.parm("atlas_workers")
+    if p_aw is not None:
+        aw = max(0, int(p_aw.eval()))
+        if aw > 0:
+            cmd += ["--atlas-workers", str(aw)]
+
+    p_es1 = node.parm("early_stop_iter1")
+    if p_es1 is not None and bool(p_es1.eval()):
+        cmd.append("--early-stop-iter1")
+
+    p_loo = node.parm("compute_loo")
+    if p_loo is not None and not bool(p_loo.eval()):
+        cmd.append("--no-loo")
 
     tmpl = node.evalParm("atlas_template").strip()
     if tmpl:

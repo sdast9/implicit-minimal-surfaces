@@ -350,6 +350,33 @@ def _build_parm_template_group():
         string_type=hou.stringParmType.FileReference,
         file_type=hou.fileType.Directory,
     ))
+    tab_at.addParmTemplate(_btn("load_ssm_btn", "Load Saved SSM", "hou.phm().load_ssm_button(kwargs)", join=True))
+    tab_at.addParmTemplate(_btn("save_ssm_btn", "Save SSM State", "hou.phm().save_ssm_button(kwargs)"))
+
+    tab_at.addParmTemplate(hou.SeparatorParmTemplate("sep_at_mc"))
+    p_mce = hou.ToggleParmTemplate("mc_enable", "Filter Modes by Monte Carlo Noise Floor (Parallel Analysis)", default_value=True)
+    tab_at.addParmTemplate(p_mce)
+    p_mcm = hou.MenuParmTemplate(
+        "mc_method", "Parallel Analysis Method",
+        menu_items=("permutation", "wishart"),
+        menu_labels=("3D-Vertex Permutation (Buja-Eyuboglu, Rigorous)", "Isotropic Gaussian (Horn-Wishart)"),
+        default_value=0,
+    )
+    tab_at.addParmTemplate(p_mcm)
+    p_mcn = hou.IntParmTemplate("mc_trials", "Monte Carlo Trials (N)", 1, default_value=(1000,), min=10, max=10000)
+    p_mcn.setJoinWithNext(True)
+    tab_at.addParmTemplate(p_mcn)
+    p_mct = hou.MenuParmTemplate(
+        "mc_threshold", "Noise Cutoff",
+        menu_items=("p95", "mean"),
+        menu_labels=("95th Percentile (Recommended)", "Mean Noise"),
+        default_value=0,
+    )
+    tab_at.addParmTemplate(p_mct)
+    p_mcs = hou.IntParmTemplate("mc_seed", "Random Seed (0=random)", 1, default_value=(42,), min=0, max=999999)
+    p_mcs.setJoinWithNext(True)
+    tab_at.addParmTemplate(p_mcs)
+    tab_at.addParmTemplate(_btn("mc_run_btn", "Run Monte Carlo Filter", "hou.phm().run_mc_noise_filter_button(kwargs)"))
 
     tab_at.addParmTemplate(hou.SeparatorParmTemplate("sep_at_exp"))
     p_sact = hou.IntParmTemplate("ssm_active_modes", "Active SSM Modes", 1, default_value=(6,), min=0, max=63, is_hidden=True)
@@ -438,7 +465,16 @@ def _build_parm_template_group():
     tab_slv.addParmTemplate(p_klc)
     tab_slv.addParmTemplate(hou.ToggleParmTemplate("allow_incomplete", "Allow Incomplete (QA Gate)", default_value=False))
 
-    tab_slv.addParmTemplate(hou.IntParmTemplate("threads", "Threads (0=all cores)", 1, default_value=(0,), min=0, max=64))
+    p_thr = hou.IntParmTemplate("threads", "Threads (0=all cores)", 1, default_value=(0,), min=0, max=64)
+    p_thr.setJoinWithNext(True)
+    tab_slv.addParmTemplate(p_thr)
+    tab_slv.addParmTemplate(hou.IntParmTemplate("atlas_workers", "Atlas Workers (0=auto)", 1, default_value=(2,), min=0, max=16))
+
+    p_es1 = hou.ToggleParmTemplate("early_stop_iter1", "Early Stop After Iter 1 (Speed)", default_value=True)
+    p_es1.setJoinWithNext(True)
+    tab_slv.addParmTemplate(p_es1)
+    tab_slv.addParmTemplate(hou.ToggleParmTemplate("compute_loo", "Compute Leave-One-Out QA", default_value=False))
+
     tab_slv.addParmTemplate(hou.StringParmTemplate("extra_cli_args", "Additional CLI Options", 1, default_value=("",)))
 
     ptg.append(tab_slv)
@@ -603,7 +639,26 @@ _PARM_HELP = {
         "Standard deviation range (+/-1 SD, +/-2 SD, or +/-3 SD) used when exporting PCA mode meshes "
         "(mode_XX_minus<SD>sd.vtk / mode_XX_plus<SD>sd.vtk) to pca_modes/."
     ),
-    "ssm_active_modes": "Internal count of available PCA modes in the loaded SSM (up to N - 1), used to hide unused Mode sliders.",
+    "mc_enable": (
+        "Run Horn's Parallel Analysis (Monte Carlo PCA on isotropic Gaussian random cohorts of the same "
+        "subject count N and shape-space dimension 3V - 7) to estimate the noise floor. "
+        "Modes explaining less variance than noise are marked [NOISE] and automatically hidden in the slider list."
+    ),
+    "mc_method": (
+        "Statistical null model for Parallel Analysis:\n"
+        "- 3D-Vertex Permutation (Buja-Eyuboglu, Rigorous — Recommended): Non-parametric and SO(3) rotation-invariant. "
+        "Permutes each vertex's 3D displacement vector independently across subjects, preserving exact per-vertex variance while destroying cross-vertex correlations.\n"
+        "- Isotropic Gaussian (Horn-Wishart): Parametric null assuming equal i.i.d. Gaussian noise at every vertex (instant Bartlett Wishart sampling)."
+    ),
+    "mc_trials": "Number of Monte Carlo simulations to run (default 1000). Higher values give smoother 95th-percentile noise estimates.",
+    "mc_threshold": (
+        "How strictly to threshold against Monte Carlo noise:\n"
+        "- 95th Percentile (Recommended): Retain a PCA mode only if it explains more variance than 95% of random noise cohorts.\n"
+        "- Mean Noise: Retain any mode explaining more variance than the average noise cohort."
+    ),
+    "mc_seed": "Fixed random seed for reproducible Monte Carlo noise estimates (set to 0 for a fresh random seed every run).",
+    "mc_run_btn": "Recompute the Monte Carlo noise floor on the loaded SSM and update the active Mode sliders without re-running the Atlas solve.",
+    "ssm_active_modes": "Internal count of retained PCA modes in the loaded SSM, used to hide unused or below-noise Mode sliders.",
     "ssm_summary": "Displays how many subjects and PCA modes (max N - 1) are in the loaded Statistical Shape Model, plus each mode's percent explained variance.",
     "export_pca_btn": "Immediately write +/-1, +/-2, or +/-3 SD .vtk meshes for the loaded SSM into pca_modes/ without re-running the Atlas solve.",
     "atlas_template": (
@@ -611,8 +666,16 @@ _PARM_HELP = {
         "Leave blank to automatically pick the most central (medoid) subject in the cohort."
     ),
     "atlas_model_dir": (
-        "Path to an existing Atlas folder containing 'ssm_modes.bin' and 'atlas_template.vtk'. "
-        "Leave blank to use the Atlas built in this node's Work Folder."
+        "Path to a previously exported Work Folder, atlas_out/ folder, or ssm_session.json file. "
+        "Leave blank to use the Atlas built in this node's Work Folder, then click 'Load Saved SSM' to manipulate its PCs immediately."
+    ),
+    "load_ssm_btn": (
+        "Load a previously built SSM from Atlas Model Dir (or Work Folder) directly into the live PCA Mode Explorer—no wired input meshes required. "
+        "Automatically restores Parallel Analysis settings and saved PC slider values from ssm_session.json if present."
+    ),
+    "save_ssm_btn": (
+        "Write ssm_session.json (recording the SSM bundle paths, Parallel Analysis settings, and your current PC 1-6 slider pose) "
+        "to the Work Folder so you can re-import and continue manipulating the PCs in any future Houdini session."
     ),
     "atlas_view": (
         "Choose what to view in Atlas & SSM mode:\n"
@@ -679,7 +742,20 @@ _PARM_HELP = {
         "If enabled, treat a QA gate failure (exit code 3) as a completed run instead of flagging FAIL. "
         "Useful when inspecting partial or difficult registrations."
     ),
-    "threads": "Number of CPU threads for parallel Atlas builds (0 = automatically use all available CPU cores).",
+    "threads": "Number of CPU threads for parallel solver stages (0 = automatically use all available CPU cores).",
+    "atlas_workers": (
+        "Number of cohort subjects to register concurrently during Atlas & SSM builds "
+        "(default 2 for faster multi-core runs; raise to 3-4 on 16+ GB Macs for larger cohorts, "
+        "0 = memory-capped auto <= 1.4 GB, 1 = sequential)."
+    ),
+    "early_stop_iter1": (
+        "Enabled by default for speed: allows the Atlas solver to stop after outer iteration 1 "
+        "if the Frechet mean template shift is already below tolerance, skipping an unnecessary second pass."
+    ),
+    "compute_loo": (
+        "Compute Leave-One-Out (LOO) generalization error curves in ssm_model.json during SSM builds. "
+        "Off by default (--no-loo) for fastest SSM generation; enable when you need LOO generalization metrics."
+    ),
     "extra_cli_args": "Advanced: any additional command-line flags passed straight through to implicit-minimal-matcher.",
 }
 

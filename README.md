@@ -94,6 +94,9 @@ Key options:
 - `--keep-largest-component`: Automatically drop detached island components.
 - `--pca-modes <K>`: Number of PCA modes to export as `±2 SD` `.vtk` meshes (default: `5`).
 - `--threads <N>`: Worker thread count (`0` = all hardware cores).
+- `--atlas-workers <W>`: Concurrent subject registration workers (`0` = auto-sized within memory budget, `1` = sequential).
+- `--early-stop-iter1`: Allow stopping after outer iteration 1 if template shift is already below threshold.
+- `--no-loo`: Skip Leave-One-Out generalization QA during SSM build for faster runs.
 
 **Exported Slicer-Ready Atlas Bundle (`<output>/`):**
 - `atlas_template.vtk` — Fréchet mean template with `POINT_DATA` scalars (`pointwise_variance`, `rms_displacement_mm`).
@@ -176,7 +179,7 @@ The repository includes a SideFX Houdini SOP Digital Asset (`stevenabramowitch::
 - **Three Modes:** *Pairwise Matching* (2 inputs), *Cohort Atlas & SSM* (up to 64 wired SOP inputs or a directory/manifest), and *Out-of-Sample Projection*.
 - **Non-blocking Background Execution:** Runs the C++ solver asynchronously with live log streaming, cancel button, QA verdict parsing, and automatic cook refresh.
 - **Topology Pre-Flight & Overlays:** Computes `(V, F, E, components, boundary loops, genus, non-manifold edges)` directly on `hou.Geometry` and visualizes boundary loops and landmarks in the viewport.
-- **Real-Time Viewport Synthesis:** Scrub Pairwise `Morph t` (Linear or ARAP), explore Cohort PCA **Modes 1–6 ($\pm 3\sigma$)**, morph `Mean <-> Subject`, and inspect Viridis scalar heatmaps (`displacement_mm`, `rms_displacement_mm`, `pointwise_variance`, `residual_mm`).
+- **Real-Time Viewport Synthesis & Parallel Analysis:** Scrub Pairwise `Morph t` (Linear or ARAP), explore Cohort PCA **Modes 1–6 ($\pm 3\sigma$)**, filter noise modes via **Monte Carlo Parallel Analysis** (3D-Vertex Permutation [Buja-Eyuboglu] or Isotropic Gaussian [Horn-Wishart]), save/reload SSM state, morph `Mean <-> Subject`, and inspect Viridis scalar heatmaps (`displacement_mm`, `rms_displacement_mm`, `pointwise_variance`, `residual_mm`).
 
 ### Rebuilding the HDA from Source
 After editing files in `houdini_hda/src/`:

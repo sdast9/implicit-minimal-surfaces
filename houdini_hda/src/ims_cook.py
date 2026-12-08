@@ -287,8 +287,7 @@ def _cook_atlas(node, geo):
                 geo.merge(inp.geometry())
         return True
 
-    atlas_dir = node.evalParm("atlas_model_dir").strip() or _mode_output_dir(node, "atlas")
-    atlas_dir = os.path.abspath(atlas_dir)
+    atlas_dir = _atlas_dir_for_node(node)
     tmpl_path = os.path.join(atlas_dir, "atlas_template.vtk")
     tmpl = _cached_mesh(node, "atlas_template", tmpl_path)
     if tmpl is None:
