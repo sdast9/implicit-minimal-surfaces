@@ -1,5 +1,6 @@
 #include "atlas/shape_model.h"
 
+#include "utilities/parallel_for.h"
 #include "utilities/vtk_io.h"
 
 #include <Eigen/Eigenvalues>
@@ -201,11 +202,13 @@ namespace minimalmatching
 
         for (int it = 0; it < maxIterations; ++it)
         {
+            parallelFor(0, N, 0, [&](size_t i) {
+                res.transforms[i] = alignProcrustesToReference(
+                    rawShapes[i], res.meanShape, normalizeScale, &res.alignedShapes[i]);
+            });
             Eigen::MatrixXd nextMean = Eigen::MatrixXd::Zero(nV, 3);
             for (size_t i = 0; i < N; ++i)
             {
-                res.transforms[i] = alignProcrustesToReference(
-                    rawShapes[i], res.meanShape, normalizeScale, &res.alignedShapes[i]);
                 nextMean += res.alignedShapes[i];
             }
             nextMean /= static_cast<double>(N);
@@ -224,11 +227,10 @@ namespace minimalmatching
         }
 
         // Final exact alignment to converged mean shape
-        for (size_t i = 0; i < N; ++i)
-        {
+        parallelFor(0, N, 0, [&](size_t i) {
             res.transforms[i] = alignProcrustesToReference(
                 rawShapes[i], res.meanShape, normalizeScale, &res.alignedShapes[i]);
-        }
+        });
         return res;
     }
 
@@ -292,9 +294,10 @@ namespace minimalmatching
             D.col(static_cast<Eigen::Index>(i)) = flattenV3(alignedShapes[i] - model.meanShape);
         }
 
-        // Compact N x N Gram matrix PCA: G = (1 / (N - 1)) * D^T * D
+        // Compact N x N Gram matrix PCA: S = D^T * D, G = (1 / (N - 1)) * S
+        const Eigen::MatrixXd S = D.transpose() * D;
         const double invNm1 = 1.0 / static_cast<double>(N - 1);
-        Eigen::MatrixXd G = invNm1 * (D.transpose() * D);
+        Eigen::MatrixXd G = invNm1 * S;
         G = 0.5 * (G + G.transpose());
 
         Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(G);
@@ -357,47 +360,85 @@ namespace minimalmatching
         }
 
         // Leave-One-Out (LOO) generalization QA when N >= 3
+        // Uses exact O(N^2) Gram-matrix downdate from S = D^T D and parallelizes across folds.
         if (computeLOO && N >= 3)
         {
             const int maxK = static_cast<int>(N) - 2; // 0 .. N-2 modes
-            std::vector<std::vector<double>> perKMeanErr(static_cast<size_t>(maxK + 1));
-            std::vector<std::vector<double>> perKMaxErr(static_cast<size_t>(maxK + 1));
+            std::vector<std::vector<double>> perKMeanErr(static_cast<size_t>(maxK + 1), std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> perKMaxErr(static_cast<size_t>(maxK + 1), std::vector<double>(N, 0.0));
 
-            for (size_t held = 0; held < N; ++held)
-            {
+            parallelFor(0, N, 0, [&](size_t held) {
                 const size_t M = N - 1;
-                Eigen::MatrixXd meanMinus = Eigen::MatrixXd::Zero(nV, 3);
+                const double invM = 1.0 / static_cast<double>(M);
+                const double invMm1 = 1.0 / static_cast<double>(M - 1);
+                const Eigen::Index hIdx = static_cast<Eigen::Index>(held);
+
+                // Exact LOO mean without summing N-1 matrices
+                const Eigen::MatrixXd meanMinus =
+                    model.meanShape - invM * (alignedShapes[held] - model.meanShape);
+
+                // Exact O(N^2) LOO Gram matrix from full S = D^T D:
+                // d_i^{(-h)} = d_i + (1/M) d_h => <d_i^{(-h)}, d_j^{(-h)}> = S_ij + (S_ih + S_jh)/M + S_hh/M^2
+                std::vector<Eigen::Index> keepIdx;
+                keepIdx.reserve(M);
                 for (size_t i = 0; i < N; ++i)
                 {
-                    if (i != held) meanMinus += alignedShapes[i];
+                    if (i != held) keepIdx.push_back(static_cast<Eigen::Index>(i));
                 }
-                meanMinus /= static_cast<double>(M);
-
-                Eigen::MatrixXd Dminus(3 * nV, static_cast<Eigen::Index>(M));
-                size_t col = 0;
-                for (size_t i = 0; i < N; ++i)
+                const double shhTerm = S(hIdx, hIdx) * (invM * invM);
+                Eigen::MatrixXd Gminus(static_cast<Eigen::Index>(M), static_cast<Eigen::Index>(M));
+                for (size_t r = 0; r < M; ++r)
                 {
-                    if (i == held) continue;
-                    Dminus.col(static_cast<Eigen::Index>(col++)) = flattenV3(alignedShapes[i] - meanMinus);
+                    const Eigen::Index ir = keepIdx[r];
+                    const double sir = S(ir, hIdx) * invM;
+                    for (size_t c = r; c < M; ++c)
+                    {
+                        const Eigen::Index ic = keepIdx[c];
+                        const double val = (S(ir, ic) + sir + S(ic, hIdx) * invM + shhTerm) * invMm1;
+                        Gminus(static_cast<Eigen::Index>(r), static_cast<Eigen::Index>(c)) = val;
+                        Gminus(static_cast<Eigen::Index>(c), static_cast<Eigen::Index>(r)) = val;
+                    }
                 }
 
-                Eigen::MatrixXd Gminus = (1.0 / static_cast<double>(M - 1)) * (Dminus.transpose() * Dminus);
-                Gminus = 0.5 * (Gminus + Gminus.transpose());
                 Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> esm(Gminus);
 
-                // Build orthonormal modes Uminus (3V x maxK)
-                std::vector<Eigen::VectorXd> uMinus;
-                uMinus.reserve(static_cast<size_t>(maxK));
+                // Form Uminus = D * W in a single BLAS gemm without allocating Dminus (3V x M)
                 const double maxLm = std::max(0.0, esm.eigenvalues()(static_cast<Eigen::Index>(M) - 1));
-                for (int idx = static_cast<int>(M) - 1; idx >= 0 && static_cast<int>(uMinus.size()) < maxK; --idx)
+                std::vector<int> keptEigs;
+                keptEigs.reserve(static_cast<size_t>(maxK));
+                for (int idx = static_cast<int>(M) - 1; idx >= 0 && static_cast<int>(keptEigs.size()) < maxK; --idx)
                 {
                     if (esm.eigenvalues()(idx) <= 1e-12 * std::max(1e-12, maxLm)) break;
-                    Eigen::VectorXd u = Dminus * esm.eigenvectors().col(idx);
-                    const double nrm = u.norm();
-                    if (nrm > 1e-15)
+                    keptEigs.push_back(idx);
+                }
+
+                std::vector<Eigen::VectorXd> uMinus;
+                uMinus.reserve(keptEigs.size());
+                if (!keptEigs.empty())
+                {
+                    Eigen::MatrixXd W = Eigen::MatrixXd::Zero(
+                        static_cast<Eigen::Index>(N), static_cast<Eigen::Index>(keptEigs.size()));
+                    for (size_t col = 0; col < keptEigs.size(); ++col)
                     {
-                        u /= nrm;
-                        uMinus.push_back(std::move(u));
+                        const auto ev = esm.eigenvectors().col(keptEigs[col]);
+                        double sumEv = 0.0;
+                        for (size_t r = 0; r < M; ++r)
+                        {
+                            const double v = ev(static_cast<Eigen::Index>(r));
+                            W(keepIdx[r], static_cast<Eigen::Index>(col)) = v;
+                            sumEv += v;
+                        }
+                        W(hIdx, static_cast<Eigen::Index>(col)) = sumEv * invM;
+                    }
+
+                    const Eigen::MatrixXd Umat = D * W;
+                    for (Eigen::Index col = 0; col < Umat.cols(); ++col)
+                    {
+                        const double nrm = Umat.col(col).norm();
+                        if (nrm > 1e-15)
+                        {
+                            uMinus.emplace_back(Umat.col(col) / nrm);
+                        }
                     }
                 }
 
@@ -416,16 +457,17 @@ namespace minimalmatching
                     double sumE = 0.0, maxE = 0.0;
                     for (Eigen::Index v = 0; v < nV; ++v)
                     {
-                        const double e = std::sqrt(resid(3 * v + 0) * resid(3 * v + 0) +
-                                                   resid(3 * v + 1) * resid(3 * v + 1) +
-                                                   resid(3 * v + 2) * resid(3 * v + 2));
+                        const double rx = resid(3 * v + 0);
+                        const double ry = resid(3 * v + 1);
+                        const double rz = resid(3 * v + 2);
+                        const double e = std::sqrt(rx * rx + ry * ry + rz * rz);
                         sumE += e;
                         maxE = std::max(maxE, e);
                     }
-                    perKMeanErr[static_cast<size_t>(k)].push_back(sumE / static_cast<double>(nV));
-                    perKMaxErr[static_cast<size_t>(k)].push_back(maxE);
+                    perKMeanErr[static_cast<size_t>(k)][held] = sumE / static_cast<double>(nV);
+                    perKMaxErr[static_cast<size_t>(k)][held] = maxE;
                 }
-            }
+            });
 
             model.looGeneralization.reserve(static_cast<size_t>(maxK + 1));
             for (int k = 0; k <= maxK; ++k)

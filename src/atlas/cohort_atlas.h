@@ -40,8 +40,11 @@ namespace minimalmatching
         double pcaExportSigma = 2.0;
         double doubleWellCoeff = 20.0;
         int numThreads = 0;
+        int subjectWorkers = 0;              // 0 = auto concurrent subjects, 1 = sequential
+        double maxWorkerMemoryMB = 1400.0;   // memory budget for auto subjectWorkers sizing
         bool verbose = true;
         double earlyStopShiftInEdges = 0.05;
+        bool allowEarlyStopAfterIter1 = false; // true = allow stopping after iter 1 if shift < threshold
         bool computeLOO = true;
 
         // Explicit unit-norm penalty schedule (--eps / --eps-schedule). Empty = automatic: the

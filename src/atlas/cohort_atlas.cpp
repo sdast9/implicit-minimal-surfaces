@@ -2,6 +2,7 @@
 
 #include "topology/hole_capper.h"
 #include "utilities/landmark_io.h"
+#include "utilities/parallel_for.h"
 #include "utilities/vtk_io.h"
 
 #include "geometrycentral/surface/integer_coordinates_intrinsic_triangulation.h"
@@ -408,6 +409,8 @@ namespace minimalmatching
         {
             VertexData<SurfacePoint> extPosA;
             VertexData<SurfacePoint> extPosB;
+            VertexData<SurfacePoint> capExtPosA; // populated for open surfaces (b >= 1) to warm-start iter >= 2
+            VertexData<SurfacePoint> capExtPosB;
             Eigen::MatrixXi finePhi;
             SubjectRegistrationQA qa;
         };
@@ -426,7 +429,11 @@ namespace minimalmatching
             const VertexData<SurfacePoint>* prevExtPosA = nullptr,
             const VertexData<SurfacePoint>* prevExtPosB = nullptr,
             const Eigen::MatrixXi* prevFinePhi = nullptr,
-            const Eigen::MatrixXi* exactFinePhi = nullptr)
+            const Eigen::MatrixXi* exactFinePhi = nullptr,
+            const CappedMeshData* cachedCapA = nullptr,
+            const CappedMeshData* cachedCapB = nullptr,
+            const VertexData<SurfacePoint>* prevCapExtPosA = nullptr,
+            const VertexData<SurfacePoint>* prevCapExtPosB = nullptr)
         {
             const auto t0 = std::chrono::high_resolution_clock::now();
             PairRegistrationOutput out;
@@ -587,6 +594,8 @@ namespace minimalmatching
                         }
                         // Always reported: the fallback costs a full registration and used to be invisible.
                         {
+                            static std::mutex wsLogMutex;
+                            std::lock_guard<std::mutex> lk(wsLogMutex);
                             std::cout << "  [WarmStart fallback] " << subjectName
                                       << (wsRes.stats.stokesAborted ? ": stopped at the winding check" : ": incomplete map")
                                       << ", missing=(" << wsRes.stats.extractionStats.missingA << ","
@@ -600,6 +609,8 @@ namespace minimalmatching
                     }
                     catch (const std::exception& e)
                     {
+                        static std::mutex wsExcLogMutex;
+                        std::lock_guard<std::mutex> lk(wsExcLogMutex);
                         std::cout << "  [WarmStart fallback] " << subjectName << ": " << e.what() << std::endl;
                     }
                     catch (...)
@@ -791,8 +802,13 @@ namespace minimalmatching
                 }
                 else
                 {
-                    CappedMeshData capA = capOpenSurfaceMesh(meshA, geomA);
-                    CappedMeshData capB = capOpenSurfaceMesh(meshB, geomB);
+                    CappedMeshData localCapA, localCapB;
+                    const CappedMeshData& capA = (cachedCapA != nullptr && cachedCapA->mesh && cachedCapA->geom)
+                                                     ? *cachedCapA
+                                                     : (localCapA = capOpenSurfaceMesh(meshA, geomA));
+                    const CappedMeshData& capB = (cachedCapB != nullptr && cachedCapB->mesh && cachedCapB->geom)
+                                                     ? *cachedCapB
+                                                     : (localCapB = capOpenSurfaceMesh(meshB, geomB));
 
                     std::vector<Landmark> capLms;
                     for (const Landmark& lm : landmarks)
@@ -818,13 +834,15 @@ namespace minimalmatching
 
                     VertexData<SurfacePoint> capMapA, capMapB;
                     runClosedSolve(*capA.mesh, *capA.geom, *capB.mesh, *capB.geom, capLms,
-                                   nullptr, nullptr, nullptr, nullptr,
+                                   prevCapExtPosA, prevCapExtPosB, prevFinePhi, exactFinePhi,
                                    capMapA, capMapB, out.finePhi,
                                    extStats, phiSymp, phiExact, usedWS);
 
                     UncapStats uA, uB;
                     out.extPosA = uncapCorrespondence(meshA, meshB, geomB, capA, capB, capMapA, &uA);
                     out.extPosB = uncapCorrespondence(meshB, meshA, geomA, capB, capA, capMapB, &uB);
+                    out.capExtPosA = std::move(capMapA);
+                    out.capExtPosB = std::move(capMapB);
                     extStats.missingA = uA.missing;
                     extStats.missingB = uB.missing;
                 }
@@ -1025,40 +1043,45 @@ namespace minimalmatching
             return res;
         }
 
-        std::vector<std::string> names;
-        std::vector<std::unique_ptr<ManifoldSurfaceMesh>> meshes;
-        std::vector<std::unique_ptr<VertexPositionGeometry>> geoms;
-        names.reserve(subjects.size());
-        meshes.reserve(subjects.size());
-        geoms.reserve(subjects.size());
+        const size_t nSub = subjects.size();
+        std::vector<std::string> names(nSub);
+        std::vector<std::unique_ptr<ManifoldSurfaceMesh>> meshes(nSub);
+        std::vector<std::unique_ptr<VertexPositionGeometry>> geoms(nSub);
 
         // What each file says about its coordinate system, and how component cleanup renumbered its vertices.
         // Landmark loading needs both (fiducial conversion, and remapping of index-based .pinned landmarks).
-        std::vector<MeshFileInfo> meshInfos;
-        std::vector<std::vector<size_t>> cleanupOldToNew;
-        meshInfos.reserve(subjects.size());
-        cleanupOldToNew.reserve(subjects.size());
+        std::vector<MeshFileInfo> meshInfos(nSub);
+        std::vector<std::vector<size_t>> cleanupOldToNew(nSub);
+        std::vector<std::string> cleanupLogs(nSub);
 
-        for (const SubjectEntry& se : subjects)
-        {
+        parallelFor(0, nSub, opts.numThreads, [&](size_t i) {
+            const SubjectEntry& se = subjects[i];
             MeshFileInfo info;
             auto [m, g] = readManifoldSurfaceMeshAuto(se.meshPath, &info);
             std::vector<size_t> oldToNew;
             if (opts.keepLargestComponent && m->nConnectedComponents() > 1)
             {
                 auto clean = keepLargestConnectedComponent(m, g);
-                if (clean.modified) oldToNew = clean.oldToNewVertex;
+                if (clean.modified) oldToNew = std::move(clean.oldToNewVertex);
                 if (opts.verbose && clean.modified)
                 {
-                    std::cout << "[CohortAtlas] Cleaned '" << se.name << "': " << clean.originalComponents
-                              << " components -> 1 (removed " << clean.removedFaces << " faces)" << std::endl;
+                    cleanupLogs[i] = "[CohortAtlas] Cleaned '" + se.name + "': " +
+                                     std::to_string(clean.originalComponents) + " components -> 1 (removed " +
+                                     std::to_string(clean.removedFaces) + " faces)";
                 }
             }
-            meshInfos.push_back(std::move(info));
-            cleanupOldToNew.push_back(std::move(oldToNew));
-            names.push_back(se.name.empty() ? std::filesystem::path(se.meshPath).stem().string() : se.name);
-            meshes.push_back(std::move(m));
-            geoms.push_back(std::move(g));
+            meshInfos[i] = std::move(info);
+            cleanupOldToNew[i] = std::move(oldToNew);
+            names[i] = se.name.empty() ? std::filesystem::path(se.meshPath).stem().string() : se.name;
+            meshes[i] = std::move(m);
+            geoms[i] = std::move(g);
+        });
+        if (opts.verbose)
+        {
+            for (const auto& msg : cleanupLogs)
+            {
+                if (!msg.empty()) std::cout << msg << std::endl;
+            }
         }
 
         // Handle optional explicit template path or index
@@ -1179,6 +1202,7 @@ namespace minimalmatching
         }
 
         // Step 0: Optional component cleanup + Topology Pre-Flight
+        // Defer shortest-loop extraction until a topology mismatch is actually detected.
         std::vector<MeshTopologyReport> reports;
         reports.reserve(N);
         for (size_t i = 0; i < N; ++i)
@@ -1187,12 +1211,17 @@ namespace minimalmatching
             {
                 keepLargestConnectedComponent(meshes[i], geoms[i]);
             }
-            reports.push_back(inspectMeshTopology(*meshes[i], *geoms[i], res.subjectNames[i], true, 6));
+            reports.push_back(inspectMeshTopology(*meshes[i], *geoms[i], res.subjectNames[i], false));
         }
 
         res.topologyCheck = validateCohortTopology(reports);
         if (!res.topologyCheck.compatible)
         {
+            for (size_t i = 0; i < N; ++i)
+            {
+                reports[i] = inspectMeshTopology(*meshes[i], *geoms[i], res.subjectNames[i], true, 6);
+            }
+            res.topologyCheck = validateCohortTopology(reports);
             res.success = false;
             res.errorMessage = res.topologyCheck.diagnosticSummary;
             return res;
@@ -1207,14 +1236,16 @@ namespace minimalmatching
         res.initialTemplateIndex = tplIdx;
 
         // Build clean copy of initial template connectivity & positions
+        // Keep exact templateFaces so any worker-local template clone has identical element ordering.
+        std::vector<std::vector<size_t>> templateFaces;
         {
             auto& srcM = *meshes[static_cast<size_t>(tplIdx)];
             auto& srcG = *geoms[static_cast<size_t>(tplIdx)];
             srcG.requireVertexPositions();
             std::vector<Vector3> tVerts(srcM.nVertices());
             for (Vertex v : srcM.vertices()) tVerts[v.getIndex()] = srcG.vertexPositions[v];
-            auto tFaces = srcM.getFaceVertexList();
-            std::tie(res.templateMesh, res.templateGeom) = makeManifoldSurfaceMeshAndGeometry(tFaces, tVerts);
+            templateFaces = srcM.getFaceVertexList();
+            std::tie(res.templateMesh, res.templateGeom) = makeManifoldSurfaceMeshAndGeometry(templateFaces, tVerts);
         }
         const size_t nVT = res.templateMesh->nVertices();
         res.templateGeom->requireMeshLengthScale();
@@ -1233,7 +1264,19 @@ namespace minimalmatching
         // Keep prior iteration correspondences, template positions, & fine Phi for exact algebraic
         // homology transfer Phi^(t) = Phi^(t-1) * Psi_{T^(t) -> T^(t-1)} in Sp(2g, Z) on iter t >= 2
         std::vector<VertexData<SurfacePoint>> prevExtA(N), prevExtB(N);
+        std::vector<VertexData<SurfacePoint>> prevCapExtA(N), prevCapExtB(N);
         std::vector<Eigen::MatrixXi> prevPhi(N);
+
+        // For open-surface cohorts (b >= 1), precompute subject hole caps ONCE across all outer iterations.
+        const bool isOpenCohort = (res.topologyCheck.expectedBoundaryLoops > 0);
+        std::vector<CappedMeshData> cachedSubjectCaps(isOpenCohort ? N : 0);
+        if (isOpenCohort)
+        {
+            parallelFor(0, N, opts.numThreads, [&](size_t i) {
+                cachedSubjectCaps[i] = capOpenSurfaceMesh(*meshes[i], *geoms[i]);
+            });
+        }
+        CappedMeshData prevTemplateCap;
         // A warm start keeps the homology class of the previous iteration, so a map that had no independent
         // confirmation then has none now. These carry that caveat forward until a full solve replaces it.
         std::vector<char> prevPhiUnconfirmed(N, 0);
@@ -1263,6 +1306,9 @@ namespace minimalmatching
                     *res.templateMesh, *res.templateGeom, prevTemplatePosV3, psiCurToPrev);
             }
 
+            // Collect subjects to register in this outer iteration (handling iter-1 self-identity upfront)
+            std::vector<size_t> regTasks;
+            regTasks.reserve(N);
             for (size_t i = 0; i < N; ++i)
             {
                 const bool isSelfOnIter1 = (iter == 1 && static_cast<int>(i) == tplIdx);
@@ -1318,78 +1364,403 @@ namespace minimalmatching
                     iterQA[i] = qa;
                     continue;
                 }
+                regTasks.push_back(i);
+            }
 
-                const std::vector<Landmark> emptyLms;
-                const std::vector<Landmark>& lms = (i < subjectLandmarks.size()) ? subjectLandmarks[i] : emptyLms;
+            // Precompute template hole cap ONCE per outer iteration for open-surface cohorts.
+            CappedMeshData curTemplateCap;
+            if (isOpenCohort)
+            {
+                curTemplateCap = capOpenSurfaceMesh(*res.templateMesh, *res.templateGeom);
+            }
 
-                const bool skipSyntheticWs =
-                    (prevIsSyntheticIdentity[i] != 0) &&
-                    (nVT > opts.denseThresholdVertices) &&
-                    (lastTemplateShiftMM > 0.5 * templateMeanEdge);
-                const VertexData<SurfacePoint>* wsA = (iter >= 2 && hasPrevMap[i] && !skipSyntheticWs) ? &prevExtA[i] : nullptr;
-                const VertexData<SurfacePoint>* wsB = (iter >= 2 && hasPrevMap[i] && !skipSyntheticWs) ? &prevExtB[i] : nullptr;
-                const Eigen::MatrixXi* wsPhi = (iter >= 2 && hasPrevMap[i] && !skipSyntheticWs && prevPhi[i].size() > 0) ? &prevPhi[i] : nullptr;
-
-                Eigen::MatrixXi exactComposedPhi;
-                const Eigen::MatrixXi* wsExactPhi = nullptr;
-                if (iter >= 2 && hasPsiCurToPrev && wsPhi != nullptr &&
-                    wsPhi->cols() == psiCurToPrev.rows())
+            // Determine subject-level worker count (bounded by cores & memory budget for auto mode)
+            const size_t totalThreads = resolveNumThreads(opts.numThreads);
+            size_t nWorkers = 1;
+            if (opts.numThreads != 1 && regTasks.size() > 1)
+            {
+                if (opts.subjectWorkers > 0)
                 {
-                    Eigen::Matrix<int64_t, Eigen::Dynamic, Eigen::Dynamic> p64 =
-                        wsPhi->cast<int64_t>() * psiCurToPrev.cast<int64_t>();
-                    exactComposedPhi = p64.cast<int>();
-                    wsExactPhi = &exactComposedPhi;
+                    nWorkers = std::min(regTasks.size(), static_cast<size_t>(opts.subjectWorkers));
                 }
-
-                PairRegistrationOutput reg = registerTemplateToSubject(
-                    *res.templateMesh, *res.templateGeom,
-                    *meshes[i], *geoms[i],
-                    res.subjectNames[i], iter, lms, opts, wsA, wsB, wsPhi, wsExactPhi);
-
-                if (reg.qa.usedWarmStart && prevPhiUnconfirmed[i] && !reg.qa.phiRepaired)
+                else
                 {
-                    reg.qa.phiRepaired = true;
-                    reg.qa.phiRepairedCols = prevPhiUnconfirmedCols[i];
+                    const int gExp = res.topologyCheck.expectedGenus;
+                    const double estWorkerMB =
+                        (nVT > opts.denseThresholdVertices)
+                            ? 1250.0
+                            : ((gExp >= 1)
+                                   ? (120.0 + (static_cast<double>(nVT) * static_cast<double>(nVT) * 240.0) / (1024.0 * 1024.0))
+                                   : (60.0 + (static_cast<double>(nVT) * static_cast<double>(nVT) * 80.0) / (1024.0 * 1024.0)));
+                    const size_t maxByMem = std::max<size_t>(
+                        1, static_cast<size_t>(std::floor(opts.maxWorkerMemoryMB / std::max(1.0, estWorkerMB))));
+                    nWorkers = std::min<size_t>({regTasks.size(), totalThreads, maxByMem, 8});
                 }
-                prevPhiUnconfirmed[i] = reg.qa.phiRepaired ? 1 : 0;
-                prevPhiUnconfirmedCols[i] = reg.qa.phiRepairedCols;
-                iterQA[i] = reg.qa;
-                if (!reg.qa.succeeded)
-                {
-                    res.success = false;
-                    res.errorMessage = "Registration failed on outer iter " + std::to_string(iter) +
-                                       " for subject '" + res.subjectNames[i] + "': " + reg.qa.errorMessage;
-                    res.allIterQA.push_back(std::move(iterQA));
-                    return res;
-                }
+            }
 
-                // Resample subject S_i onto templateMesh connectivity
-                geoms[i]->requireVertexPositions();
-                Eigen::MatrixXd Xi(static_cast<Eigen::Index>(nVT), 3);
+            auto remapSP = [](const SurfacePoint& sp, ManifoldSurfaceMesh& dstMesh) -> SurfacePoint {
+                if (sp == SurfacePoint()) return SurfacePoint();
+                if (sp.type == SurfacePointType::Vertex) return SurfacePoint(dstMesh.vertex(sp.vertex.getIndex()));
+                if (sp.type == SurfacePointType::Edge) return SurfacePoint(dstMesh.edge(sp.edge.getIndex()), sp.tEdge);
+                if (sp.type == SurfacePointType::Face) return SurfacePoint(dstMesh.face(sp.face.getIndex()), sp.faceCoords);
+                return SurfacePoint();
+            };
+
+            if (nWorkers <= 1)
+            {
+                // Sequential path (zero template cloning overhead)
+                for (size_t i : regTasks)
+                {
+                    const std::vector<Landmark> emptyLms;
+                    const std::vector<Landmark>& lms = (i < subjectLandmarks.size()) ? subjectLandmarks[i] : emptyLms;
+
+                    const bool skipSyntheticWs =
+                        (prevIsSyntheticIdentity[i] != 0) &&
+                        (nVT > opts.denseThresholdVertices) &&
+                        (lastTemplateShiftMM > 0.5 * templateMeanEdge);
+                    const VertexData<SurfacePoint>* wsA = (iter >= 2 && hasPrevMap[i] && !skipSyntheticWs) ? &prevExtA[i] : nullptr;
+                    const VertexData<SurfacePoint>* wsB = (iter >= 2 && hasPrevMap[i] && !skipSyntheticWs) ? &prevExtB[i] : nullptr;
+                    const Eigen::MatrixXi* wsPhi = (iter >= 2 && hasPrevMap[i] && !skipSyntheticWs && prevPhi[i].size() > 0) ? &prevPhi[i] : nullptr;
+
+                    // For open surfaces on iter >= 2, remap previous capped correspondence onto curTemplateCap
+                    VertexData<SurfacePoint> remappedCapA, remappedCapB;
+                    const VertexData<SurfacePoint>* wsCapA = nullptr;
+                    const VertexData<SurfacePoint>* wsCapB = nullptr;
+                    if (isOpenCohort && iter >= 2 && hasPrevMap[i] && !skipSyntheticWs &&
+                        curTemplateCap.mesh && prevTemplateCap.mesh &&
+                        prevCapExtA[i].size() == curTemplateCap.mesh->nVertices() &&
+                        prevCapExtB[i].size() == cachedSubjectCaps[i].mesh->nVertices())
+                    {
+                        remappedCapA = VertexData<SurfacePoint>(*curTemplateCap.mesh);
+                        for (size_t v = 0; v < curTemplateCap.mesh->nVertices(); ++v)
+                        {
+                            remappedCapA[curTemplateCap.mesh->vertex(v)] = prevCapExtA[i][prevTemplateCap.mesh->vertex(v)];
+                        }
+                        remappedCapB = VertexData<SurfacePoint>(*cachedSubjectCaps[i].mesh);
+                        for (Vertex vB : cachedSubjectCaps[i].mesh->vertices())
+                        {
+                            remappedCapB[vB] = remapSP(prevCapExtB[i][vB], *curTemplateCap.mesh);
+                        }
+                        wsCapA = &remappedCapA;
+                        wsCapB = &remappedCapB;
+                    }
+
+                    Eigen::MatrixXi exactComposedPhi;
+                    const Eigen::MatrixXi* wsExactPhi = nullptr;
+                    if (iter >= 2 && hasPsiCurToPrev && wsPhi != nullptr &&
+                        wsPhi->cols() == psiCurToPrev.rows())
+                    {
+                        Eigen::Matrix<int64_t, Eigen::Dynamic, Eigen::Dynamic> p64 =
+                            wsPhi->cast<int64_t>() * psiCurToPrev.cast<int64_t>();
+                        exactComposedPhi = p64.cast<int>();
+                        wsExactPhi = &exactComposedPhi;
+                    }
+
+                    const CappedMeshData* capAPtr = isOpenCohort ? &curTemplateCap : nullptr;
+                    const CappedMeshData* capBPtr = isOpenCohort ? &cachedSubjectCaps[i] : nullptr;
+                    PairRegistrationOutput reg = registerTemplateToSubject(
+                        *res.templateMesh, *res.templateGeom,
+                        *meshes[i], *geoms[i],
+                        res.subjectNames[i], iter, lms, opts, wsA, wsB, wsPhi, wsExactPhi,
+                        capAPtr, capBPtr, wsCapA, wsCapB);
+
+                    if (reg.qa.usedWarmStart && prevPhiUnconfirmed[i] && !reg.qa.phiRepaired)
+                    {
+                        reg.qa.phiRepaired = true;
+                        reg.qa.phiRepairedCols = prevPhiUnconfirmedCols[i];
+                    }
+                    prevPhiUnconfirmed[i] = reg.qa.phiRepaired ? 1 : 0;
+                    prevPhiUnconfirmedCols[i] = reg.qa.phiRepairedCols;
+                    iterQA[i] = reg.qa;
+                    if (!reg.qa.succeeded)
+                    {
+                        res.success = false;
+                        res.errorMessage = "Registration failed on outer iter " + std::to_string(iter) +
+                                           " for subject '" + res.subjectNames[i] + "': " + reg.qa.errorMessage;
+                        res.allIterQA.push_back(std::move(iterQA));
+                        return res;
+                    }
+
+                    geoms[i]->requireVertexPositions();
+                    Eigen::MatrixXd Xi(static_cast<Eigen::Index>(nVT), 3);
+                    for (Vertex v : res.templateMesh->vertices())
+                    {
+                        const Vector3 p = reg.extPosA[v].interpolate(geoms[i]->vertexPositions);
+                        const Eigen::Index vi = static_cast<Eigen::Index>(v.getIndex());
+                        Xi(vi, 0) = p.x;
+                        Xi(vi, 1) = p.y;
+                        Xi(vi, 2) = p.z;
+                    }
+                    resampledRaw[i] = std::move(Xi);
+                    prevExtA[i] = std::move(reg.extPosA);
+                    prevExtB[i] = std::move(reg.extPosB);
+                    if (isOpenCohort)
+                    {
+                        prevCapExtA[i] = std::move(reg.capExtPosA);
+                        prevCapExtB[i] = std::move(reg.capExtPosB);
+                    }
+                    prevPhi[i] = std::move(reg.finePhi);
+                    hasPrevMap[i] = 1;
+                    prevIsSyntheticIdentity[i] = 0;
+
+                    if (opts.verbose)
+                    {
+                        std::cout << "  [Iter " << iter << "] " << res.subjectNames[i]
+                                  << (reg.qa.usedWarmStart ? " (warm-banded)" : " (full)")
+                                  << ": slices=" << reg.qa.slicesUniqueA << "/" << reg.qa.slicesTotalA
+                                  << ", invF=" << reg.qa.invertedFacesA << "/" << reg.qa.totalFacesA
+                                  << ", symDir=" << std::fixed << std::setprecision(3) << reg.qa.symDirichletA
+                                  << ", Phi=" << (reg.qa.phiExact ? "EXACT" : "DIFF")
+                                  << ", t=" << std::setprecision(0) << reg.qa.runtimeMs << "ms" << std::endl;
+                    }
+                }
+            }
+            else
+            {
+                // Parallel subject registration: each worker owns an independent clone of
+                // (templateMesh, templateGeom) so geometry-central caches never race.
+                std::vector<Vector3> curTemplateVerts(nVT);
                 for (Vertex v : res.templateMesh->vertices())
                 {
-                    const Vector3 p = reg.extPosA[v].interpolate(geoms[i]->vertexPositions);
-                    const Eigen::Index vi = static_cast<Eigen::Index>(v.getIndex());
-                    Xi(vi, 0) = p.x;
-                    Xi(vi, 1) = p.y;
-                    Xi(vi, 2) = p.z;
+                    curTemplateVerts[v.getIndex()] = res.templateGeom->vertexPositions[v];
                 }
-                resampledRaw[i] = std::move(Xi);
-                prevExtA[i] = std::move(reg.extPosA);
-                prevExtB[i] = std::move(reg.extPosB);
-                prevPhi[i] = std::move(reg.finePhi);
-                hasPrevMap[i] = 1;
-                prevIsSyntheticIdentity[i] = 0;
 
-                if (opts.verbose)
+                CohortAtlasOptions workerOpts = opts;
+                workerOpts.numThreads = std::max(1, static_cast<int>(totalThreads / nWorkers));
+
+                struct WorkerRegResult
                 {
-                    std::cout << "  [Iter " << iter << "] " << res.subjectNames[i]
-                              << (reg.qa.usedWarmStart ? " (warm-banded)" : " (full)")
-                              << ": slices=" << reg.qa.slicesUniqueA << "/" << reg.qa.slicesTotalA
-                              << ", invF=" << reg.qa.invertedFacesA << "/" << reg.qa.totalFacesA
-                              << ", symDir=" << std::fixed << std::setprecision(3) << reg.qa.symDirichletA
-                              << ", Phi=" << (reg.qa.phiExact ? "EXACT" : "DIFF")
-                              << ", t=" << std::setprecision(0) << reg.qa.runtimeMs << "ms" << std::endl;
+                    bool populated = false;
+                    std::vector<SurfacePoint> rawExtA;    // indexed by template vertex id -> on meshes[i]
+                    VertexData<SurfacePoint> extPosB;     // attached to meshes[i] -> remapped to res.templateMesh
+                    std::vector<SurfacePoint> rawCapExtA; // open surfaces: indexed by cap template vertex id -> on cachedSubjectCaps[i]
+                    VertexData<SurfacePoint> capExtPosB;  // open surfaces: attached to cachedSubjectCaps[i] -> remapped to curTemplateCap
+                    Eigen::MatrixXi finePhi;
+                    SubjectRegistrationQA qa;
+                };
+                std::vector<WorkerRegResult> workerRes(N);
+                std::atomic<size_t> nextTask{0};
+                std::atomic<bool> anyFailed{false};
+                std::mutex workerExcMutex;
+                std::exception_ptr workerExc = nullptr;
+
+                std::vector<std::thread> workers;
+                workers.reserve(nWorkers);
+                for (size_t w = 0; w < nWorkers; ++w)
+                {
+                    workers.emplace_back([&]() {
+                        try
+                        {
+                            auto [wTplMesh, wTplGeom] = makeManifoldSurfaceMeshAndGeometry(templateFaces, curTemplateVerts);
+                            CappedMeshData wTplCap;
+                            if (isOpenCohort)
+                            {
+                                wTplCap = capOpenSurfaceMesh(*wTplMesh, *wTplGeom);
+                            }
+                            while (!anyFailed.load(std::memory_order_relaxed))
+                            {
+                                const size_t tIdx = nextTask.fetch_add(1, std::memory_order_relaxed);
+                                if (tIdx >= regTasks.size()) break;
+                                const size_t i = regTasks[tIdx];
+
+                                const std::vector<Landmark> emptyLms;
+                                const std::vector<Landmark>& srcLms = (i < subjectLandmarks.size()) ? subjectLandmarks[i] : emptyLms;
+                                std::vector<Landmark> wLms;
+                                wLms.reserve(srcLms.size());
+                                for (const Landmark& lm : srcLms)
+                                {
+                                    Landmark r;
+                                    r.weight = lm.weight;
+                                    r.pt_B = lm.pt_B;
+                                    r.pt_A.reserve(lm.pt_A.size());
+                                    for (const SurfacePoint& sp : lm.pt_A) r.pt_A.push_back(remapSP(sp, *wTplMesh));
+                                    wLms.push_back(std::move(r));
+                                }
+
+                                const bool skipSyntheticWs =
+                                    (prevIsSyntheticIdentity[i] != 0) &&
+                                    (nVT > opts.denseThresholdVertices) &&
+                                    (lastTemplateShiftMM > 0.5 * templateMeanEdge);
+                                const bool useWs = (iter >= 2 && hasPrevMap[i] && !skipSyntheticWs);
+
+                                VertexData<SurfacePoint> wPrevA, wPrevB;
+                                const VertexData<SurfacePoint>* wsA = nullptr;
+                                const VertexData<SurfacePoint>* wsB = nullptr;
+                                const Eigen::MatrixXi* wsPhi = nullptr;
+                                if (useWs)
+                                {
+                                    wPrevA = VertexData<SurfacePoint>(*wTplMesh);
+                                    for (size_t v = 0; v < nVT; ++v)
+                                    {
+                                        wPrevA[wTplMesh->vertex(v)] = prevExtA[i][res.templateMesh->vertex(v)];
+                                    }
+                                    wPrevB = VertexData<SurfacePoint>(*meshes[i]);
+                                    for (Vertex vB : meshes[i]->vertices())
+                                    {
+                                        wPrevB[vB] = remapSP(prevExtB[i][vB], *wTplMesh);
+                                    }
+                                    wsA = &wPrevA;
+                                    wsB = &wPrevB;
+                                    if (prevPhi[i].size() > 0) wsPhi = &prevPhi[i];
+                                }
+
+                                // For open surfaces on iter >= 2, remap previous capped correspondence onto wTplCap
+                                VertexData<SurfacePoint> wPrevCapA, wPrevCapB;
+                                const VertexData<SurfacePoint>* wsCapA = nullptr;
+                                const VertexData<SurfacePoint>* wsCapB = nullptr;
+                                if (isOpenCohort && useWs &&
+                                    wTplCap.mesh && prevTemplateCap.mesh &&
+                                    prevCapExtA[i].size() == wTplCap.mesh->nVertices() &&
+                                    prevCapExtB[i].size() == cachedSubjectCaps[i].mesh->nVertices())
+                                {
+                                    wPrevCapA = VertexData<SurfacePoint>(*wTplCap.mesh);
+                                    for (size_t v = 0; v < wTplCap.mesh->nVertices(); ++v)
+                                    {
+                                        wPrevCapA[wTplCap.mesh->vertex(v)] = prevCapExtA[i][prevTemplateCap.mesh->vertex(v)];
+                                    }
+                                    wPrevCapB = VertexData<SurfacePoint>(*cachedSubjectCaps[i].mesh);
+                                    for (Vertex vB : cachedSubjectCaps[i].mesh->vertices())
+                                    {
+                                        wPrevCapB[vB] = remapSP(prevCapExtB[i][vB], *wTplCap.mesh);
+                                    }
+                                    wsCapA = &wPrevCapA;
+                                    wsCapB = &wPrevCapB;
+                                }
+
+                                Eigen::MatrixXi exactComposedPhi;
+                                const Eigen::MatrixXi* wsExactPhi = nullptr;
+                                if (iter >= 2 && hasPsiCurToPrev && wsPhi != nullptr &&
+                                    wsPhi->cols() == psiCurToPrev.rows())
+                                {
+                                    Eigen::Matrix<int64_t, Eigen::Dynamic, Eigen::Dynamic> p64 =
+                                        wsPhi->cast<int64_t>() * psiCurToPrev.cast<int64_t>();
+                                    exactComposedPhi = p64.cast<int>();
+                                    wsExactPhi = &exactComposedPhi;
+                                }
+
+                                const CappedMeshData* capAPtr = isOpenCohort ? &wTplCap : nullptr;
+                                const CappedMeshData* capBPtr = isOpenCohort ? &cachedSubjectCaps[i] : nullptr;
+                                PairRegistrationOutput reg = registerTemplateToSubject(
+                                    *wTplMesh, *wTplGeom,
+                                    *meshes[i], *geoms[i],
+                                    res.subjectNames[i], iter, wLms, workerOpts, wsA, wsB, wsPhi, wsExactPhi,
+                                    capAPtr, capBPtr, wsCapA, wsCapB);
+
+                                WorkerRegResult& wr = workerRes[i];
+                                wr.populated = true;
+                                wr.qa = std::move(reg.qa);
+                                if (!wr.qa.succeeded)
+                                {
+                                    anyFailed.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+
+                                geoms[i]->requireVertexPositions();
+                                Eigen::MatrixXd Xi(static_cast<Eigen::Index>(nVT), 3);
+                                wr.rawExtA.resize(nVT);
+                                for (Vertex v : wTplMesh->vertices())
+                                {
+                                    const size_t vi = v.getIndex();
+                                    const SurfacePoint sp = reg.extPosA[v];
+                                    wr.rawExtA[vi] = sp;
+                                    const Vector3 p = sp.interpolate(geoms[i]->vertexPositions);
+                                    Xi(static_cast<Eigen::Index>(vi), 0) = p.x;
+                                    Xi(static_cast<Eigen::Index>(vi), 1) = p.y;
+                                    Xi(static_cast<Eigen::Index>(vi), 2) = p.z;
+                                }
+                                resampledRaw[i] = std::move(Xi);
+
+                                // Remap extPosB SurfacePoints from wTplMesh back onto res.templateMesh
+                                wr.extPosB = VertexData<SurfacePoint>(*meshes[i]);
+                                for (Vertex vB : meshes[i]->vertices())
+                                {
+                                    wr.extPosB[vB] = remapSP(reg.extPosB[vB], *res.templateMesh);
+                                }
+
+                                // For open surfaces, save capped correspondence remapped onto curTemplateCap
+                                if (isOpenCohort && wTplCap.mesh && curTemplateCap.mesh &&
+                                    reg.capExtPosA.size() == wTplCap.mesh->nVertices() &&
+                                    reg.capExtPosB.size() == cachedSubjectCaps[i].mesh->nVertices())
+                                {
+                                    const size_t nCapV = wTplCap.mesh->nVertices();
+                                    wr.rawCapExtA.resize(nCapV);
+                                    for (size_t v = 0; v < nCapV; ++v)
+                                    {
+                                        wr.rawCapExtA[v] = reg.capExtPosA[wTplCap.mesh->vertex(v)];
+                                    }
+                                    wr.capExtPosB = VertexData<SurfacePoint>(*cachedSubjectCaps[i].mesh);
+                                    for (Vertex vB : cachedSubjectCaps[i].mesh->vertices())
+                                    {
+                                        wr.capExtPosB[vB] = remapSP(reg.capExtPosB[vB], *curTemplateCap.mesh);
+                                    }
+                                }
+
+                                wr.finePhi = std::move(reg.finePhi);
+                            }
+                        }
+                        catch (...)
+                        {
+                            std::lock_guard<std::mutex> lk(workerExcMutex);
+                            if (!workerExc) workerExc = std::current_exception();
+                            anyFailed.store(true, std::memory_order_relaxed);
+                        }
+                    });
+                }
+                for (std::thread& th : workers) th.join();
+                if (workerExc) std::rethrow_exception(workerExc);
+
+                // Commit worker outputs on main thread in deterministic subject order
+                for (size_t i : regTasks)
+                {
+                    WorkerRegResult& wr = workerRes[i];
+                    if (!wr.populated) continue;
+                    if (wr.qa.usedWarmStart && prevPhiUnconfirmed[i] && !wr.qa.phiRepaired)
+                    {
+                        wr.qa.phiRepaired = true;
+                        wr.qa.phiRepairedCols = prevPhiUnconfirmedCols[i];
+                    }
+                    prevPhiUnconfirmed[i] = wr.qa.phiRepaired ? 1 : 0;
+                    prevPhiUnconfirmedCols[i] = wr.qa.phiRepairedCols;
+                    iterQA[i] = wr.qa;
+                    if (!wr.qa.succeeded)
+                    {
+                        res.success = false;
+                        res.errorMessage = "Registration failed on outer iter " + std::to_string(iter) +
+                                           " for subject '" + res.subjectNames[i] + "': " + wr.qa.errorMessage;
+                        res.allIterQA.push_back(std::move(iterQA));
+                        return res;
+                    }
+
+                    prevExtA[i] = VertexData<SurfacePoint>(*res.templateMesh);
+                    for (size_t v = 0; v < nVT; ++v)
+                    {
+                        prevExtA[i][res.templateMesh->vertex(v)] = wr.rawExtA[v];
+                    }
+                    prevExtB[i] = std::move(wr.extPosB);
+                    if (isOpenCohort && curTemplateCap.mesh &&
+                        wr.rawCapExtA.size() == curTemplateCap.mesh->nVertices())
+                    {
+                        prevCapExtA[i] = VertexData<SurfacePoint>(*curTemplateCap.mesh);
+                        for (size_t v = 0; v < curTemplateCap.mesh->nVertices(); ++v)
+                        {
+                            prevCapExtA[i][curTemplateCap.mesh->vertex(v)] = wr.rawCapExtA[v];
+                        }
+                        prevCapExtB[i] = std::move(wr.capExtPosB);
+                    }
+                    prevPhi[i] = std::move(wr.finePhi);
+                    hasPrevMap[i] = 1;
+                    prevIsSyntheticIdentity[i] = 0;
+
+                    if (opts.verbose)
+                    {
+                        std::cout << "  [Iter " << iter << "] " << res.subjectNames[i]
+                                  << (wr.qa.usedWarmStart ? " (warm-banded)" : " (full)")
+                                  << ": slices=" << wr.qa.slicesUniqueA << "/" << wr.qa.slicesTotalA
+                                  << ", invF=" << wr.qa.invertedFacesA << "/" << wr.qa.totalFacesA
+                                  << ", symDir=" << std::fixed << std::setprecision(3) << wr.qa.symDirichletA
+                                  << ", Phi=" << (wr.qa.phiExact ? "EXACT" : "DIFF")
+                                  << ", t=" << std::setprecision(0) << wr.qa.runtimeMs << "ms" << std::endl;
+                    }
                 }
             }
 
@@ -1432,7 +1803,13 @@ namespace minimalmatching
                           << std::setprecision(0) << iterMs << "ms" << std::endl;
             }
 
-            if (iter >= 2 && shiftMM < opts.earlyStopShiftInEdges * templateMeanEdge)
+            if (isOpenCohort)
+            {
+                prevTemplateCap = std::move(curTemplateCap);
+            }
+
+            const int minOuterForEarlyStop = opts.allowEarlyStopAfterIter1 ? 1 : 2;
+            if (iter >= minOuterForEarlyStop && shiftMM < opts.earlyStopShiftInEdges * templateMeanEdge)
             {
                 break;
             }
@@ -1490,78 +1867,131 @@ namespace minimalmatching
                                 true, false, "implicit-minimal-surfaces Fréchet mean atlas template", &pd);
         }
 
-        // 2. Export subjects/<name>_resampled.vtk with displacement_mm scalar + displacement_vec vector
-        for (size_t i = 0; i < atlas.resampledAlignedShapes.size(); ++i)
+        // Precompute shared binary VTK topology buffer once (read-only across parallel writers,
+        // avoiding repeated SurfaceMesh callback registrations and polygon serialization).
+        const size_t nFT = tMesh.nFaces();
+        auto vInd = tMesh.getVertexIndices();
+        std::vector<size_t> orderedVertIdx;
+        orderedVertIdx.reserve(nVT);
+        for (Vertex v : tMesh.vertices()) orderedVertIdx.push_back(vInd[v]);
+        size_t totalPolyInts = 0;
+        for (Face f : tMesh.faces()) totalPolyInts += 1 + f.degree();
+        std::vector<int32_t> sharedPolyBuf;
+        sharedPolyBuf.reserve(totalPolyInts);
+        for (Face f : tMesh.faces())
         {
-            const Eigen::MatrixXd& Xi = atlas.resampledAlignedShapes[i];
-            VertexData<Vector3> posI = matrixToPositions(tMesh, Xi);
-            VertexPositionGeometry geomI(tMesh, posI);
-
-            VTKPointData pd;
-            VTKScalarField dispMag;
-            dispMag.name = "displacement_mm";
-            dispMag.values.resize(nVT);
-            VTKVectorField dispVec;
-            dispVec.name = "displacement_vec";
-            dispVec.values.resize(nVT);
-            for (size_t v = 0; v < nVT; ++v)
+            sharedPolyBuf.push_back(minimalmatching::detail::toBigEndian(static_cast<int32_t>(f.degree())));
+            for (Vertex v : f.adjacentVertices())
             {
-                const Eigen::RowVector3d d = Xi.row(static_cast<Eigen::Index>(v)) -
-                                             atlas.shapeModel.meanShape.row(static_cast<Eigen::Index>(v));
-                dispMag.values[v] = d.norm();
-                dispVec.values[v] = Vector3{d(0), d(1), d(2)};
+                sharedPolyBuf.push_back(minimalmatching::detail::toBigEndian(static_cast<int32_t>(vInd[v])));
             }
-            pd.scalars.push_back(std::move(dispMag));
-            pd.vectors.push_back(std::move(dispVec));
+        }
 
+        auto writeBinaryVtkFromMatrix = [&](const Eigen::MatrixXd& posV3,
+                                            const std::string& filename,
+                                            const std::string& headerComment,
+                                            const std::string& scalarName,
+                                            const std::string& vectorName) {
+            std::ofstream out(filename, std::ios::binary | std::ios::trunc);
+            if (!out)
+            {
+                throw std::runtime_error("exportCohortAtlasBundle: failed to open output file: " + filename);
+            }
+            out << "# vtk DataFile Version 4.2\n";
+            out << headerComment << "\n";
+            out << "BINARY\n";
+            out << "DATASET POLYDATA\n";
+            out << "POINTS " << nVT << " float\n";
+
+            std::vector<float> ptBuf(3 * nVT);
+            std::vector<float> scalBuf(nVT);
+            std::vector<float> vecBuf(3 * nVT);
+            for (size_t i = 0; i < nVT; ++i)
+            {
+                const Eigen::Index vi = static_cast<Eigen::Index>(orderedVertIdx[i]);
+                const double px = posV3(vi, 0), py = posV3(vi, 1), pz = posV3(vi, 2);
+                ptBuf[3 * i + 0] = minimalmatching::detail::toBigEndian(static_cast<float>(px));
+                ptBuf[3 * i + 1] = minimalmatching::detail::toBigEndian(static_cast<float>(py));
+                ptBuf[3 * i + 2] = minimalmatching::detail::toBigEndian(static_cast<float>(pz));
+
+                const double dx = px - atlas.shapeModel.meanShape(vi, 0);
+                const double dy = py - atlas.shapeModel.meanShape(vi, 1);
+                const double dz = pz - atlas.shapeModel.meanShape(vi, 2);
+                scalBuf[i] = minimalmatching::detail::toBigEndian(static_cast<float>(std::sqrt(dx * dx + dy * dy + dz * dz)));
+                vecBuf[3 * i + 0] = minimalmatching::detail::toBigEndian(static_cast<float>(dx));
+                vecBuf[3 * i + 1] = minimalmatching::detail::toBigEndian(static_cast<float>(dy));
+                vecBuf[3 * i + 2] = minimalmatching::detail::toBigEndian(static_cast<float>(dz));
+            }
+            out.write(reinterpret_cast<const char*>(ptBuf.data()),
+                      static_cast<std::streamsize>(ptBuf.size() * sizeof(float)));
+            out << "\nPOLYGONS " << nFT << " " << totalPolyInts << "\n";
+            out.write(reinterpret_cast<const char*>(sharedPolyBuf.data()),
+                      static_cast<std::streamsize>(sharedPolyBuf.size() * sizeof(int32_t)));
+            out << "\nPOINT_DATA " << nVT << "\n";
+            out << "SCALARS " << scalarName << " float 1\nLOOKUP_TABLE default\n";
+            out.write(reinterpret_cast<const char*>(scalBuf.data()),
+                      static_cast<std::streamsize>(scalBuf.size() * sizeof(float)));
+            out << "\nVECTORS " << vectorName << " float\n";
+            out.write(reinterpret_cast<const char*>(vecBuf.data()),
+                      static_cast<std::streamsize>(vecBuf.size() * sizeof(float)));
+            out << "\n";
+            if (!out)
+            {
+                throw std::runtime_error("exportCohortAtlasBundle: write error on " + filename);
+            }
+        };
+
+        // 2. Export subjects/<name>_resampled.vtk in parallel with displacement_mm + displacement_vec
+        const size_t nAligned = atlas.resampledAlignedShapes.size();
+        std::vector<std::string> subjFnames(nAligned);
+        for (size_t i = 0; i < nAligned; ++i)
+        {
             const std::string fname = sanitizeFilenameStem(atlas.subjectNames[i]) + "_resampled.vtk";
             if (!writtenSubjectFiles.insert(fname).second)
             {
                 throw std::runtime_error("exportCohortAtlasBundle: two subjects map to the same output file '" + fname +
                                          "'; give the subjects distinct names.");
             }
-            writeVTKSurfaceMesh(tMesh, geomI, (subjDir / fname).string(), true, false,
-                                "implicit-minimal-surfaces GPA-aligned resampled subject", &pd);
+            subjFnames[i] = fname;
         }
+        parallelFor(0, nAligned, opts.numThreads, [&](size_t i) {
+            writeBinaryVtkFromMatrix(
+                atlas.resampledAlignedShapes[i],
+                (subjDir / subjFnames[i]).string(),
+                "implicit-minimal-surfaces GPA-aligned resampled subject",
+                "displacement_mm",
+                "displacement_vec");
+        });
 
-        // 3. Export pca_modes/mode_XX_minus2sd.vtk & mode_XX_plus2sd.vtk
+        // 3. Export pca_modes/mode_XX_minus2sd.vtk & mode_XX_plus2sd.vtk in parallel
         const int nExportModes = std::min(opts.exportPcaModes, atlas.shapeModel.nModes);
         const double sig = opts.pcaExportSigma;
+        struct ModeExportTask { int k; int sign; std::string fname; };
+        std::vector<ModeExportTask> modeTasks;
+        modeTasks.reserve(static_cast<size_t>(std::max(0, nExportModes)) * 2);
         for (int k = 0; k < nExportModes; ++k)
         {
             for (int sign : {-1, 1})
             {
-                Eigen::VectorXd scores = Eigen::VectorXd::Zero(atlas.shapeModel.nModes);
-                scores(k) = static_cast<double>(sign) * sig;
-                Eigen::MatrixXd Xm = reconstructShapeFromScores(atlas.shapeModel, scores, true);
-                VertexData<Vector3> posM = matrixToPositions(tMesh, Xm);
-                VertexPositionGeometry geomM(tMesh, posM);
-
-                VTKPointData pd;
-                VTKScalarField dm;
-                dm.name = "mode_displacement_mm";
-                dm.values.resize(nVT);
-                VTKVectorField dv;
-                dv.name = "mode_displacement_vec";
-                dv.values.resize(nVT);
-                for (size_t v = 0; v < nVT; ++v)
-                {
-                    const Eigen::RowVector3d d = Xm.row(static_cast<Eigen::Index>(v)) -
-                                                 atlas.shapeModel.meanShape.row(static_cast<Eigen::Index>(v));
-                    dm.values[v] = d.norm();
-                    dv.values[v] = Vector3{d(0), d(1), d(2)};
-                }
-                pd.scalars.push_back(std::move(dm));
-                pd.vectors.push_back(std::move(dv));
-
                 std::ostringstream fn;
                 fn << "mode_" << std::setw(2) << std::setfill('0') << (k + 1)
                    << (sign < 0 ? "_minus" : "_plus") << static_cast<int>(std::llround(sig)) << "sd.vtk";
                 writtenModeFiles.insert(fn.str());
-                writeVTKSurfaceMesh(tMesh, geomM, (modesDir / fn.str()).string(), true, false,
-                                    "implicit-minimal-surfaces PCA shape mode", &pd);
+                modeTasks.push_back(ModeExportTask{k, sign, fn.str()});
             }
         }
+        parallelFor(0, modeTasks.size(), opts.numThreads, [&](size_t tIdx) {
+            const auto& task = modeTasks[tIdx];
+            Eigen::VectorXd scores = Eigen::VectorXd::Zero(atlas.shapeModel.nModes);
+            scores(task.k) = static_cast<double>(task.sign) * sig;
+            const Eigen::MatrixXd Xm = reconstructShapeFromScores(atlas.shapeModel, scores, true);
+            writeBinaryVtkFromMatrix(
+                Xm,
+                (modesDir / task.fname).string(),
+                "implicit-minimal-surfaces PCA shape mode",
+                "mode_displacement_mm",
+                "mode_displacement_vec");
+        });
 
         // 4. Save SSM model JSON, binary basis, and PC scores CSV
         saveShapeModel(atlas.shapeModel, outputDir);
@@ -1663,12 +2093,14 @@ namespace minimalmatching
         OutOfSampleProjectionResult out;
         out.subjectName = subjectName;
 
-        // Pre-flight topology compatibility check
+        // Pre-flight topology compatibility check (defer shortest loops to mismatch only)
         auto repT = inspectMeshTopology(templateMesh, templateGeom, "atlas_template", false);
-        auto repS = inspectMeshTopology(subjectMesh, subjectGeom, subjectName, true, 6);
+        auto repS = inspectMeshTopology(subjectMesh, subjectGeom, subjectName, false);
         auto chk = validateCohortTopology({repT, repS});
         if (!chk.compatible)
         {
+            repS = inspectMeshTopology(subjectMesh, subjectGeom, subjectName, true, 6);
+            chk = validateCohortTopology({repT, repS});
             out.success = false;
             out.errorMessage = chk.diagnosticSummary;
             return out;

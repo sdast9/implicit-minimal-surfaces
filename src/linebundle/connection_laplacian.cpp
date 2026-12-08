@@ -153,42 +153,26 @@ namespace minimalmatching
     static Vector2
     s11(const double t)
     {
-      // how many entries to use?
-      static unsigned int ns11r = 0, ns11i = 0;
-
-      if (!ns11r)
-      {
-        ns11r = inits(s11r, sizeof s11r / sizeof *s11r, mach[2] / 10);
-        ns11i = inits(s11i, sizeof s11i / sizeof *s11i, mach[2] / 10);
-      }
+      // Thread-safe C++11 function-local static initialization (avoids data race
+      // and half-initialized read across concurrent subject workers).
+      static const unsigned int ns11r = inits(s11r, sizeof s11r / sizeof *s11r, mach[2] / 10);
+      static const unsigned int ns11i = inits(s11i, sizeof s11i / sizeof *s11i, mach[2] / 10);
       return Vector2(csevl(t, s11r, ns11r), csevl(t, s11i, ns11i));
     }
 
     static Vector2
     s12(const double t)
     {
-      // how many entries to use?
-      static unsigned int ns12r = 0, ns12i = 0;
-
-      if (!ns12r)
-      {
-        ns12r = inits(s12r, sizeof s12r / sizeof *s12r, mach[2] / 10);
-        ns12i = inits(s12i, sizeof s12i / sizeof *s12i, mach[2] / 10);
-      }
+      static const unsigned int ns12r = inits(s12r, sizeof s12r / sizeof *s12r, mach[2] / 10);
+      static const unsigned int ns12i = inits(s12i, sizeof s12i / sizeof *s12i, mach[2] / 10);
       return Vector2(csevl(t, s12r, ns12r), csevl(t, s12i, ns12i));
     }
 
     static Vector2
     m12(const double t)
     {
-      // how many entries to use?
-      static unsigned int nm12r = 0, nm12i = 0;
-
-      if (!nm12r)
-      {
-        nm12r = inits(m12r, sizeof m12r / sizeof *m12r, mach[2] / 10);
-        nm12i = inits(m12i, sizeof m12i / sizeof *m12i, mach[2] / 10);
-      }
+      static const unsigned int nm12r = inits(m12r, sizeof m12r / sizeof *m12r, mach[2] / 10);
+      static const unsigned int nm12i = inits(m12i, sizeof m12i / sizeof *m12i, mach[2] / 10);
       return Vector2(csevl(t, m12r, nm12r), csevl(t, m12i, nm12i));
     }
 

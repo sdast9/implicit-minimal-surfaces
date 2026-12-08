@@ -545,8 +545,25 @@ namespace minimalmatching
         decOpts.minLoopVertices = 6;
         decOpts.verbose = opts.verbose;
 
-        DecimateResult decA = decimateTopologyPreserving(meshA, geomA, decOpts);
-        DecimateResult decB = decimateTopologyPreserving(meshB, geomB, decOpts);
+        DecimateResult decA, decB;
+        if (opts.numThreads != 1)
+        {
+            std::exception_ptr excA, excB;
+            std::thread tA([&]() {
+                try { decA = decimateTopologyPreserving(meshA, geomA, decOpts); }
+                catch (...) { excA = std::current_exception(); }
+            });
+            try { decB = decimateTopologyPreserving(meshB, geomB, decOpts); }
+            catch (...) { excB = std::current_exception(); }
+            tA.join();
+            if (excA) std::rethrow_exception(excA);
+            if (excB) std::rethrow_exception(excB);
+        }
+        else
+        {
+            decA = decimateTopologyPreserving(meshA, geomA, decOpts);
+            decB = decimateTopologyPreserving(meshB, geomB, decOpts);
+        }
         const auto tDec1 = std::chrono::high_resolution_clock::now();
         result.stats.coarseDecimateMs = std::chrono::duration<double, std::milli>(tDec1 - tDec0).count();
         result.stats.coarseVA = decA.mesh->nVertices();

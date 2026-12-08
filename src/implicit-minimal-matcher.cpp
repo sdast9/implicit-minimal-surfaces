@@ -3422,6 +3422,9 @@ static int runMain(int argc, char** argv)
     args::Flag formSpaceFlag(group, "form-space", "Use Form Space (rigid-only GPA, preserving physical mm size).", {"form-space"});
     args::ValueFlag<std::string> templateFlag(group, "path_or_idx", "Initial template path, name, or index for --atlas.", {"template"});
     args::ValueFlag<int> pcaModesFlag(group, "K", "Number of PCA modes to export as +/-2sd .vtk (default: 5).", {"pca-modes"});
+    args::Flag noLooFlag(group, "no-loo", "Skip Leave-One-Out generalization QA during SSM build.", {"no-loo"});
+    args::ValueFlag<int> atlasWorkersFlag(group, "W", "Concurrent subject registration workers for --atlas (0 = auto, 1 = sequential).", {"atlas-workers"});
+    args::Flag earlyStopIter1Flag(group, "early-stop-iter1", "Allow --atlas to stop after outer iter 1 if template shift is already below threshold.", {"early-stop-iter1"});
     args::ValueFlag<std::string> projectSubjectFlag(group, "mesh_path", "Out-of-sample subject mesh to project onto saved atlas.", {"project-subject"});
     args::ValueFlag<std::string> atlasModelFlag(group, "atlas_dir", "Saved atlas directory containing atlas_template.vtk & ssm_modes.bin.", {"atlas-model"});
 
@@ -3673,7 +3676,10 @@ static int runMain(int argc, char** argv)
         aOpts.targetCoarseVertices = COARSE_TARGET_VERTS;
         aOpts.bandRings = BAND_RINGS;
         aOpts.exportPcaModes = ATLAS_PCA_EXPORT_MODES;
+        aOpts.computeLOO = !noLooFlag;
         aOpts.numThreads = CLI_NUM_THREADS;
+        if (atlasWorkersFlag) aOpts.subjectWorkers = std::max(0, args::get(atlasWorkersFlag));
+        if (earlyStopIter1Flag) aOpts.allowEarlyStopAfterIter1 = true;
         aOpts.verbose = VERBOSE;
         if (!EPS_SCHEDULE.empty()) aOpts.epsSchedule = EPS_SCHEDULE;
         else if (EPS_OVERRIDDEN) aOpts.epsSchedule = {static_cast<double>(EPSCOEF)};

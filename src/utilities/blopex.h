@@ -402,6 +402,24 @@ static void blopexMultiVecMatDiagComplex(void* x_,
     }
 }
 
+static void blopexSetRandomMultiVector(void* x_, BlopexInt seed)
+{
+    auto* x = static_cast<mv_TempMultiVector*>(x_);
+    if (x == nullptr) return;
+    // Stateless deterministic LCG per call: avoids temp_multivector.c's file-scope
+    // `static unsigned long next` data race when multiple subject workers run concurrently.
+    unsigned long state = static_cast<unsigned long>(static_cast<unsigned int>(seed));
+    for (BlopexInt i = 0; i < x->numVectors; ++i)
+    {
+        if (x->mask == nullptr || x->mask[i])
+        {
+            state = state * 1103515245UL + 12345UL;
+            const BlopexInt vecSeed = static_cast<BlopexInt>((static_cast<unsigned int>(state / 65536UL)) % 32768U);
+            (x->interpreter->SetRandomValues)(x->vector[i], vecSeed);
+        }
+    }
+}
+
 static mv_InterfaceInterpreter makeBlopexComplexInterpreter()
 {
     mv_InterfaceInterpreter interpreter{};
@@ -424,7 +442,7 @@ static mv_InterfaceInterpreter makeBlopexComplexInterpreter()
     interpreter.SetMask = mv_TempMultiVectorSetMask;
     interpreter.CopyMultiVector = mv_TempMultiVectorCopy;
     interpreter.ClearMultiVector = mv_TempMultiVectorClear;
-    interpreter.SetRandomVectors = mv_TempMultiVectorSetRandom;
+    interpreter.SetRandomVectors = blopexSetRandomMultiVector;
     interpreter.MultiInnerProd = mv_TempMultiVectorByMultiVector_complex;
     interpreter.MultiInnerProdDiag = mv_TempMultiVectorByMultiVectorDiag_complex;
     interpreter.MultiVecMat = blopexMultiVecMatComplex;
@@ -479,7 +497,7 @@ inline void smallestEigenvectorBLOPEXInPlaceRaw(const ComplexMatvecInPlace& ener
     }
     if (!usedInitialGuess)
     {
-        mv_TempMultiVectorSetRandom(multivectorData, 1);
+        blopexSetRandomMultiVector(multivectorData, 1);
     }
 
     mv_MultiVectorPtr x = mv_MultiVectorWrap(&interpreter, multivectorData, 1);
