@@ -24,6 +24,7 @@
 
 #include "utilities/hsl2rgb.h"
 #include "utilities/IO.h"
+#include "utilities/file_dialog.h"
 #include "utilities/landmark_io.h"
 #include "utilities/registration_qa.h"
 
@@ -42,6 +43,7 @@ std::istream& operator>>(std::istream& is, std::vector<T>& v)
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -192,6 +194,53 @@ std::string OUTPUT_FILENAME_A;
 std::string OUTPUT_FILENAME_B;
 
 std::string LANDMARKS_EXTENSION = ".pinned";
+
+// Text field for a filesystem path with a "Browse..." button in front of it that opens
+// a native chooser (macOS). The button is hidden where no chooser is available. Picking
+// a path overwrites the buffer; cancelling leaves it untouched; a path too long for the
+// buffer is rejected with a message under the field rather than silently truncated.
+static std::string BROWSE_ERROR_ID;
+static std::string BROWSE_ERROR_MSG;
+static bool pathInputWithBrowse(const char* label, char* buf, size_t bufSize, file_dialog::PickMode mode,
+                                const char* dialogTitle)
+{
+    bool picked = false;
+    ImGui::PushID(label);
+    if (file_dialog::fileDialogAvailable())
+    {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float btnW = ImGui::CalcTextSize("Browse...").x + 2.0f * style.FramePadding.x;
+        const float fieldW = std::max(60.0f, ImGui::CalcItemWidth() - btnW - style.ItemInnerSpacing.x);
+        if (ImGui::Button("Browse..."))
+        {
+            std::string chosen;
+            if (file_dialog::pickPath(mode, dialogTitle, buf, chosen))
+            {
+                if (chosen.size() + 1 > bufSize)
+                {
+                    BROWSE_ERROR_ID = label;
+                    BROWSE_ERROR_MSG = "Path too long (" + std::to_string(chosen.size()) + " chars, max " +
+                                       std::to_string(bufSize - 1) + "): " + chosen;
+                }
+                else
+                {
+                    std::memcpy(buf, chosen.c_str(), chosen.size() + 1);
+                    if (BROWSE_ERROR_ID == label) BROWSE_ERROR_MSG.clear();
+                    picked = true;
+                }
+            }
+        }
+        ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+        ImGui::SetNextItemWidth(fieldW);
+    }
+    ImGui::InputText(label, buf, bufSize);
+    if (!BROWSE_ERROR_MSG.empty() && BROWSE_ERROR_ID == label)
+    {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", BROWSE_ERROR_MSG.c_str());
+    }
+    ImGui::PopID();
+    return picked;
+}
 
 // Defined next to main(); gives two inputs that share a file stem distinct display and output names.
 static void disambiguateMeshNames(const std::string& pathA, const std::string& pathB,
@@ -1114,8 +1163,8 @@ void landmarksMenu()
 
     ImGui::Separator();
     ImGui::Text("Slicer / Pinned Landmark I/O (.mrk.json, .fcsv, .pinned)");
-    ImGui::InputText("Path A##lmA", LM_PATH_BUF_A, sizeof(LM_PATH_BUF_A));
-    ImGui::InputText("Path B##lmB", LM_PATH_BUF_B, sizeof(LM_PATH_BUF_B));
+    pathInputWithBrowse("Path A##lmA", LM_PATH_BUF_A, sizeof(LM_PATH_BUF_A), file_dialog::PickMode::File, "Choose landmark file for mesh A");
+    pathInputWithBrowse("Path B##lmB", LM_PATH_BUF_B, sizeof(LM_PATH_BUF_B), file_dialog::PickMode::File, "Choose landmark file for mesh B");
     if (ImGui::Button("Load Landmarks"))
     {
         LANDMARKS_FILENAME_A = LM_PATH_BUF_A;
@@ -2491,8 +2540,8 @@ void drawPairwiseTab()
     const ImGuiTreeNodeFlags pairLoadFlags = HAVE_PAIRWISE_MESHES ? 0 : ImGuiTreeNodeFlags_DefaultOpen;
     if (ImGui::TreeNodeEx("Load / Switch Mesh Pair", pairLoadFlags))
     {
-        ImGui::InputText("Mesh A Path##pl", PAIR_MESH_A_PATH_BUF, sizeof(PAIR_MESH_A_PATH_BUF));
-        ImGui::InputText("Mesh B Path##pl", PAIR_MESH_B_PATH_BUF, sizeof(PAIR_MESH_B_PATH_BUF));
+        pathInputWithBrowse("Mesh A Path##pl", PAIR_MESH_A_PATH_BUF, sizeof(PAIR_MESH_A_PATH_BUF), file_dialog::PickMode::File, "Choose mesh A");
+        pathInputWithBrowse("Mesh B Path##pl", PAIR_MESH_B_PATH_BUF, sizeof(PAIR_MESH_B_PATH_BUF), file_dialog::PickMode::File, "Choose mesh B");
         ImGui::Checkbox("Keep Largest Component##pl", &KEEP_LARGEST_COMPONENT);
         if (ImGui::Button("Load Pair"))
         {
@@ -2870,7 +2919,7 @@ void drawPairwiseTab()
 void drawCohortAtlasTab()
 {
     ImGui::Text("Cohort Directory or Manifest:");
-    ImGui::InputText("##cohortDir", ATLAS_COHORT_PATH_BUF, sizeof(ATLAS_COHORT_PATH_BUF));
+    pathInputWithBrowse("##cohortDir", ATLAS_COHORT_PATH_BUF, sizeof(ATLAS_COHORT_PATH_BUF), file_dialog::PickMode::FileOrDirectory, "Choose cohort directory or manifest file");
     ImGui::Checkbox("Keep Largest Component (strip islands)", &ATLAS_KEEP_LARGEST);
     if (ImGui::Button("Load Cohort & Run Pre-Flight"))
     {
@@ -2961,7 +3010,7 @@ void drawCohortAtlasTab()
     ImGui::SameLine();
     ImGui::RadioButton("Procrustes##aim", &ATLAS_INIT_MODE, static_cast<int>(InitMode::PROCRUSTES));
 
-    ImGui::InputText("Output Dir##aout", ATLAS_OUTPUT_DIR_BUF, sizeof(ATLAS_OUTPUT_DIR_BUF));
+    pathInputWithBrowse("Output Dir##aout", ATLAS_OUTPUT_DIR_BUF, sizeof(ATLAS_OUTPUT_DIR_BUF), file_dialog::PickMode::Directory, "Choose (or create) the atlas output directory");
 
     if (ImGui::Button("Build Atlas & SSM"))
     {
@@ -3015,7 +3064,7 @@ void drawCohortAtlasTab()
     }
 
     ImGui::Separator();
-    ImGui::InputText("Saved Atlas Dir##aload", ATLAS_LOAD_DIR_BUF, sizeof(ATLAS_LOAD_DIR_BUF));
+    pathInputWithBrowse("Saved Atlas Dir##aload", ATLAS_LOAD_DIR_BUF, sizeof(ATLAS_LOAD_DIR_BUF), file_dialog::PickMode::Directory, "Choose a saved atlas directory");
     if (ImGui::Button("Load Saved Atlas"))
     {
         try
@@ -3156,7 +3205,7 @@ void drawCohortAtlasTab()
             // Out-of-Sample Projection
             ImGui::Separator();
             ImGui::Text("Out-of-Sample Projection:");
-            ImGui::InputText("Subject Mesh##proj", PROJ_SUBJECT_PATH_BUF, sizeof(PROJ_SUBJECT_PATH_BUF));
+            pathInputWithBrowse("Subject Mesh##proj", PROJ_SUBJECT_PATH_BUF, sizeof(PROJ_SUBJECT_PATH_BUF), file_dialog::PickMode::File, "Choose subject mesh to project");
             if (ImGui::Button("Project New Subject"))
             {
                 try

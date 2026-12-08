@@ -97,8 +97,23 @@ if(MSVC AND BUILD_SHARED_LIBS)
 endif()
 
 # Create executables
-add_executable(implicit-minimal-matcher implicit-minimal-matcher.cpp)
+# Native file/folder chooser for the GUI's "Browse..." buttons.
+if(APPLE)
+    set(FILE_DIALOG_SRC utilities/file_dialog_macos.mm)
+    # Compile as Objective-C++ without needing enable_language(OBJCXX) (CMake >= 3.16),
+    # mirroring how the bundled GLFW builds its .m files.
+    set_source_files_properties(${FILE_DIALOG_SRC} PROPERTIES
+            LANGUAGE CXX
+            COMPILE_OPTIONS "-x;objective-c++")
+else()
+    set(FILE_DIALOG_SRC utilities/file_dialog_stub.cpp)
+endif()
+
+add_executable(implicit-minimal-matcher implicit-minimal-matcher.cpp ${FILE_DIALOG_SRC})
 target_link_libraries(implicit-minimal-matcher polyscope geometry-central implicit-minimal-matching)
+if(APPLE)
+    target_link_libraries(implicit-minimal-matcher "-framework AppKit")
+endif()
 target_include_directories(implicit-minimal-matcher PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../deps/polyscope/deps/args")
 
 add_executable(genus-validation tests/genus_validation.cpp)
