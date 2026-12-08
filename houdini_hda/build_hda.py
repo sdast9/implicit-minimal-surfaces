@@ -58,6 +58,7 @@ for _pname in (
     "pca_mode_1", "pca_mode_2", "pca_mode_3",
     "pca_mode_4", "pca_mode_5", "pca_mode_6",
     "atlas_subject_idx", "atlas_morph_t",
+    "atlas_qa_display", "atlas_qa_color", "atlas_qa_subject_alpha",
     "project_color_residual",
 ):
     _p = parent.parm(_pname)
@@ -386,8 +387,14 @@ def _build_parm_template_group():
     tab_at.addParmTemplate(p_ssum)
     tab_at.addParmTemplate(hou.MenuParmTemplate(
         "atlas_view", "Explorer View",
-        menu_items=("pca", "subject_morph", "template", "inputs"),
-        menu_labels=("PCA Mode Explorer", "Mean <-> Subject Morph", "Fréchet Mean Template", "Wired Cohort Inputs"),
+        menu_items=("pca", "correspondence_qa", "subject_morph", "template", "inputs"),
+        menu_labels=(
+            "PCA Mode Explorer",
+            "Correspondence QA (Deformed Atlas vs Subject)",
+            "Mean <-> Subject Morph",
+            "Fréchet Mean Template",
+            "Wired Cohort Inputs",
+        ),
         default_value=0,
     ))
     tab_at.addParmTemplate(hou.MenuParmTemplate(
@@ -410,7 +417,44 @@ def _build_parm_template_group():
     p_sidx = hou.IntParmTemplate("atlas_subject_idx", "Subject Index", 1, default_value=(0,), min=0, max=63)
     p_sidx.setJoinWithNext(True)
     tab_at.addParmTemplate(p_sidx)
-    tab_at.addParmTemplate(hou.FloatParmTemplate("atlas_morph_t", "Mean <-> Subject t", 1, default_value=(0.0,), min=0.0, max=1.0))
+    p_amt = hou.FloatParmTemplate("atlas_morph_t", "Mean <-> Subject t", 1, default_value=(0.0,), min=0.0, max=1.0)
+    p_amt.setConditional(hou.parmCondType.HideWhen, "{ atlas_view != subject_morph }")
+    tab_at.addParmTemplate(p_amt)
+
+    p_qadisp = hou.MenuParmTemplate(
+        "atlas_qa_display", "QA Layout",
+        menu_items=("overlay", "side_by_side", "deformed_only", "subject_only"),
+        menu_labels=(
+            "Overlay (Deformed Atlas + Subject)",
+            "Side-by-Side (Atlas | Deformed | Subject)",
+            "Deformed Atlas Only",
+            "Original Subject Only (Aligned)",
+        ),
+        default_value=0,
+    )
+    p_qadisp.setConditional(hou.parmCondType.HideWhen, "{ atlas_view != correspondence_qa }")
+    tab_at.addParmTemplate(p_qadisp)
+
+    p_qacol = hou.MenuParmTemplate(
+        "atlas_qa_color", "QA Coloring",
+        menu_items=("surface_error_mm", "distinct", "corr_rgb", "displacement_mm"),
+        menu_labels=(
+            "Surface Error Heatmap (mm)",
+            "Two-Tone (Cyan Atlas vs Orange Subject)",
+            "Correspondence Map (Template RGB)",
+            "Deformation from Mean (mm)",
+        ),
+        default_value=0,
+    )
+    p_qacol.setConditional(hou.parmCondType.HideWhen, "{ atlas_view != correspondence_qa }")
+    tab_at.addParmTemplate(p_qacol)
+
+    p_qaalp = hou.FloatParmTemplate(
+        "atlas_qa_subject_alpha", "Subject Opacity (Overlay)", 1,
+        default_value=(0.45,), min=0.05, max=1.0, min_is_strict=True, max_is_strict=True,
+    )
+    p_qaalp.setConditional(hou.parmCondType.HideWhen, "{ atlas_view != correspondence_qa } { atlas_qa_display != overlay }")
+    tab_at.addParmTemplate(p_qaalp)
 
     ptg.append(tab_at)
 
@@ -680,6 +724,7 @@ _PARM_HELP = {
     "atlas_view": (
         "Choose what to view in Atlas & SSM mode:\n"
         "- PCA Mode Explorer: Deform the average shape live with the Mode 1-6 sliders.\n"
+        "- Correspondence QA (Deformed Atlas vs Subject): Compare the Atlas Template and each subject's deformed Atlas against its original target subject mesh (aligned in the exact GPA frame) with surface-error heatmaps and correspondence RGB colors.\n"
         "- Mean <-> Subject Morph: Blend between the average template and any individual cohort subject.\n"
         "- Frechet Mean Template: View the undeformed average shape.\n"
         "- Wired Cohort Inputs: Preview all raw wired input meshes together."
@@ -698,8 +743,22 @@ _PARM_HELP = {
     "pca_mode_5": "Deform the average shape along Principal Component 5 in standard deviations (-3 to +3 SD).",
     "pca_mode_6": "Deform the average shape along Principal Component 6 in standard deviations (-3 to +3 SD).",
     "reset_pca_btn": "Reset all PCA Mode sliders (Modes 1-6) back to 0.0 (the undeformed average shape).",
-    "atlas_subject_idx": "0-based index of which registered cohort subject to morph toward when Explorer View is set to 'Mean <-> Subject Morph'.",
+    "atlas_subject_idx": "0-based index of which cohort subject to inspect in 'Correspondence QA' or 'Mean <-> Subject Morph' view.",
     "atlas_morph_t": "Blend from the average template (0.0) to the selected cohort subject (1.0) in 'Mean <-> Subject Morph' view.",
+    "atlas_qa_display": (
+        "Layout for Correspondence QA view:\n"
+        "- Overlay (Deformed Atlas + Subject): Superimposes the deformed Atlas directly on the GPA-aligned original subject mesh to spot any surface gaps or misalignment.\n"
+        "- Side-by-Side (Atlas | Deformed | Subject): Places the undeformed Atlas Template (left), Deformed Atlas (center), and Original Subject (right) side-by-side.\n"
+        "- Deformed Atlas Only / Original Subject Only: Isolate either mesh while keeping identical framing."
+    ),
+    "atlas_qa_color": (
+        "Color scheme for Correspondence QA view:\n"
+        "- Surface Error Heatmap (mm): Colors the deformed Atlas by pointwise distance to the original subject surface (Viridis).\n"
+        "- Two-Tone (Cyan Atlas vs Orange Subject): Classic high-contrast registration check—tight fit shows clean marbling, gaps show solid patches.\n"
+        "- Correspondence Map (Template RGB): Maps undeformed Atlas 3D coordinates to RGB on both the Atlas and Deformed Atlas so you can verify anatomical regions match without twisting or sliding.\n"
+        "- Deformation from Mean (mm): Colors by distance moved from the Frechet mean template."
+    ),
+    "atlas_qa_subject_alpha": "Opacity (Alpha) of the original target subject mesh in Overlay layout so you can see through to the deformed Atlas underneath.",
 
     # --- Tab 5: Projection ---
     "project_mesh_file": (

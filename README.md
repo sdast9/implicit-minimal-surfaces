@@ -179,7 +179,7 @@ The repository includes a SideFX Houdini SOP Digital Asset (`stevenabramowitch::
 - **Three Modes:** *Pairwise Matching* (2 inputs), *Cohort Atlas & SSM* (up to 64 wired SOP inputs or a directory/manifest), and *Out-of-Sample Projection*.
 - **Non-blocking Background Execution:** Runs the C++ solver asynchronously with live log streaming, cancel button, QA verdict parsing, and automatic cook refresh.
 - **Topology Pre-Flight & Overlays:** Computes `(V, F, E, components, boundary loops, genus, non-manifold edges)` directly on `hou.Geometry` and visualizes boundary loops and landmarks in the viewport.
-- **Real-Time Viewport Synthesis & Parallel Analysis:** Scrub Pairwise `Morph t` (Linear or ARAP), explore Cohort PCA **Modes 1–6 ($\pm 3\sigma$)**, filter noise modes via **Monte Carlo Parallel Analysis** (3D-Vertex Permutation [Buja-Eyuboglu] or Isotropic Gaussian [Horn-Wishart]), save/reload SSM state, morph `Mean <-> Subject`, and inspect Viridis scalar heatmaps (`displacement_mm`, `rms_displacement_mm`, `pointwise_variance`, `residual_mm`).
+- **Real-Time Viewport Synthesis, Parallel Analysis & Correspondence QA:** Scrub Pairwise `Morph t` (Linear or ARAP), explore Cohort PCA **Modes 1–6 ($\pm 3\sigma$)**, filter noise modes via **Monte Carlo Parallel Analysis** (3D-Vertex Permutation [Buja-Eyuboglu] or Isotropic Gaussian [Horn-Wishart]), inspect **Correspondence QA** (overlay or side-by-side deformed atlas vs aligned subject with surface-error heatmaps and correspondence RGB), save/reload SSM state, morph `Mean <-> Subject`, and inspect Viridis scalar heatmaps (`displacement_mm`, `rms_displacement_mm`, `pointwise_variance`, `residual_mm`).
 
 ### Rebuilding the HDA from Source
 After editing files in `houdini_hda/src/`:

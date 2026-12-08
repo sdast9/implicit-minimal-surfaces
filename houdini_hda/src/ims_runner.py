@@ -831,6 +831,8 @@ def _build_atlas_command(node, binary):
 
     cohort_src = node.parm("cohort_source").evalAsString()
     n_subjects_hint = None
+    subject_sources = {}
+    subject_source_list = []
     if cohort_src == "inputs":
         inputs = [inp for inp in node.inputs() if inp is not None]
         if len(inputs) < 2:
@@ -844,14 +846,54 @@ def _build_atlas_command(node, binary):
         os.makedirs(cohort_dir, exist_ok=True)
         for i, inp in enumerate(inputs):
             safe_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in inp.name())
-            obj_path = os.path.join(cohort_dir, f"{i:02d}_{safe_name}.obj")
+            stem = f"{i:02d}_{safe_name}"
+            obj_path = os.path.join(cohort_dir, f"{stem}.obj")
             write_geo_to_obj(inp.geometry(), obj_path)
+            abs_p = os.path.abspath(obj_path)
+            subject_sources[stem] = abs_p
+            subject_source_list.append({"name": stem, "path": abs_p})
         atlas_arg = cohort_dir
     else:
         atlas_arg = node.evalParm("cohort_path").strip()
         if not atlas_arg or not os.path.exists(atlas_arg):
             raise hou.NodeError("Specify an existing Cohort Directory or Manifest file.")
         atlas_arg = os.path.abspath(atlas_arg)
+        _exts = (".vtk", ".obj", ".ply", ".off")
+        if os.path.isdir(atlas_arg):
+            for fn in sorted(os.listdir(atlas_arg)):
+                if fn.startswith("."):
+                    continue
+                fp = os.path.join(atlas_arg, fn)
+                if os.path.isfile(fp) and os.path.splitext(fn)[1].lower() in _exts:
+                    stem = os.path.splitext(fn)[0]
+                    subject_sources[stem] = fp
+                    subject_source_list.append({"name": stem, "path": fp})
+        elif os.path.isfile(atlas_arg):
+            base_dir = os.path.dirname(atlas_arg)
+            try:
+                with open(atlas_arg, "r", encoding="utf-8") as mf:
+                    for raw_ln in mf:
+                        ln = raw_ln.strip()
+                        if not ln or ln.startswith("#"):
+                            continue
+                        cleaned = "".join(ch for ch in ln if ch not in '"[]').rstrip(", ")
+                        mpath = cleaned.split(",", 1)[0].strip()
+                        if not os.path.splitext(mpath)[1].lower() in _exts:
+                            continue
+                        if not os.path.isabs(mpath) and base_dir:
+                            mpath = os.path.join(base_dir, mpath)
+                        mpath = os.path.abspath(mpath)
+                        stem = os.path.splitext(os.path.basename(mpath))[0]
+                        subject_sources[stem] = mpath
+                        subject_source_list.append({"name": stem, "path": mpath})
+            except OSError:
+                pass
+
+    try:
+        with open(os.path.join(out_dir, "cohort_subject_sources.json"), "w", encoding="utf-8") as sf:
+            json.dump({"by_name": subject_sources, "ordered": subject_source_list}, sf, indent=2)
+    except OSError:
+        pass
 
     req_modes = int(node.evalParm("pca_modes"))
     if req_modes <= 0:
@@ -1112,6 +1154,19 @@ def _summarize_run_output(mode, rc, log_path, report_json, elapsed):
                     )
                     if "mahalanobisDist" in data:
                         body.append(f"Mahalanobis Distance: {data['mahalanobisDist']:.3f}")
+                if mode == "atlas" and isinstance(data.get("subjects"), list):
+                    body.append("--- Per-Subject Correspondence QA ---")
+                    for si, sq in enumerate(data["subjects"]):
+                        qa_sub = sq.get("qa", {}) if isinstance(sq.get("qa"), dict) else {}
+                        v_str = qa_sub.get("verdict", "OK")
+                        phi_s = "EXACT" if sq.get("phiExact", True) else "DIFF"
+                        body.append(
+                            f"  [{si}] {sq.get('name', '?')}: "
+                            f"slices={sq.get('slicesUnique', 0)}/{sq.get('slicesTotal', 0)}, "
+                            f"invF={sq.get('invertedFaces', 0)}/{sq.get('totalFaces', 0)}, "
+                            f"symDir={float(sq.get('symDirichlet', 0.0)):.3f}, "
+                            f"Phi={phi_s} [{v_str}]"
+                        )
         except Exception:
             pass
 

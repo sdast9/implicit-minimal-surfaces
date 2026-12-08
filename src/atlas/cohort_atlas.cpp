@@ -2040,8 +2040,20 @@ namespace minimalmatching
                     << ", \"totalFaces\": " << q.totalFacesA
                     << ", \"symDirichlet\": " << q.symDirichletA
                     << ", \"phiExact\": " << (q.phiExact ? "true" : "false")
-                    << ", \"qa\": " << registrationQAToJson(evaluateSubjectQA(q))
-                    << ", \"runtimeMs\": " << q.runtimeMs << "}"
+                    << ", \"qa\": " << registrationQAToJson(evaluateSubjectQA(q));
+                if (i < atlas.subjectTransforms.size())
+                {
+                    const auto& xf = atlas.subjectTransforms[i];
+                    out << ", \"procrustesTransform\": {\"scale\": " << xf.scale
+                        << ", \"rotation\": ["
+                        << xf.rotation(0, 0) << ", " << xf.rotation(0, 1) << ", " << xf.rotation(0, 2) << ", "
+                        << xf.rotation(1, 0) << ", " << xf.rotation(1, 1) << ", " << xf.rotation(1, 2) << ", "
+                        << xf.rotation(2, 0) << ", " << xf.rotation(2, 1) << ", " << xf.rotation(2, 2) << "]"
+                        << ", \"translation\": ["
+                        << xf.translation(0) << ", " << xf.translation(1) << ", " << xf.translation(2) << "]"
+                        << ", \"rmsError\": " << xf.rmsError << "}";
+                }
+                out << ", \"runtimeMs\": " << q.runtimeMs << "}"
                     << ((i + 1 < atlas.finalSubjectQA.size()) ? "," : "") << "\n";
             }
             out << "  ],\n";
