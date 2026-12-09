@@ -522,13 +522,73 @@ def _rrpp_term_test(Y, X_red, X_full, n_perms, rng, perm_mode="free", subject_id
     }
 
 
+def _normalize_subject_ids(subject_ids, n):
+    """Normalize Subject IDs so blanks map to unique per-scan IDs; report whether any ID repeats."""
+    if not subject_ids or len(subject_ids) != n:
+        return [f"__scan_{i}" for i in range(n)], False
+    norm = [str(s).strip() if str(s).strip() else f"__scan_{i}" for i, s in enumerate(subject_ids)]
+    return norm, (len(set(norm)) < n)
+
+
+def _infer_contrast_perm_mode(labels, norm_sids):
+    """Choose valid permutation scheme ('free', 'whole_plot', or 'split_plot') for a contrast.
+
+    - 'free': every observation belongs to a distinct subject_id.
+    - 'split_plot': at least one subject appears under >1 label (within-subject contrast);
+      permute labels strictly within each subject block.
+    - 'whole_plot': subjects repeat, and each subject has a single constant label
+      (between-subject contrast); permute class assignments across whole subjects.
+    """
+    n = len(labels)
+    if not norm_sids or len(norm_sids) != n or len(set(norm_sids)) == n:
+        return "free"
+    by_sid = {}
+    for lbl, sid in zip(labels, norm_sids):
+        by_sid.setdefault(sid, set()).add(lbl)
+    if any(len(v) > 1 for v in by_sid.values()):
+        return "split_plot"
+    return "whole_plot"
+
+
+def _permute_labels_array(labels_arr, norm_sids, perm_mode, rng):
+    """Permute a 1D label array while respecting subject pairings ('free', 'split_plot', 'whole_plot')."""
+    n = len(labels_arr)
+    if perm_mode == "free" or not norm_sids:
+        return labels_arr[rng.permutation(n)]
+
+    blocks = {}
+    for i, sid in enumerate(norm_sids):
+        blocks.setdefault(sid, []).append(i)
+    block_list = [np.asarray(idxs, dtype=np.int32) for idxs in blocks.values()]
+
+    if perm_mode == "split_plot":
+        out = labels_arr.copy()
+        for bl in block_list:
+            if len(bl) > 1:
+                out[bl] = labels_arr[bl[rng.permutation(len(bl))]]
+        return out
+
+    # whole_plot: shuffle subject-level labels across subjects and broadcast to each subject's scans
+    block_lbls = np.asarray([labels_arr[bl[0]] for bl in block_list], dtype=labels_arr.dtype)
+    perm_lbls = block_lbls[rng.permutation(len(block_list))]
+    out = np.empty_like(labels_arr)
+    for b_i, bl in enumerate(block_list):
+        out[bl] = perm_lbls[b_i]
+    return out
+
+
 def _run_procrustes_anova(Y_full, labels_a, labels_b, is_two_way, has_repeated, subject_ids, n_perms, rng):
     """Run 1-way or 2-way Type II RRPP Procrustes ANOVA (with automatic split-plot when repeated)."""
+    norm_sids, any_rep = _normalize_subject_ids(subject_ids, len(labels_a))
+    rep = bool(has_repeated or any_rep)
     if not is_two_way:
         mats = _build_factorial_matrices(labels_a)
         X0, Xa = mats["X0"], mats["Xa"]
-        res_a = _rrpp_term_test(Y_full, X0, np.hstack([X0, Xa]), n_perms, rng, perm_mode="free")
-        return {"terms": {"factor_a": res_a}, "perm_scheme": "free_rrpp"}
+        pm_a = _infer_contrast_perm_mode(labels_a, norm_sids) if rep else "free"
+        res_a = _rrpp_term_test(
+            Y_full, X0, np.hstack([X0, Xa]), n_perms, rng, perm_mode=pm_a, subject_ids=norm_sids
+        )
+        return {"terms": {"factor_a": res_a}, "perm_scheme": f"{pm_a}_rrpp"}
 
     mats = _build_factorial_matrices(labels_a, labels_b)
     X0, Xa, Xb, Xab = mats["X0"], mats["Xa"], mats["Xb"], mats["Xab"]
@@ -537,16 +597,16 @@ def _run_procrustes_anova(Y_full, labels_a, labels_b, is_two_way, has_repeated, 
     X_ab_add = np.hstack([X0, Xa, Xb])
     X_full = np.hstack([X0, Xa, Xb, Xab])
 
-    pm_a = "whole_plot" if has_repeated else "free"
-    pm_b = "split_plot" if has_repeated else "free"
-    pm_i = "split_plot" if has_repeated else "free"
+    pm_a = _infer_contrast_perm_mode(labels_a, norm_sids) if rep else "free"
+    pm_b = _infer_contrast_perm_mode(labels_b, norm_sids) if rep else "free"
+    pm_i = "split_plot" if rep else "free"
 
-    res_a = _rrpp_term_test(Y_full, X_b, X_ab_add, n_perms, rng, perm_mode=pm_a, subject_ids=subject_ids)
-    res_b = _rrpp_term_test(Y_full, X_a, X_ab_add, n_perms, rng, perm_mode=pm_b, subject_ids=subject_ids)
-    res_i = _rrpp_term_test(Y_full, X_ab_add, X_full, n_perms, rng, perm_mode=pm_i, subject_ids=subject_ids)
+    res_a = _rrpp_term_test(Y_full, X_b, X_ab_add, n_perms, rng, perm_mode=pm_a, subject_ids=norm_sids)
+    res_b = _rrpp_term_test(Y_full, X_a, X_ab_add, n_perms, rng, perm_mode=pm_b, subject_ids=norm_sids)
+    res_i = _rrpp_term_test(Y_full, X_ab_add, X_full, n_perms, rng, perm_mode=pm_i, subject_ids=norm_sids)
     return {
         "terms": {"factor_a": res_a, "factor_b": res_b, "interaction": res_i},
-        "perm_scheme": "split_plot_repeated" if has_repeated else "type2_rrpp",
+        "perm_scheme": "split_plot_repeated" if rep else "type2_rrpp",
     }
 
 
@@ -598,31 +658,46 @@ def _pillai_trace_stat(Z, labels, levels):
     return float(np.clip(np.trace(mat), 0.0, float(min(k, len(levels) - 1))))
 
 
-def _multivariate_pc_test(Z_k, labels, n_perms, rng):
+def _multivariate_pc_test(Z_k, labels, n_perms, rng, subject_ids=None):
     levels = sorted(set(labels))
     n = len(labels)
     if len(levels) < 2 or Z_k.shape[1] == 0:
-        return {"method": "none", "stat": 0.0, "p_perm": 1.0, "k_modes": Z_k.shape[1]}
+        return {"method": "none", "stat": 0.0, "p_perm": 1.0, "k_modes": Z_k.shape[1], "perm_scheme": "free"}
+    norm_sids, _ = _normalize_subject_ids(subject_ids, n)
+    perm_mode = _infer_contrast_perm_mode(labels, norm_sids)
+
     if len(levels) == 2:
         la, lb = levels[0], levels[1]
-        ma = np.array([x == la for x in labels], dtype=bool)
-        mb = np.array([x == lb for x in labels], dtype=bool)
-        obs = _hotelling_t2_stat(Z_k, ma, mb)
+        y_arr = np.array([1 if x == lb else 0 for x in labels], dtype=np.int32)
+        obs = _hotelling_t2_stat(Z_k, y_arr == 0, y_arr == 1)
         ge = 0
+        valid_p = 0
         for _ in range(n_perms):
-            idx = rng.permutation(n)
-            p_stat = _hotelling_t2_stat(Z_k[idx], ma, mb)
+            yp = _permute_labels_array(y_arr, norm_sids, perm_mode, rng)
+            if int(np.sum(yp == 0)) < 2 or int(np.sum(yp == 1)) < 2:
+                continue
+            valid_p += 1
+            p_stat = _hotelling_t2_stat(Z_k, yp == 0, yp == 1)
             if p_stat >= obs - 1e-12:
                 ge += 1
-        return {"method": "Hotelling T^2", "stat": obs, "p_perm": (1.0 + ge) / float(n_perms + 1), "k_modes": Z_k.shape[1]}
+        return {
+            "method": "Hotelling T^2", "stat": obs,
+            "p_perm": (1.0 + ge) / float(valid_p + 1),
+            "k_modes": Z_k.shape[1], "perm_scheme": perm_mode,
+        }
 
+    lbl_arr = np.asarray(labels, dtype=object)
     obs = _pillai_trace_stat(Z_k, labels, levels)
     ge = 0
     for _ in range(n_perms):
-        perm_lbls = [labels[i] for i in rng.permutation(n)]
+        perm_lbls = _permute_labels_array(lbl_arr, norm_sids, perm_mode, rng).tolist()
         if _pillai_trace_stat(Z_k, perm_lbls, levels) >= obs - 1e-12:
             ge += 1
-    return {"method": "Pillai Trace", "stat": obs, "p_perm": (1.0 + ge) / float(n_perms + 1), "k_modes": Z_k.shape[1]}
+    return {
+        "method": "Pillai Trace", "stat": obs,
+        "p_perm": (1.0 + ge) / float(n_perms + 1),
+        "k_modes": Z_k.shape[1], "perm_scheme": perm_mode,
+    }
 
 
 def _mode_by_mode_tests(Z_k, labels_primary, labels_a, labels_b, is_two_way, has_repeated, subject_ids, n_perms, rng):
@@ -633,12 +708,17 @@ def _mode_by_mode_tests(Z_k, labels_primary, labels_a, labels_b, is_two_way, has
     if k == 0 or len(levels) < 2:
         return rows
 
+    norm_sids, any_rep = _normalize_subject_ids(subject_ids, n)
+    rep = bool(has_repeated or any_rep)
+    pm_prim = _infer_contrast_perm_mode(labels_primary, norm_sids) if rep else "free"
+
     raw_ps = []
     if len(levels) == 2:
-        ma = np.array([x == levels[0] for x in labels_primary], dtype=bool)
-        mb = np.array([x == levels[1] for x in labels_primary], dtype=bool)
+        y_arr = np.array([1 if x == levels[1] else 0 for x in labels_primary], dtype=np.int32)
+        ma = (y_arr == 0)
+        mb = (y_arr == 1)
         na, nb = int(np.sum(ma)), int(np.sum(mb))
-        perms = [rng.permutation(n) for _ in range(n_perms)]
+        perm_y = [_permute_labels_array(y_arr, norm_sids, pm_prim, rng) for _ in range(n_perms)]
         for m in range(k):
             col = Z_k[:, m]
             xa, xb = col[ma], col[mb]
@@ -652,17 +732,21 @@ def _mode_by_mode_tests(Z_k, labels_primary, labels_a, labels_b, is_two_way, has
             hedges_g = d * j_corr
 
             ge = 0
+            valid_p = 0
             abs_t = abs(t_obs)
-            for idx in perms:
-                cp = col[idx]
-                pa, pb = cp[ma], cp[mb]
-                pva = float(np.var(pa, ddof=1)) if na > 1 else 0.0
-                pvb = float(np.var(pb, ddof=1)) if nb > 1 else 0.0
-                pse = math.sqrt(pva / max(1, na) + pvb / max(1, nb))
+            for yp in perm_y:
+                pa, pb = col[yp == 0], col[yp == 1]
+                pna, pnb = len(pa), len(pb)
+                if pna < 2 or pnb < 2:
+                    continue
+                valid_p += 1
+                pva = float(np.var(pa, ddof=1))
+                pvb = float(np.var(pb, ddof=1))
+                pse = math.sqrt(pva / pna + pvb / pnb)
                 pt = abs(float((pb.mean() - pa.mean()) / pse)) if pse > 1e-18 else 0.0
                 if pt >= abs_t - 1e-12:
                     ge += 1
-            p_perm = (1.0 + ge) / float(n_perms + 1)
+            p_perm = (1.0 + ge) / float(valid_p + 1)
             raw_ps.append(p_perm)
             rows.append({
                 "mode": m + 1, "test": "Welch t", "stat": t_obs,
@@ -673,7 +757,9 @@ def _mode_by_mode_tests(Z_k, labels_primary, labels_a, labels_b, is_two_way, has
         mats = _build_factorial_matrices(labels_primary)
         X0, Xa = mats["X0"], mats["Xa"]
         for m in range(k):
-            r = _rrpp_term_test(Z_k[:, m], X0, np.hstack([X0, Xa]), n_perms, rng, perm_mode="free")
+            r = _rrpp_term_test(
+                Z_k[:, m], X0, np.hstack([X0, Xa]), n_perms, rng, perm_mode=pm_prim, subject_ids=norm_sids
+            )
             raw_ps.append(r["p_perm"])
             rows.append({
                 "mode": m + 1, "test": "1-Way F", "stat": r["F"],
@@ -693,13 +779,14 @@ def _mode_by_mode_tests(Z_k, labels_primary, labels_a, labels_b, is_two_way, has
         X_b = np.hstack([X0, Xb])
         X_ab_add = np.hstack([X0, Xa, Xb])
         X_full = np.hstack([X0, Xa, Xb, Xab])
-        pm_a = "whole_plot" if has_repeated else "free"
-        pm_b = "split_plot" if has_repeated else "free"
+        pm_a = _infer_contrast_perm_mode(labels_a, norm_sids) if rep else "free"
+        pm_b = _infer_contrast_perm_mode(labels_b, norm_sids) if rep else "free"
+        pm_i = "split_plot" if rep else "free"
         for m, r in enumerate(rows):
             col = Z_k[:, m]
-            ra = _rrpp_term_test(col, X_b, X_ab_add, n_perms, rng, perm_mode=pm_a, subject_ids=subject_ids)
-            rb = _rrpp_term_test(col, X_a, X_ab_add, n_perms, rng, perm_mode=pm_b, subject_ids=subject_ids)
-            ri = _rrpp_term_test(col, X_ab_add, X_full, n_perms, rng, perm_mode=pm_b, subject_ids=subject_ids)
+            ra = _rrpp_term_test(col, X_b, X_ab_add, n_perms, rng, perm_mode=pm_a, subject_ids=norm_sids)
+            rb = _rrpp_term_test(col, X_a, X_ab_add, n_perms, rng, perm_mode=pm_b, subject_ids=norm_sids)
+            ri = _rrpp_term_test(col, X_ab_add, X_full, n_perms, rng, perm_mode=pm_i, subject_ids=norm_sids)
             r["tw_fa_F"] = ra["F"]
             r["tw_fa_p"] = ra["p_perm"]
             r["tw_fb_F"] = rb["F"]
@@ -711,7 +798,7 @@ def _mode_by_mode_tests(Z_k, labels_primary, labels_a, labels_b, is_two_way, has
 
 
 # ---------------------------------------------------------------------------
-# Supervised Regularized LDA (LOO-CV Accuracy, AUC, Mahalanobis D^2, 3D Axis)
+# Supervised Regularized LDA (LOO/LOSO-CV Accuracy, AUC, Mahalanobis D^2, 3D Axis)
 # ---------------------------------------------------------------------------
 
 def _fit_reg_lda_binary(Za, Zb, shrink=0.10):
@@ -750,8 +837,8 @@ def _roc_auc_binary(scores, y_bin):
     return wins / float(len(pos) * len(neg))
 
 
-def _binary_lda_analysis(Z_k, mask_a, mask_b, modes_k, n_perms, rng):
-    """LOO-CV Regularized LDA + label-permutation p-value + 3D discriminant surface vector."""
+def _binary_lda_analysis(Z_k, mask_a, mask_b, modes_k, n_perms, rng, subject_ids=None):
+    """Subject-aware LOO/LOSO-CV Regularized LDA + restricted permutation p-value + 3D axis."""
     idx_a = np.flatnonzero(mask_a)
     idx_b = np.flatnonzero(mask_b)
     na, nb = len(idx_a), len(idx_b)
@@ -760,6 +847,7 @@ def _binary_lda_analysis(Z_k, mask_a, mask_b, modes_k, n_perms, rng):
         return {
             "valid": False, "loo_acc": 0.0, "loo_auc": 0.5,
             "mahalanobis_d2": 0.0, "p_perm": 1.0, "axis_3d": None,
+            "cv_scheme": "LOO-CV", "n_cv_folds": 0, "perm_scheme": "free",
         }
 
     idx_all = np.concatenate([idx_a, idx_b])
@@ -767,37 +855,53 @@ def _binary_lda_analysis(Z_k, mask_a, mask_b, modes_k, n_perms, rng):
     y_sub = np.concatenate([np.zeros(na, dtype=np.int32), np.ones(nb, dtype=np.int32)])
     n_sub = len(y_sub)
 
+    norm_all, _ = _normalize_subject_ids(subject_ids, len(Z_k))
+    sub_sids = [norm_all[i] for i in idx_all]
+
+    # Group contrast scans by Subject ID so all scans of a person are held out together (LOSO-CV)
+    fold_map = {}
+    for i, sid in enumerate(sub_sids):
+        fold_map.setdefault(sid, []).append(i)
+    folds = [np.asarray(idxs, dtype=np.int32) for idxs in fold_map.values()]
+    is_grouped_cv = (len(folds) < n_sub)
+    cv_scheme = "LOSO-CV" if is_grouped_cv else "LOO-CV"
+
     w_unit, _, d2_obs, mu_a, mu_b = _fit_reg_lda_binary(Z_sub[y_sub == 0], Z_sub[y_sub == 1])
 
-    # Leave-One-Out Cross-Validation
+    # Leave-One-Subject-Out (or Leave-One-Out when each scan is a distinct subject) CV
     loo_scores = np.zeros((n_sub,), dtype=np.float64)
     loo_preds = np.zeros((n_sub,), dtype=np.int32)
-    for i in range(n_sub):
+    for fold_idx in folds:
         keep = np.ones((n_sub,), dtype=bool)
-        keep[i] = False
+        keep[fold_idx] = False
         yt = y_sub[keep]
         Zt = Z_sub[keep]
         if np.sum(yt == 0) < 1 or np.sum(yt == 1) < 1:
-            loo_scores[i] = 0.0
-            loo_preds[i] = 0
+            loo_scores[fold_idx] = 0.0
+            loo_preds[fold_idx] = 0
             continue
         wi, ti, _, _, _ = _fit_reg_lda_binary(Zt[yt == 0], Zt[yt == 1])
-        sc = float(Z_sub[i] @ wi)
-        loo_scores[i] = sc
-        loo_preds[i] = 1 if sc >= ti else 0
+        sc = Z_sub[fold_idx] @ wi
+        loo_scores[fold_idx] = sc
+        loo_preds[fold_idx] = (sc >= ti).astype(np.int32)
 
     loo_acc = float(np.mean(loo_preds == y_sub))
     loo_auc = _roc_auc_binary(loo_scores, y_sub)
 
-    # Label-permutation test on Mahalanobis D^2 (refit LDA per shuffle)
+    # Subject-aware permutation test on Mahalanobis D^2 (refit LDA per shuffle)
+    perm_mode = _infer_contrast_perm_mode(y_sub.tolist(), sub_sids)
     n_p = min(int(n_perms), 2000)
     ge = 0
+    valid_p = 0
     for _ in range(n_p):
-        yp = y_sub[rng.permutation(n_sub)]
+        yp = _permute_labels_array(y_sub, sub_sids, perm_mode, rng)
+        if int(np.sum(yp == 0)) < 2 or int(np.sum(yp == 1)) < 2:
+            continue
+        valid_p += 1
         _, _, d2_p, _, _ = _fit_reg_lda_binary(Z_sub[yp == 0], Z_sub[yp == 1])
         if d2_p >= d2_obs - 1e-12:
             ge += 1
-    p_perm = (1.0 + ge) / float(n_p + 1)
+    p_perm = (1.0 + ge) / float(valid_p + 1)
 
     # Project unit discriminant vector back to 3D mesh space, scaled to projected A->B separation
     proj_sep = float((mu_b - mu_a) @ w_unit)
@@ -808,6 +912,9 @@ def _binary_lda_analysis(Z_k, mask_a, mask_b, modes_k, n_perms, rng):
         "valid": True,
         "loo_acc": loo_acc,
         "loo_auc": loo_auc,
+        "cv_scheme": cv_scheme,
+        "n_cv_folds": len(folds),
+        "perm_scheme": perm_mode,
         "mahalanobis_d2": d2_obs,
         "p_perm": p_perm,
         "axis_3d": axis_3d,
@@ -861,10 +968,12 @@ def _vertex_hotelling_t2(X_a, X_b):
     return np.maximum(0.0, t2)
 
 
-def _vertex_wise_contrast(X_all, mask_a, mask_b, tmpl_pts, tmpl_faces, alpha, do_fwer, n_perms, rng):
+def _vertex_wise_contrast(X_all, mask_a, mask_b, tmpl_pts, tmpl_faces, alpha, do_fwer, n_perms, rng, subject_ids=None):
     """Compute localized vertex-wise difference, signed normal offset, Hotelling's T^2, FDR & FWER."""
-    X_a = X_all[mask_a]
-    X_b = X_all[mask_b]
+    idx_a = np.flatnonzero(mask_a)
+    idx_b = np.flatnonzero(mask_b)
+    X_a = X_all[idx_a]
+    X_b = X_all[idx_b]
     na, nb = len(X_a), len(X_b)
     n_v = X_all.shape[1]
 
@@ -887,16 +996,24 @@ def _vertex_wise_contrast(X_all, mask_a, mask_b, tmpl_pts, tmpl_faces, alpha, do
     p_fdr = _bh_fdr(p_raw)
     p_fwer = None
     if do_fwer and na >= 2 and nb >= 2:
-        X_sub = np.concatenate([X_a, X_b], axis=0)
-        n_sub = na + nb
+        idx_all = np.concatenate([idx_a, idx_b])
+        X_sub = X_all[idx_all]
+        y_sub = np.concatenate([np.zeros(na, dtype=np.int32), np.ones(nb, dtype=np.int32)])
+        norm_all, _ = _normalize_subject_ids(subject_ids, len(X_all))
+        sub_sids = [norm_all[i] for i in idx_all]
+        perm_mode = _infer_contrast_perm_mode(y_sub.tolist(), sub_sids)
+
         n_fp = min(int(n_perms), 500)
-        max_t2 = np.empty((n_fp,), dtype=np.float64)
-        for p in range(n_fp):
-            perm = rng.permutation(n_sub)
-            t2_p = _vertex_hotelling_t2(X_sub[perm[:na]], X_sub[perm[na:]])
-            max_t2[p] = float(np.max(t2_p)) if len(t2_p) else 0.0
-        # p_fwer[v] = (1 + #{max_t2 >= t2[v]}) / (n_fp + 1)
-        p_fwer = (1.0 + np.sum(max_t2[:, None] >= t2[None, :] - 1e-12, axis=0)) / float(n_fp + 1)
+        max_t2_list = []
+        for _ in range(n_fp):
+            yp = _permute_labels_array(y_sub, sub_sids, perm_mode, rng)
+            if int(np.sum(yp == 0)) < 2 or int(np.sum(yp == 1)) < 2:
+                continue
+            t2_p = _vertex_hotelling_t2(X_sub[yp == 0], X_sub[yp == 1])
+            max_t2_list.append(float(np.max(t2_p)) if len(t2_p) else 0.0)
+        if max_t2_list:
+            max_t2 = np.asarray(max_t2_list, dtype=np.float64)
+            p_fwer = (1.0 + np.sum(max_t2[:, None] >= t2[None, :] - 1e-12, axis=0)) / float(len(max_t2) + 1)
 
     sig_mask = (p_fdr < float(alpha)).astype(np.float64)
     return {
@@ -1000,9 +1117,9 @@ def compute_group_stats(node):
     if is_two_way and len(set(labels_b)) < 2:
         raise RuntimeError(f"'{fb_name}' needs at least 2 distinct levels in 2-Way mode (found {sorted(set(labels_b))}).")
 
-    # Detect repeated Subject IDs (split-plot / mixed repeated-measures design)
-    sids = [r["subject_id"] for r in rows_inc]
-    has_repeated = is_two_way and all(bool(s) for s in sids) and (len(set(sids)) < len(sids))
+    # Detect repeated Subject IDs (handles both 2-way split-plot and 1-way repeated scans)
+    sids_raw = [r["subject_id"] for r in rows_inc]
+    sids, has_repeated = _normalize_subject_ids(sids_raw, len(rows_inc))
 
     # Load 3D resampled shapes for included subjects (N_inc, V, 3)
     inc_indices = [r["idx"] for r in rows_inc]
@@ -1052,20 +1169,20 @@ def compute_group_stats(node):
     mask_a = np.array([x == level_a for x in c_labels], dtype=bool)
     mask_b = np.array([x == level_b for x in c_labels], dtype=bool)
 
-    # Gate 1b: Multivariate PC test on active contrast factor
-    mv_test = _multivariate_pc_test(Z_k, c_labels, n_perms, rng)
+    # Gate 1b: Multivariate PC test on active contrast factor (subject-aware permutation)
+    mv_test = _multivariate_pc_test(Z_k, c_labels, n_perms, rng, subject_ids=sids)
 
-    # Gate 2: Mode-by-mode univariate tests + FDR
+    # Gate 2: Mode-by-mode univariate tests + FDR (subject-aware permutation)
     mode_rows = _mode_by_mode_tests(
         Z_k, c_labels, labels_a, labels_b, is_two_way, has_repeated, sids, n_perms, rng
     )
 
-    # Gate 3: Cross-Validated Regularized LDA on Level A vs Level B
-    lda_res = _binary_lda_analysis(Z_k, mask_a, mask_b, ssm["modes"], n_perms, rng)
+    # Gate 3: Cross-Validated Regularized LDA on Level A vs Level B (LOSO-CV when repeated)
+    lda_res = _binary_lda_analysis(Z_k, mask_a, mask_b, ssm["modes"], n_perms, rng, subject_ids=sids)
 
     # Gate 4: Localized Vertex-Wise Surface Testing on Level A vs Level B
     vtx_res = _vertex_wise_contrast(
-        X_all, mask_a, mask_b, tmpl["points"], tmpl["faces"], alpha, do_fwer, n_perms, rng
+        X_all, mask_a, mask_b, tmpl["points"], tmpl["faces"], alpha, do_fwer, n_perms, rng, subject_ids=sids
     )
 
     # Gate 5: Centroid Size / Allometry Check
@@ -1121,7 +1238,8 @@ def format_group_stats_report(res):
         scheme = "Mixed Repeated-Measures (Split-Plot)" if res["has_repeated"] else "Independent 2-Way (Type II RRPP)"
         lines.append(f"Design: 2-Way ({fa} x {fb}) | {scheme} | N={res['n_included']}/{res['n_total']} | K={res['k_modes']} PCs | {res['n_perms']} perms")
     else:
-        lines.append(f"Design: 1-Way ({fa}) | N={res['n_included']}/{res['n_total']} | K={res['k_modes']} PCs | {res['n_perms']} perms")
+        rep_tag = " | Repeated-Subject Blocked" if res["has_repeated"] else ""
+        lines.append(f"Design: 1-Way ({fa}){rep_tag} | N={res['n_included']}/{res['n_total']} | K={res['k_modes']} PCs | {res['n_perms']} perms")
 
     lines.append("")
     lines.append("1. Omnibus Full-3V Procrustes ANOVA (RRPP):")
@@ -1144,9 +1262,11 @@ def format_group_stats_report(res):
     lda = res["lda"]
     if lda["valid"]:
         lsig = " *" if lda["p_perm"] < res["alpha"] else ""
+        cv_lbl = lda.get("cv_scheme", "LOO-CV")
+        pm_lbl = lda.get("perm_scheme", "free")
         lines.append(
-            f"   Regularized LDA: LOO-CV Acc = {lda['loo_acc']*100:.1f}%, AUC = {lda['loo_auc']:.3f}, "
-            f"Mahalanobis D^2 = {lda['mahalanobis_d2']:.2f}, p = {lda['p_perm']:.4f}{lsig}"
+            f"   Regularized LDA: {cv_lbl} Acc = {lda['loo_acc']*100:.1f}%, AUC = {lda['loo_auc']:.3f}, "
+            f"Mahalanobis D^2 = {lda['mahalanobis_d2']:.2f}, p = {lda['p_perm']:.4f} ({pm_lbl}){lsig}"
         )
     v = res["vertex"]
     v_line = (
@@ -1210,12 +1330,19 @@ def export_group_stats_button(kwargs):
         for k, t in res["proc_anova"]["terms"].items():
             w.writerow(["procrustes_anova_rrpp", tmap.get(k, k), f"{t['F']:.6f}", f"{t['df_eff']},{t['df_err']}", f"R2={t['r2']:.6f}", f"{t['p_perm']:.6f}"])
         mv = res["mv_test"]
-        w.writerow(["multivariate_pc", mv["method"], f"{mv['stat']:.6f}", mv["k_modes"], "", f"{mv['p_perm']:.6f}"])
+        w.writerow(["multivariate_pc", mv["method"], f"{mv['stat']:.6f}", mv["k_modes"], f"perm={mv.get('perm_scheme', 'free')}", f"{mv['p_perm']:.6f}"])
         for k, t in res["centroid_size"]["anova"]["terms"].items():
             w.writerow(["centroid_size_allometry", tmap.get(k, k), f"{t['F']:.6f}", f"{t['df_eff']},{t['df_err']}", f"R2={t['r2']:.6f}", f"{t['p_perm']:.6f}"])
         lda = res["lda"]
         if lda["valid"]:
-            w.writerow(["regularized_lda", f"{res['level_a']}_vs_{res['level_b']}", f"D2={lda['mahalanobis_d2']:.6f}", res["k_modes"], f"LOO_acc={lda['loo_acc']:.4f};AUC={lda['loo_auc']:.4f}", f"{lda['p_perm']:.6f}"])
+            cv_lbl = lda.get("cv_scheme", "LOO-CV")
+            pm_lbl = lda.get("perm_scheme", "free")
+            w.writerow([
+                "regularized_lda", f"{res['level_a']}_vs_{res['level_b']}",
+                f"D2={lda['mahalanobis_d2']:.6f}", res["k_modes"],
+                f"{cv_lbl}_acc={lda['loo_acc']:.4f};AUC={lda['loo_auc']:.4f};perm={pm_lbl}",
+                f"{lda['p_perm']:.6f}",
+            ])
         v = res["vertex"]
         w.writerow(["vertex_wise", f"{res['level_a']}_vs_{res['level_b']}", f"mean_diff_mm={float(np.mean(v['diff_mm'])):.6f}", len(v["diff_mm"]), f"sig_fdr={v['n_sig_fdr']} ({v['pct_sig_fdr']:.2f}%)", f"alpha={res['alpha']}"])
 

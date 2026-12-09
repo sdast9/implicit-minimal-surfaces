@@ -1,23 +1,17 @@
 """Build script for Sop: stevenabramowitch::dev::ImplicitMinimalSurfaces::1.0 (.hdanc).
 
-Run via hython from the repository root:
-    hython houdini_hda/build_hda.py
-
-Or inside Houdini's Python Shell:
-    exec(open("/path/to/implicit-minimal-surfaces/houdini_hda/build_hda.py").read())
+Run inside Houdini (or hython):
+    exec(open("/Users/stevenabramowitch/Downloads/deformetrica_alt/houdini_hda/build_hda.py").read())
 
 Creates:
-    houdini_hda/sop_stevenabramowitch.dev.ImplicitMinimalSurfaces.1.0.hdanc
+    /Users/stevenabramowitch/Downloads/deformetrica_alt/houdini_hda/
+        sop_stevenabramowitch.dev.ImplicitMinimalSurfaces.1.0.hdanc
 """
 
 import os
 import hou
 
-SCRIPT_DIR = (
-    os.path.dirname(os.path.abspath(__file__))
-    if "__file__" in globals()
-    else os.path.abspath("houdini_hda")
-)
+SCRIPT_DIR = "/Users/stevenabramowitch/Downloads/deformetrica_alt/houdini_hda"
 SRC_DIR = os.path.join(SCRIPT_DIR, "src")
 HDA_FILE = os.path.join(
     SCRIPT_DIR,
@@ -25,7 +19,10 @@ HDA_FILE = os.path.join(
 )
 NODE_TYPE_NAME = "stevenabramowitch::dev::ImplicitMinimalSurfaces::1.0"
 NODE_LABEL = "Implicit Minimal Surfaces (Dev)"
-DEFAULT_BINARY = ""
+DEFAULT_BINARY = (
+    "/Users/stevenabramowitch/Downloads/deformetrica_alt/"
+    "implicit-minimal-surfaces/build/bin/implicit-minimal-matcher"
+)
 
 
 def _assemble_python_module():
@@ -640,7 +637,6 @@ def _build_parm_template_group():
     p_gsfb.setJoinWithNext(True)
     mp_gs.addParmTemplate(p_gsfb)
     p_gsid = hou.StringParmTemplate("gs_subj_id#", "Subject ID (Paired)", 1, default_value=("",))
-    p_gsid.setConditional(hou.parmCondType.HideWhen, "{ gs_design != two_way }")
     p_gsid.setJoinWithNext(True)
     mp_gs.addParmTemplate(p_gsid)
     mp_gs.addParmTemplate(hou.ToggleParmTemplate("gs_include#", "Include", default_value=True))
@@ -796,7 +792,7 @@ _PARM_HELP = {
     ),
     "matcher_bin": (
         "Path to the compiled 'implicit-minimal-matcher' command-line solver. "
-        "Leave blank to auto-detect from $IMS_MATCHER_BIN, ../build/bin/implicit-minimal-matcher relative to this HDA, or PATH."
+        "Leave at the default unless you moved or rebuilt the project in a different folder."
     ),
     "work_dir": (
         "Folder where exported input meshes, solver logs, and output VTK/SSM files are saved. "
@@ -1072,7 +1068,7 @@ _PARM_HELP = {
     "gs_subj_name#": "Subject name matching atlas_report.json / subjects/*_resampled.vtk.",
     "gs_factor_a#": "Factor A level for this subject (e.g., 'Control', 'Patient').",
     "gs_factor_b#": "Factor B level for this subject in 2-Way factorial designs (e.g., 'Baseline', 'Loaded').",
-    "gs_subj_id#": "Optional subject/patient identifier for repeated-measures 2-Way designs. When identical IDs appear across Factor B levels, whole-plot / split-plot permutations are used automatically.",
+    "gs_subj_id#": "Optional subject/patient identifier for repeated scans or paired designs. When identical IDs repeat, Leave-One-Subject-Out CV (LOSO-CV) and subject-restricted (whole-plot / split-plot) permutations are used automatically.",
     "gs_include#": "Uncheck to exclude this subject from the statistical comparison without rebuilding the Atlas.",
     "gs_k_modes": "Number of leading PCA modes used for Hotelling's T^2 / Pillai's trace, mode-by-mode tests, and Regularized LDA (0 = automatically use the Parallel Analysis retained mode count).",
     "gs_n_perms": "Number of permutations for RRPP Procrustes ANOVA, Hotelling's T^2 / Pillai's trace, per-mode tests, and LDA significance (default 1000).",
@@ -1082,7 +1078,7 @@ _PARM_HELP = {
     "gs_contrast_factor": "Which factor defines the pairwise Level A vs Level B contrast for LDA, vertex-wise surface testing, and viewport morphing in 2-Way designs.",
     "gs_level_a": "First level for the pairwise contrast (leave blank to automatically pick the first sorted level).",
     "gs_level_b": "Second level for the pairwise contrast (leave blank to automatically pick the second sorted level).",
-    "gs_run_btn": "Run 1-Way or 2-Way RRPP Procrustes ANOVA, multivariate PC test, FDR mode-by-mode tests, LOO-CV Regularized LDA, vertex-wise Hotelling's T^2, and centroid-size check.",
+    "gs_run_btn": "Run 1-Way or 2-Way RRPP Procrustes ANOVA, multivariate PC test, FDR mode-by-mode tests, LOO/LOSO-CV Regularized LDA, vertex-wise Hotelling's T^2, and centroid-size check.",
     "gs_export_btn": "Export group_stats_summary.csv, group_modes.csv, group_vertex_stats.vtk, and per-level mean VTKs into <atlas_dir>/group_stats_export/.",
     "gs_report": "Summary of omnibus RRPP Procrustes ANOVA, multivariate PC test, centroid-size allometry check, cross-validated LDA, vertex-wise FDR hits, and mode-by-mode tests.",
     "gs_map_layout": "Viewport layout when Explorer View is set to 'Group Comparison Map': Mean Atlas Difference Map, Side-by-Side (Level A | Diff | Level B), or Overlay.",
