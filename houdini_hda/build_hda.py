@@ -26,7 +26,7 @@ DEFAULT_BINARY = (
 
 
 def _assemble_python_module():
-    order = ["ims_io.py", "ims_topology.py", "ims_group_stats.py", "ims_runner.py", "ims_cook.py"]
+    order = ["ims_io.py", "ims_topology.py", "ims_stats_core.py", "ims_group_stats.py", "ims_runner.py", "ims_cook.py"]
     parts = [
         '"""Bundled PythonModule for stevenabramowitch::dev::ImplicitMinimalSurfaces::1.0."""\n'
     ]
@@ -59,7 +59,7 @@ for _pname in (
     "atlas_qa_display", "atlas_qa_color", "atlas_qa_color_scale",
     "atlas_qa_color_max", "atlas_qa_pattern_freq", "atlas_qa_subject_alpha",
     "atlas_pca_k", "atlas_pca_recon_layout",
-    "gs_map_layout", "gs_map_color",
+    "gs_target_field", "gs_map_layout", "gs_map_color",
     "gs_morph_mode", "gs_morph_t", "gs_morph_exag",
     "project_color_residual",
 ):
@@ -458,6 +458,10 @@ def _build_parm_template_group():
     tab_at.addParmTemplate(_btn("reset_pca_btn", "Reset PCA Modes", "hou.phm().reset_pca_modes(kwargs)", join=True))
     tab_at.addParmTemplate(_btn("export_pca_btn", "Export Mode VTKs (±SD)", "hou.phm().export_pca_modes_button(kwargs)", join=True))
     tab_at.addParmTemplate(_btn("export_qa_btn", "Export Cohort QA (CSV + VTKs)", "hou.phm().export_cohort_qa_button(kwargs)"))
+    p_svs = hou.IntParmTemplate("ssm_val_samples", "Specificity Samples (M)", 1, default_value=(200,), min=20, max=2000)
+    p_svs.setJoinWithNext(True)
+    tab_at.addParmTemplate(p_svs)
+    tab_at.addParmTemplate(_btn("ssm_val_btn", "Run SSM Validation Triad", "hou.phm().run_ssm_validation_button(kwargs)"))
 
     tab_at.addParmTemplate(hou.SeparatorParmTemplate("sep_at_subj"))
     _subj_hide = "{ atlas_view != correspondence_qa atlas_view != subject_morph atlas_view != pca_recon }"
@@ -610,6 +614,26 @@ def _build_parm_template_group():
     p_gfb.setConditional(hou.parmCondType.HideWhen, "{ gs_design != two_way }")
     tab_gs.addParmTemplate(p_gfb)
 
+    p_gcn = hou.StringParmTemplate("gs_cov_name", "Covariate Name (optional)", 1, default_value=("",))
+    p_gcn.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gcn)
+    p_gcallo = hou.ToggleParmTemplate("gs_cov_allometry", "Control log(CentroidSize)", default_value=False)
+    p_gcallo.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gcallo)
+    tab_gs.addParmTemplate(hou.ToggleParmTemplate("gs_longitudinal", "Longitudinal (Group*Time)", default_value=False))
+
+    tab_gs.addParmTemplate(hou.MenuParmTemplate(
+        "gs_target_field", "Target Response Field",
+        menu_items=("3d_shape", "wall_thickness_mm", "mean_curvature", "gaussian_curvature"),
+        menu_labels=(
+            "3D Shape Coordinates (Full SSM)",
+            "Local Wall Thickness (mm, Ray-Cast)",
+            "Mean Curvature (H, Cotangent)",
+            "Gaussian Curvature (K, Gauss-Bonnet)",
+        ),
+        default_value=0,
+    ))
+
     p_gcsv = hou.StringParmTemplate(
         "gs_csv_path", "Group CSV File", 1, default_value=("",),
         string_type=hou.stringParmType.FileReference,
@@ -639,6 +663,9 @@ def _build_parm_template_group():
     p_gsid = hou.StringParmTemplate("gs_subj_id#", "Subject ID (Paired)", 1, default_value=("",))
     p_gsid.setJoinWithNext(True)
     mp_gs.addParmTemplate(p_gsid)
+    p_gscv = hou.StringParmTemplate("gs_cov_val#", "Covariate", 1, default_value=("",))
+    p_gscv.setJoinWithNext(True)
+    mp_gs.addParmTemplate(p_gscv)
     mp_gs.addParmTemplate(hou.ToggleParmTemplate("gs_include#", "Include", default_value=True))
     tab_gs.addParmTemplate(mp_gs)
 
@@ -689,20 +716,30 @@ def _build_parm_template_group():
     tab_gs.addParmTemplate(p_gsml)
     tab_gs.addParmTemplate(hou.MenuParmTemplate(
         "gs_map_color", "Group Map Coloring",
-        menu_items=("signed_normal_mm", "mean_diff_mm", "fdr_sig_mask", "vertex_t2"),
+        menu_items=(
+            "signed_normal_mm", "mean_diff_mm", "fdr_sig_mask", "vertex_t2",
+            "cov_slope_mm", "scalar_field_diff", "scalar_field_sig",
+        ),
         menu_labels=(
             "Signed Normal Difference (mm, Cool-Warm)",
             "Mean Difference Magnitude (mm, Viridis)",
             "FDR Significance Mask (p_FDR < Alpha)",
             "Vertex-Wise Hotelling T^2",
+            "Covariate Slope (mm per SD, Cool-Warm)",
+            "Scalar Field Diff (Thickness / Curvature)",
+            "Scalar Field FDR Significance",
         ),
         default_value=0,
     ))
 
     p_gsmm = hou.MenuParmTemplate(
         "gs_morph_mode", "Group Morph Axis",
-        menu_items=("mean_diff", "lda_axis"),
-        menu_labels=("Group Mean Difference (A -> B)", "Regularized LDA Discriminant Axis"),
+        menu_items=("mean_diff", "lda_axis", "cov_slope"),
+        menu_labels=(
+            "Group Mean Difference (A -> B)",
+            "Regularized LDA Discriminant Axis",
+            "Continuous Covariate Slope (-2 SD -> +2 SD)",
+        ),
         default_value=0,
     )
     p_gsmm.setJoinWithNext(True)
@@ -732,6 +769,13 @@ def _build_parm_template_group():
 
     tab_slv.addParmTemplate(_btn("check_topo_btn", "Run Topology Pre-Flight", "hou.phm().check_topology(kwargs)", join=True))
     tab_slv.addParmTemplate(hou.ToggleParmTemplate("show_boundary_loops", "Highlight Boundary Loops", default_value=False))
+    p_tdi = hou.ToggleParmTemplate("topo_drop_islands", "Drop Floating Islands", default_value=True)
+    p_tdi.setJoinWithNext(True)
+    tab_slv.addParmTemplate(p_tdi)
+    p_tmhd = hou.FloatParmTemplate("topo_max_hole_diam", "Max Hole Diam to Cap (mm, 0=off)", 1, default_value=(0.0,), min=0.0, max=100.0)
+    p_tmhd.setJoinWithNext(True)
+    tab_slv.addParmTemplate(p_tmhd)
+    tab_slv.addParmTemplate(_btn("clean_topo_btn", "Auto-Clean Small Defects", "hou.phm().clean_topology_button(kwargs)"))
     p_trep = hou.StringParmTemplate("topology_report", "Topology Pre-Flight", 1, default_value=("",))
     p_trep.setTags({"editor": "1", "editorlines": "4-8"})
     tab_slv.addParmTemplate(p_trep)
@@ -1142,6 +1186,21 @@ _PARM_HELP = {
         "Compute Leave-One-Out (LOO) generalization error curves in ssm_model.json during SSM builds. "
         "Off by default (--no-loo) for fastest SSM generation; enable when you need LOO generalization metrics."
     ),
+    "ssm_val_samples": "Number of synthetic Monte Carlo shapes drawn from the fitted Gaussian PCA model to estimate SSM Specificity (mm) per mode count K (default 200).",
+    "ssm_val_btn": "Compute the standard 3-metric SSM Validation Triad (Compactness %, LOO/LOSO Generalization mm, and Monte Carlo Specificity mm), write ssm_validation_triad.csv, and update SSM Summary.",
+    "gs_cov_name": "Optional continuous covariate label (e.g., 'Age', 'BMI', 'Time_Months', 'Load_N'). Values can be entered in the table's Covariate column or read from CSV.",
+    "gs_cov_allometry": "Automatically include log(CentroidSize) as a continuous covariate in Procrustes MANCOVA to control for static allometry (size-related shape variation).",
+    "gs_longitudinal": "Include a Group x Time interaction term in the MANCOVA model when a continuous time covariate is supplied, testing whether groups follow different shape trajectories over time.",
+    "gs_target_field": (
+        "Select which anatomical field to analyze in Group Stats:\n"
+        "- 3D Shape Coordinates: Full 3D vertex coordinates and PCA modes.\n"
+        "- Local Wall Thickness: Ray-cast opposing-wall thickness (mm) per vertex.\n"
+        "- Mean / Gaussian Curvature: Intrinsic cotangent H / Gauss-Bonnet K scalar field per vertex."
+    ),
+    "gs_cov_val#": "Optional numeric covariate value for this subject (e.g., age, BMI, timepoint, or load). Leave blank if unused.",
+    "topo_drop_islands": "When running Auto-Clean Small Defects, remove disconnected small floating mesh islands and keep only the largest connected component.",
+    "topo_max_hole_diam": "Maximum boundary loop diameter (mm) to automatically cap with a centroid fan during Auto-Clean Small Defects (0 = leave all holes open).",
+    "clean_topo_btn": "Run automated small-defect topological pre-cleaning on wired inputs (removing floating islands and capping small pinholes) and write *_cleaned.vtk files into <work_dir>/cleaned_inputs/ with a before/after (V, F, comp, g, b) audit.",
     "extra_cli_args": "Advanced: any additional command-line flags passed straight through to implicit-minimal-matcher.",
 }
 

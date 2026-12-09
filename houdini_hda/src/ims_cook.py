@@ -1248,7 +1248,7 @@ def _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm):
 
 
 def _cook_atlas_group_map(node, geo, tmpl):
-    """Viewport Group Comparison Map (Difference Magnitude, Signed Normal, FDR Significance, T^2)."""
+    """Viewport Group Comparison Map (Difference, Signed Normal, FDR, T^2, Covariate Slope, Scalar Field)."""
     res = get_cached_group_stats(node)
     if res is None:
         populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
@@ -1262,6 +1262,8 @@ def _cook_atlas_group_map(node, geo, tmpl):
     cmode = node.parm("gs_map_color").evalAsString() if node.parm("gs_map_color") else "signed_normal_mm"
     alpha_ov = float(node.evalParm("atlas_qa_subject_alpha")) if node.parm("atlas_qa_subject_alpha") else 0.45
     use_fixed, fixed_max = _qa_color_bounds(node)
+    ss = res.get("scalar_stats")
+    csl = res.get("cov_slope")
 
     if cmode == "mean_diff_mm":
         vmin_u, vmax_u = 0.0, (fixed_max if use_fixed else float(np.max(v["diff_mm"])) if len(v["diff_mm"]) else 1.0)
@@ -1276,6 +1278,24 @@ def _cook_atlas_group_map(node, geo, tmpl):
         gray = np.array([0.72, 0.72, 0.72], dtype=np.float32)
         map_col = np.where(sig[:, None], base_col, gray[None, :]).astype(np.float32)
         vmax_u = float(vabs) if vabs is not None else (float(np.percentile(np.abs(v["signed_mm"]), 98.0)) if len(v["signed_mm"]) else 1.0)
+        vmin_u = -vmax_u
+    elif cmode == "cov_slope_mm" and csl is not None:
+        vabs = fixed_max if use_fixed else None
+        map_col = diverging_scalar_to_rgb(csl["signed_slope_mm"], vabs=vabs)
+        vmax_u = float(vabs) if vabs is not None else (float(np.percentile(np.abs(csl["signed_slope_mm"]), 98.0)) if len(csl["signed_slope_mm"]) else 1.0)
+        vmin_u = -vmax_u
+    elif cmode == "scalar_field_diff" and ss is not None:
+        vabs = fixed_max if use_fixed else None
+        map_col = diverging_scalar_to_rgb(ss["diff_scalar"], vabs=vabs)
+        vmax_u = float(vabs) if vabs is not None else (float(np.percentile(np.abs(ss["diff_scalar"]), 98.0)) if len(ss["diff_scalar"]) else 1.0)
+        vmin_u = -vmax_u
+    elif cmode == "scalar_field_sig" and ss is not None:
+        vabs = fixed_max if use_fixed else None
+        base_col = diverging_scalar_to_rgb(ss["diff_scalar"], vabs=vabs)
+        sig = ss["vertex_sig"] > 0.5
+        gray = np.array([0.72, 0.72, 0.72], dtype=np.float32)
+        map_col = np.where(sig[:, None], base_col, gray[None, :]).astype(np.float32)
+        vmax_u = float(vabs) if vabs is not None else (float(np.percentile(np.abs(ss["diff_scalar"]), 98.0)) if len(ss["diff_scalar"]) else 1.0)
         vmin_u = -vmax_u
     else:  # signed_normal_mm
         vabs = fixed_max if use_fixed else None
@@ -1293,6 +1313,13 @@ def _cook_atlas_group_map(node, geo, tmpl):
     }
     if v["vertex_p_fwer"] is not None:
         v_scalars["vertex_p_fwer"] = v["vertex_p_fwer"]
+    if csl is not None:
+        v_scalars["cov_signed_slope_mm"] = csl["signed_slope_mm"]
+        v_scalars["cov_slope_p_fdr"] = csl["vertex_p_fdr"]
+    if ss is not None:
+        v_scalars[f"{ss['field_name']}_diff"] = ss["diff_scalar"]
+        v_scalars[f"{ss['field_name']}_p_fdr"] = ss["vertex_p_fdr"]
+        v_scalars[f"{ss['field_name']}_sig"] = ss["vertex_sig"]
 
     col_a = np.array([0.16, 0.68, 0.92], dtype=np.float32)
     col_b = np.array([0.96, 0.48, 0.16], dtype=np.float32)
@@ -1320,17 +1347,24 @@ def _cook_atlas_group_map(node, geo, tmpl):
     _set_detail(geo, "gs_color_vmin", float(vmin_u))
     _set_detail(geo, "gs_color_vmax", float(vmax_u))
     for k_term, tinfo in res["proc_anova"]["terms"].items():
-        _set_detail(geo, f"gs_anova_{k_term}_p", float(tinfo["p_perm"]))
-        _set_detail(geo, f"gs_anova_{k_term}_r2", float(tinfo["r2"]))
+        safe_k = "".join(c if (c.isalnum() or c == "_") else "_" for c in k_term)
+        _set_detail(geo, f"gs_anova_{safe_k}_p", float(tinfo["p_perm"]))
+        _set_detail(geo, f"gs_anova_{safe_k}_r2", float(tinfo["r2"]))
     if res["lda"]["valid"]:
         _set_detail(geo, "gs_lda_loo_acc", float(res["lda"]["loo_acc"]))
         _set_detail(geo, "gs_lda_loo_auc", float(res["lda"]["loo_auc"]))
         _set_detail(geo, "gs_lda_p_perm", float(res["lda"]["p_perm"]))
+    if csl is not None:
+        _set_detail(geo, "gs_cov_name", csl["cov_name"])
+        _set_detail(geo, "gs_cov_n_sig_fdr", int(csl["n_sig_fdr"]))
+    if ss is not None:
+        _set_detail(geo, "gs_scalar_field", ss["field_name"])
+        _set_detail(geo, "gs_scalar_n_sig_fdr", int(ss["n_sig_fdr"]))
     return True
 
 
 def _cook_atlas_group_morph(node, geo, tmpl):
-    """Live morph between Level A and Level B along Mean Difference or LDA Discriminant Axis."""
+    """Live morph between Level A and Level B, LDA Discriminant Axis, or Continuous Covariate Slope."""
     res = get_cached_group_stats(node)
     if res is None:
         populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
@@ -1343,6 +1377,26 @@ def _cook_atlas_group_morph(node, geo, tmpl):
     mmode = node.parm("gs_morph_mode").evalAsString() if node.parm("gs_morph_mode") else "mean_diff"
     t = float(np.clip(node.evalParm("gs_morph_t"), 0.0, 1.0)) if node.parm("gs_morph_t") else 0.5
     exag = float(max(0.1, node.evalParm("gs_morph_exag"))) if node.parm("gs_morph_exag") else 1.0
+    csl = res.get("cov_slope")
+
+    if mmode == "cov_slope" and csl is not None:
+        mid = tmpl_pts
+        delta = 4.0 * csl["slope_per_sd"]
+        pts = mid + ((t - 0.5) * exag) * delta
+        disp_mm = np.linalg.norm(pts - mid, axis=1)
+        col = scalar_to_rgb(disp_mm, vmin=0.0, vmax=max(1e-6, float(np.max(np.linalg.norm(0.5 * exag * delta, axis=1)))))
+        geo.clear()
+        _append_mesh_part(
+            geo, pts, tmpl_faces, "group_morph",
+            colors=col, alpha=1.0,
+            scalars={"group_morph_disp_mm": disp_mm, "cov_signed_slope_mm": csl["signed_slope_mm"], "cov_slope_p_fdr": csl["vertex_p_fdr"]},
+        )
+        _set_detail(geo, "gs_ready", True)
+        _set_detail(geo, "gs_morph_mode", "cov_slope")
+        _set_detail(geo, "gs_cov_name", csl["cov_name"])
+        _set_detail(geo, "gs_morph_t", t)
+        _set_detail(geo, "gs_morph_exag", exag)
+        return True
 
     mid = 0.5 * (v["mean_a"] + v["mean_b"])
     if mmode == "lda_axis" and res["lda"]["valid"] and res["lda"]["axis_3d"] is not None:
@@ -1350,7 +1404,6 @@ def _cook_atlas_group_morph(node, geo, tmpl):
     else:
         delta = v["diff_vec"]
 
-    # t = 0 -> Level A (exaggerated around midpoint), t = 0.5 -> midpoint, t = 1 -> Level B
     pts = mid + ((t - 0.5) * exag) * delta
     disp_mm = np.linalg.norm(pts - (mid - 0.5 * exag * delta), axis=1)
     col = scalar_to_rgb(disp_mm, vmin=0.0, vmax=max(1e-6, float(np.max(np.linalg.norm(exag * delta, axis=1)))))
@@ -1490,6 +1543,19 @@ def _cook_project(node, geo):
             for key in ("meanResidualMM", "medianResidualMM", "p95ResidualMM", "maxResidualMM", "mahalanobisDist"):
                 if key in pdata:
                     _set_detail(geo, key, float(pdata[key]))
+            # Auto-score against saved group_classifier.json if present in atlas_dir
+            atlas_d = meta.get("atlas_dir", "") or _atlas_dir_for_node(node)
+            cls_path = os.path.join(atlas_d, "group_stats_export", "group_classifier.json") if atlas_d else ""
+            scores = pdata.get("pcScores") or pdata.get("pc_scores") or pdata.get("scores")
+            if cls_path and os.path.isfile(cls_path) and isinstance(scores, list) and scores:
+                cls_res = score_projected_subject(scores, load_group_classifier(cls_path))
+                if cls_res is not None:
+                    pred = cls_res["predicted_class"]
+                    _set_detail(geo, "cls_predicted_class", str(pred))
+                    _set_detail(geo, "cls_lda_score", float(cls_res["lda_score"]))
+                    _set_detail(geo, "cls_posterior_pred", float(cls_res["posterior"][pred]))
+                    _set_detail(geo, "cls_mahal_d_a", float(cls_res["mahalanobis_d"][cls_res["level_a"]]))
+                    _set_detail(geo, "cls_mahal_d_b", float(cls_res["mahalanobis_d"][cls_res["level_b"]]))
         except Exception:
             pass
     return True

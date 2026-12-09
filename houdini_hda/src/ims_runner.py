@@ -21,7 +21,10 @@ import numpy as np
 import hou
 
 
-DEFAULT_BINARY = ""
+DEFAULT_BINARY = (
+    "/Users/stevenabramowitch/Downloads/deformetrica_alt/"
+    "implicit-minimal-surfaces/build/bin/implicit-minimal-matcher"
+)
 
 _PROCS = {}          # node.path() -> dict(proc, start, log, mode, out_dir, metrics_json)
 _CALLBACK_ON = [False]
@@ -33,33 +36,7 @@ _CALLBACK_ON = [False]
 
 def _binary_path(node):
     p = node.evalParm("matcher_bin").strip()
-    if p:
-        return os.path.expanduser(p)
-    env_bin = os.environ.get("IMS_MATCHER_BIN", "").strip()
-    if env_bin:
-        return os.path.expanduser(env_bin)
-    exe_name = (
-        "implicit-minimal-matcher.exe"
-        if platform.system() == "Windows"
-        else "implicit-minimal-matcher"
-    )
-    try:
-        defn = node.type().definition()
-        if defn is not None:
-            hda_dir = os.path.dirname(os.path.abspath(defn.libraryFilePath()))
-            for rel in (
-                os.path.join("..", "build", "bin", exe_name),
-                os.path.join("..", "implicit-minimal-surfaces", "build", "bin", exe_name),
-            ):
-                candidate = os.path.normpath(os.path.join(hda_dir, rel))
-                if os.path.isfile(candidate):
-                    return candidate
-    except Exception:
-        pass
-    found = shutil.which(exe_name)
-    if found:
-        return found
-    return DEFAULT_BINARY or exe_name
+    return os.path.expanduser(p) if p else DEFAULT_BINARY
 
 
 def _work_dir(node):
@@ -200,6 +177,40 @@ def check_topology(kwargs):
         lines.append(f"\nOK: All wired inputs match (g={ref_genus}, b={ref_bnd}).")
 
     _set_parm_safe(node, "topology_report", "\n".join(lines))
+
+
+def clean_topology_button(kwargs):
+    """Run automated small-defect pre-cleaning (islands + small pinholes) on wired inputs."""
+    node = kwargs["node"]
+    inputs = [inp for inp in node.inputs() if inp is not None]
+    if not inputs:
+        _set_parm_safe(node, "topology_report", "No SOP inputs wired to clean.")
+        return
+    max_diam = float(node.evalParm("topo_max_hole_diam")) if node.parm("topo_max_hole_diam") else 0.0
+    drop_isl = bool(node.evalParm("topo_drop_islands")) if node.parm("topo_drop_islands") else True
+    out_dir = os.path.join(_work_dir(node), "cleaned_inputs")
+    os.makedirs(out_dir, exist_ok=True)
+
+    lines = [f"Small-Defect Pre-Cleaning (drop_islands={drop_isl}, max_hole_diam={max_diam:g}):"]
+    for i, inp in enumerate(inputs):
+        m = _mesh_from_hou_geo(inp.geometry())
+        if m is None or len(m["points"]) == 0:
+            lines.append(f"  In{i} [{inp.name()}]: <empty>")
+            continue
+        res = clean_mesh_small_defects_np(m["points"], m["faces"], drop_islands=drop_isl, max_hole_diam=max_diam)
+        b_st, a_st = res["before"], res["after"]
+        safe = "".join(c if (c.isalnum() or c in "_-") else "_" for c in inp.name())
+        out_vtk = os.path.join(out_dir, f"{i:02d}_{safe}_cleaned.vtk")
+        write_vtk_polydata(out_vtk, res["points"], res["faces"], title=f"Cleaned {inp.name()}")
+        lines.append(
+            f"  In{i} [{inp.name()}]: "
+            f"BEFORE(V={b_st['V']},F={b_st['F']},c={b_st['components']},g={b_st['genus']},b={b_st['boundary_loops']}) -> "
+            f"AFTER(V={a_st['V']},F={a_st['F']},c={a_st['components']},g={a_st['genus']},b={a_st['boundary_loops']}) "
+            f"[islands-{res['islands_removed']}, holes_capped={res['holes_capped']}]"
+        )
+    lines.append(f"Saved cleaned VTK meshes -> {out_dir}")
+    _set_parm_safe(node, "topology_report", "\n".join(lines))
+    _set_parm_safe(node, "status", f"Cleaned {len(inputs)} input mesh(es) -> cleaned_inputs/")
 
 
 # ---------------------------------------------------------------------------
@@ -744,6 +755,34 @@ def run_mc_noise_filter_button(kwargs):
     _bump_result_version(node)
 
 
+def run_ssm_validation_button(kwargs):
+    """Compute 3-Metric SSM Validation Triad (Compactness, Generalization, Specificity) & export CSV."""
+    node = kwargs["node"]
+    atlas_dir = _atlas_dir_for_node(node)
+    entries = _get_subject_entries(node, atlas_dir)
+    if len(entries) < 3:
+        _msg("SSM Validation Triad requires at least 3 Atlas subjects.", hou.severityType.Warning)
+        return
+    X_list = []
+    for idx, ent in enumerate(entries):
+        m = _cached_mesh(node, f"qa_def_{idx}", ent["path"])
+        if m is None:
+            _msg(f"Missing resampled subject mesh: {ent['path']}", hou.severityType.Warning)
+            return
+        X_list.append(m["points"])
+    X_all = np.asarray(X_list, dtype=np.float64)
+    n_syn = int(node.evalParm("ssm_val_samples")) if node.parm("ssm_val_samples") else 200
+    seed = int(node.evalParm("mc_seed")) if node.parm("mc_seed") else 42
+    triad = compute_ssm_validation_triad(X_all, n_specificity_samples=n_syn, seed=seed)
+    csv_out = export_ssm_validation_csv(triad, os.path.join(atlas_dir, "ssm_validation_triad.csv"))
+    rep = format_ssm_validation_report(triad)
+    prev = node.evalParm("ssm_summary").strip() if node.parm("ssm_summary") else ""
+    if "SSM Validation Triad" in prev:
+        prev = prev.split("\n\nSSM Validation Triad", 1)[0]
+    _set_parm_safe(node, "ssm_summary", (prev + "\n\n" + rep).strip())
+    _set_parm_safe(node, "status", f"Exported SSM Validation Triad -> {os.path.basename(csv_out)}")
+
+
 def sync_atlas_ui(node, export_vtks=False):
     """Update ssm_active_modes (hiding unused/noise Mode sliders) and ssm_summary from ssm_modes.bin."""
     atlas_dir = _atlas_dir_for_node(node)
@@ -1276,6 +1315,24 @@ def _summarize_run_output(mode, rc, log_path, report_json, elapsed):
                     )
                     if "mahalanobisDist" in data:
                         body.append(f"Mahalanobis Distance: {data['mahalanobisDist']:.3f}")
+                    # Auto-score against saved group_classifier.json if present
+                    scores = data.get("pcScores") or data.get("scores")
+                    proj_dir = os.path.dirname(os.path.abspath(report_json))
+                    meta_p = os.path.join(proj_dir, ".ims_run_meta.json")
+                    if isinstance(scores, list) and scores and os.path.isfile(meta_p):
+                        try:
+                            with open(meta_p, "r", encoding="utf-8") as mf:
+                                mdata = json.load(mf)
+                            cls_p = os.path.join(mdata.get("atlas_dir", ""), "group_stats_export", "group_classifier.json")
+                            if os.path.isfile(cls_p):
+                                cls_res = score_projected_subject(scores, load_group_classifier(cls_p))
+                                if cls_res is not None:
+                                    body.append(format_classification_report(cls_res))
+                                    cls_out = os.path.join(proj_dir, f"{mdata.get('stem', 'subject')}_classification.json")
+                                    with open(cls_out, "w", encoding="utf-8") as cf:
+                                        json.dump(cls_res, cf, indent=2)
+                        except Exception:
+                            pass
                 if mode == "atlas" and isinstance(data.get("subjects"), list):
                     body.append("--- Per-Subject Correspondence QA ---")
                     for si, sq in enumerate(data["subjects"]):
