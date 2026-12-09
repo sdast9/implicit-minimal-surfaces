@@ -8,6 +8,7 @@ event-loop poller, cancel, log viewer, result_version bump) and adds:
 - Topology pre-flight report
 """
 
+import csv
 import glob
 import json
 import os
@@ -387,6 +388,127 @@ def export_pca_modes_button(kwargs):
         _msg(f"No SSM model found in {atlas_dir}. Run Atlas & SSM first.", hou.severityType.Warning)
         return
     _set_parm_safe(node, "status", f"Exported {n_files} PCA mode VTKs (+/-{sd_mult} SD) to pca_modes/.")
+
+
+def export_cohort_qa_button(kwargs):
+    """Export full cohort QA summary CSV + per-subject QA-annotated VTK meshes to <atlas_dir>/qa_export/."""
+    node = kwargs["node"]
+    atlas_dir = _atlas_dir_for_node(node)
+    tmpl_path = os.path.join(atlas_dir, "atlas_template.vtk")
+    if not os.path.isfile(tmpl_path):
+        _msg(f"No Atlas template found in {atlas_dir}. Run Atlas & SSM first.", hou.severityType.Warning)
+        return
+
+    tmpl = _cached_mesh(node, "atlas_template", tmpl_path)
+    ssm = _cached_ssm(node, atlas_dir)
+    entries = _get_subject_entries(node, atlas_dir)
+    if not entries:
+        _msg(f"No resampled subjects found in {atlas_dir}/subjects/.", hou.severityType.Warning)
+        return
+
+    qa_dir = os.path.join(atlas_dir, "qa_export")
+    os.makedirs(qa_dir, exist_ok=True)
+    csv_path = os.path.join(qa_dir, "cohort_qa_summary.csv")
+
+    pca_k_req = int(node.evalParm("atlas_pca_k")) if node.parm("atlas_pca_k") else 3
+    fieldnames = [
+        "subject_idx", "subject_name", "has_original_subject", "aligned_exact",
+        "fwd_err_mean_mm", "fwd_err_median_mm", "fwd_err_p95_mm", "fwd_err_max_mm",
+        "rev_err_mean_mm", "rev_err_median_mm", "rev_err_p95_mm", "rev_err_max_mm",
+        "sym_chamfer_mean_mm", "sym_hausdorff_p95_mm", "sym_hausdorff_max_mm",
+        "area_ratio_abs_p95", "local_sym_dir_median", "local_sym_dir_p95", "local_inverted_faces",
+        "pca_k", "pca_var_explained_pct", "pca_err_mean_mm", "pca_err_p95_mm", "pca_err_max_mm",
+        "solver_slices_unique", "solver_slices_total", "solver_missing",
+        "solver_inverted_faces", "solver_total_faces", "solver_sym_dirichlet",
+        "solver_phi_exact", "solver_verdict",
+    ]
+
+    rows = []
+    vtk_written = 0
+    for i, ent in enumerate(entries):
+        b = _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, ent, i, pca_k=pca_k_req)
+        if b is None:
+            continue
+        fwd = b["fwd_err"]
+        rev = b["rev_err"]
+        dist = b["distortion"]
+        pres = b["pca_residual_mm"]
+        sq = b["report"] if isinstance(b["report"], dict) else {}
+        qa_obj = sq.get("qa", {}) if isinstance(sq.get("qa"), dict) else {}
+
+        has_o = bool(b["has_orig"])
+        f_mean = float(np.mean(fwd)) if (has_o and len(fwd)) else 0.0
+        f_med = float(np.median(fwd)) if (has_o and len(fwd)) else 0.0
+        f_p95 = float(np.percentile(fwd, 95.0)) if (has_o and len(fwd)) else 0.0
+        f_max = float(np.max(fwd)) if (has_o and len(fwd)) else 0.0
+        r_mean = float(np.mean(rev)) if (has_o and len(rev)) else 0.0
+        r_med = float(np.median(rev)) if (has_o and len(rev)) else 0.0
+        r_p95 = float(np.percentile(rev, 95.0)) if (has_o and len(rev)) else 0.0
+        r_max = float(np.max(rev)) if (has_o and len(rev)) else 0.0
+
+        row = {
+            "subject_idx": i,
+            "subject_name": b["name"],
+            "has_original_subject": int(has_o),
+            "aligned_exact": int(bool(b["aligned_exact"])),
+            "fwd_err_mean_mm": f"{f_mean:.6f}",
+            "fwd_err_median_mm": f"{f_med:.6f}",
+            "fwd_err_p95_mm": f"{f_p95:.6f}",
+            "fwd_err_max_mm": f"{f_max:.6f}",
+            "rev_err_mean_mm": f"{r_mean:.6f}",
+            "rev_err_median_mm": f"{r_med:.6f}",
+            "rev_err_p95_mm": f"{r_p95:.6f}",
+            "rev_err_max_mm": f"{r_max:.6f}",
+            "sym_chamfer_mean_mm": f"{0.5 * (f_mean + r_mean):.6f}",
+            "sym_hausdorff_p95_mm": f"{max(f_p95, r_p95):.6f}",
+            "sym_hausdorff_max_mm": f"{max(f_max, r_max):.6f}",
+            "area_ratio_abs_p95": f"{float(np.percentile(np.abs(dist['log_area_ratio_f']), 95.0)) if len(dist['log_area_ratio_f']) else 0.0:.6f}",
+            "local_sym_dir_median": f"{float(np.median(dist['sym_dir_f'])) if len(dist['sym_dir_f']) else 2.0:.6f}",
+            "local_sym_dir_p95": f"{float(np.percentile(dist['sym_dir_f'], 95.0)) if len(dist['sym_dir_f']) else 2.0:.6f}",
+            "local_inverted_faces": int(np.sum(dist["inv_face_mask"])),
+            "pca_k": int(b["pca_k_used"]),
+            "pca_var_explained_pct": f"{float(b['pca_var_pct']):.3f}",
+            "pca_err_mean_mm": f"{float(np.mean(pres)) if len(pres) else 0.0:.6f}",
+            "pca_err_p95_mm": f"{float(np.percentile(pres, 95.0)) if len(pres) else 0.0:.6f}",
+            "pca_err_max_mm": f"{float(np.max(pres)) if len(pres) else 0.0:.6f}",
+            "solver_slices_unique": int(sq.get("slicesUnique", 0)),
+            "solver_slices_total": int(sq.get("slicesTotal", 0)),
+            "solver_missing": int(sq.get("missing", 0)),
+            "solver_inverted_faces": int(sq.get("invertedFaces", 0)),
+            "solver_total_faces": int(sq.get("totalFaces", 0)),
+            "solver_sym_dirichlet": f"{float(sq.get('symDirichlet', 0.0)):.6f}",
+            "solver_phi_exact": int(bool(sq.get("phiExact", True))),
+            "solver_verdict": str(qa_obj.get("verdict", "OK")),
+        }
+        rows.append(row)
+
+        safe = "".join(c if (c.isalnum() or c in "_-.") else "_" for c in b["name"]) or f"subject_{i:02d}"
+        vtk_out = os.path.join(qa_dir, f"{safe}_qa.vtk")
+        write_vtk_polydata(
+            vtk_out,
+            b["def_pts"],
+            b["def_faces"],
+            scalars={
+                "surface_error_mm": fwd,
+                "displacement_mm": b["disp_from_mean"],
+                "log_area_ratio": dist["log_area_ratio_v"],
+                "sym_dirichlet": dist["sym_dir_v"],
+                "is_inverted": dist["is_inverted_v"],
+                "pca_residual_mm": pres,
+            },
+            title=f"Correspondence QA: {b['name']}",
+        )
+        vtk_written += 1
+
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    _set_parm_safe(
+        node, "status",
+        f"Exported QA CSV + {vtk_written} VTK(s) -> {qa_dir}",
+    )
 
 
 def run_parallel_analysis_mc(ssm, n_trials=1000, threshold="p95", seed=42, method="permutation"):

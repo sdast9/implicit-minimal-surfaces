@@ -318,6 +318,247 @@ def _nearest_vertex_dist_mm(pts_src, pts_dst):
     return out
 
 
+def _faces_as_tri_array(faces):
+    """Ensure faces are an (F, 3) int32 ndarray (fan-triangulating polygons if needed)."""
+    if isinstance(faces, np.ndarray) and faces.ndim == 2 and faces.shape[1] == 3:
+        return faces.astype(np.int32, copy=False)
+    tris = []
+    if faces is not None:
+        for f in faces:
+            if len(f) == 3:
+                tris.append((int(f[0]), int(f[1]), int(f[2])))
+            elif len(f) > 3:
+                p0 = int(f[0])
+                for k in range(1, len(f) - 1):
+                    tris.append((p0, int(f[k]), int(f[k + 1])))
+    return np.asarray(tris, dtype=np.int32) if tris else np.zeros((0, 3), dtype=np.int32)
+
+
+def _point_to_triangles_dist_mm(query_pts, tri_pts, tri_faces, k_cand=16):
+    """Exact vectorized Ericson (2004) point-to-triangle distance from query_pts (N,3) to mesh."""
+    P = np.asarray(query_pts, dtype=np.float64)
+    V = np.asarray(tri_pts, dtype=np.float64)
+    F = _faces_as_tri_array(tri_faces)
+    n = len(P)
+    if n == 0 or len(V) == 0:
+        return np.zeros((n,), dtype=np.float64)
+    if len(F) == 0:
+        return _nearest_vertex_dist_mm(P, V)
+
+    A_all = V[F[:, 0]]
+    B_all = V[F[:, 1]]
+    C_all = V[F[:, 2]]
+    cent = (A_all + B_all + C_all) / 3.0
+    k = min(int(k_cand), len(F))
+
+    cand_idx = None
+    try:
+        from scipy.spatial import cKDTree
+        _, ci = cKDTree(cent).query(P, k=k)
+        cand_idx = ci[:, None] if k == 1 else np.asarray(ci, dtype=np.int32)
+    except Exception:
+        c_sq = np.sum(cent * cent, axis=1)[None, :]
+        cand_idx = np.empty((n, k), dtype=np.int32)
+        chunk_c = 256
+        for s in range(0, n, chunk_c):
+            e = min(n, s + chunk_c)
+            pc = P[s:e]
+            p_sq = np.sum(pc * pc, axis=1)[:, None]
+            d2 = np.maximum(0.0, p_sq + c_sq - 2.0 * (pc @ cent.T))
+            if k < len(F):
+                cand_idx[s:e] = np.argpartition(d2, k - 1, axis=1)[:, :k]
+            else:
+                cand_idx[s:e] = np.arange(len(F), dtype=np.int32)[None, :]
+
+    out_d2 = np.full((n,), np.inf, dtype=np.float64)
+    chunk = 1024
+    eps = 1e-18
+    for s in range(0, n, chunk):
+        e = min(n, s + chunk)
+        idx = cand_idx[s:e]          # (B, K)
+        p = P[s:e, None, :]          # (B, 1, 3)
+        a = A_all[idx]               # (B, K, 3)
+        b = B_all[idx]
+        c = C_all[idx]
+
+        ab = b - a
+        ac = c - a
+        ap = p - a
+        d1 = np.sum(ab * ap, axis=2)
+        d2 = np.sum(ac * ap, axis=2)
+
+        bp = p - b
+        d3 = np.sum(ab * bp, axis=2)
+        d4 = np.sum(ac * bp, axis=2)
+
+        cp = p - c
+        d5 = np.sum(ab * cp, axis=2)
+        d6 = np.sum(ac * cp, axis=2)
+
+        vc = d1 * d4 - d3 * d2
+        vb = d5 * d2 - d1 * d6
+        va = d3 * d6 - d5 * d4
+
+        # Inside triangle fallback (region 7)
+        denom_f = va + vb + vc
+        denom_f = np.where(np.abs(denom_f) > eps, denom_f, 1.0)
+        v_f = vb / denom_f
+        w_f = vc / denom_f
+        closest = a + ab * v_f[..., None] + ac * w_f[..., None]
+
+        # Edge BC (region 6)
+        m_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+        denom_bc = (d4 - d3) + (d5 - d6)
+        w_bc = np.where(np.abs(denom_bc) > eps, (d4 - d3) / np.where(np.abs(denom_bc) > eps, denom_bc, 1.0), 0.0)
+        closest = np.where(m_bc[..., None], b + (c - b) * w_bc[..., None], closest)
+
+        # Edge AC (region 5)
+        m_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+        denom_ac = d2 - d6
+        w_ac = np.where(np.abs(denom_ac) > eps, d2 / np.where(np.abs(denom_ac) > eps, denom_ac, 1.0), 0.0)
+        closest = np.where(m_ac[..., None], a + ac * w_ac[..., None], closest)
+
+        # Vertex C (region 4)
+        m_c = (d6 >= 0.0) & (d5 <= d6)
+        closest = np.where(m_c[..., None], c, closest)
+
+        # Edge AB (region 3)
+        m_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+        denom_ab = d1 - d3
+        v_ab = np.where(np.abs(denom_ab) > eps, d1 / np.where(np.abs(denom_ab) > eps, denom_ab, 1.0), 0.0)
+        closest = np.where(m_ab[..., None], a + ab * v_ab[..., None], closest)
+
+        # Vertex B (region 2)
+        m_b = (d3 >= 0.0) & (d4 <= d3)
+        closest = np.where(m_b[..., None], b, closest)
+
+        # Vertex A (region 1)
+        m_a = (d1 <= 0.0) & (d2 <= 0.0)
+        closest = np.where(m_a[..., None], a, closest)
+
+        diff = p - closest
+        dist2 = np.sum(diff * diff, axis=2)
+        out_d2[s:e] = np.min(dist2, axis=1)
+
+    p2t = np.sqrt(np.maximum(0.0, out_d2))
+    # Cap with nearest-vertex distance to guard against pathological long-triangle centroids
+    v2v = _nearest_vertex_dist_mm(P, V)
+    return np.minimum(p2t, v2v)
+
+
+def _compute_local_distortion(tmpl_pts, def_pts, faces):
+    """Compute exact per-face and area-weighted per-vertex area ratio, Symmetric Dirichlet, and flips."""
+    T = np.asarray(tmpl_pts, dtype=np.float64)
+    D = np.asarray(def_pts, dtype=np.float64)
+    F = _faces_as_tri_array(faces)
+    n_v = len(D)
+    n_f = len(F)
+    if n_f == 0 or len(T) != n_v:
+        return {
+            "log_area_ratio_v": np.zeros((n_v,), dtype=np.float64),
+            "sym_dir_v": np.full((n_v,), 2.0, dtype=np.float64),
+            "is_inverted_v": np.zeros((n_v,), dtype=np.float64),
+            "log_area_ratio_f": np.zeros((n_f,), dtype=np.float64),
+            "sym_dir_f": np.full((n_f,), 2.0, dtype=np.float64),
+            "inv_face_mask": np.zeros((n_f,), dtype=bool),
+        }
+
+    e1 = T[F[:, 1]] - T[F[:, 0]]
+    e2 = T[F[:, 2]] - T[F[:, 0]]
+    f1 = D[F[:, 1]] - D[F[:, 0]]
+    f2 = D[F[:, 2]] - D[F[:, 0]]
+
+    nt = np.cross(e1, e2)
+    nd = np.cross(f1, f2)
+    a0 = 0.5 * np.linalg.norm(nt, axis=1)
+    a1 = 0.5 * np.linalg.norm(nd, axis=1)
+
+    eps = 1e-18
+    safe_a0 = np.maximum(a0, eps)
+    safe_a1 = np.maximum(a1, eps)
+    area_ratio = np.clip(safe_a1 / safe_a0, 1e-6, 1e6)
+    log_ar_f = np.log2(area_ratio)
+
+    # Exact intrinsic 2D Jacobian in local orthonormal triangle frames
+    u1 = np.maximum(np.linalg.norm(e1, axis=1), eps)
+    u2x = np.sum(e2 * e1, axis=1) / u1
+    u2y = np.maximum((2.0 * a0) / u1, eps)
+
+    v1 = np.maximum(np.linalg.norm(f1, axis=1), eps)
+    v2x = np.sum(f2 * f1, axis=1) / v1
+    v2y = np.maximum((2.0 * a1) / v1, eps)
+
+    j00 = v1 / u1
+    j01 = (v2x - j00 * u2x) / u2y
+    j11 = v2y / u2y
+
+    frob2 = j00 * j00 + j01 * j01 + j11 * j11
+    det2 = np.maximum((j00 * j11) ** 2, 1e-12)
+    sd_f = np.clip(0.5 * frob2 * (1.0 + 1.0 / det2), 2.0, 1e4)
+
+    # Detect local fold-overs: face normal opposes smooth deformed vertex-normal field or collapsed area
+    v_norm = np.zeros((n_v, 3), dtype=np.float64)
+    np.add.at(v_norm, F[:, 0], nd)
+    np.add.at(v_norm, F[:, 1], nd)
+    np.add.at(v_norm, F[:, 2], nd)
+    vn_len = np.linalg.norm(v_norm, axis=1, keepdims=True)
+    v_norm = np.where(vn_len > eps, v_norm / np.maximum(vn_len, eps), 0.0)
+    f_vn = v_norm[F[:, 0]] + v_norm[F[:, 1]] + v_norm[F[:, 2]]
+    inv_mask = (np.sum(nd * f_vn, axis=1) < 0.0) | (a1 < 1e-12 * safe_a0)
+
+    # Area-weighted scatter to vertices
+    w_sum = np.zeros((n_v,), dtype=np.float64)
+    lar_v = np.zeros((n_v,), dtype=np.float64)
+    sd_v = np.zeros((n_v,), dtype=np.float64)
+    inv_v = np.zeros((n_v,), dtype=np.float64)
+    for col in range(3):
+        vi = F[:, col]
+        np.add.at(w_sum, vi, safe_a0)
+        np.add.at(lar_v, vi, safe_a0 * log_ar_f)
+        np.add.at(sd_v, vi, safe_a0 * sd_f)
+        np.add.at(inv_v, vi, inv_mask.astype(np.float64))
+
+    safe_w = np.where(w_sum > eps, w_sum, 1.0)
+    lar_v = np.where(w_sum > eps, lar_v / safe_w, 0.0)
+    sd_v = np.where(w_sum > eps, sd_v / safe_w, 2.0)
+    inv_v = (inv_v > 0.0).astype(np.float64)
+
+    return {
+        "log_area_ratio_v": lar_v,
+        "sym_dir_v": sd_v,
+        "is_inverted_v": inv_v,
+        "log_area_ratio_f": log_ar_f,
+        "sym_dir_f": sd_f,
+        "inv_face_mask": inv_mask,
+    }
+
+
+def _template_pattern_rgb(tmpl_pts, mode="checkerboard", freq=8.0):
+    """Evaluate procedural 3D checkerboard or iso-stripes on undeformed Atlas Template coordinates."""
+    p = np.asarray(tmpl_pts, dtype=np.float64)
+    if len(p) == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    lo = p.min(axis=0)
+    hi = p.max(axis=0)
+    spans = hi - lo
+    max_span = float(max(1e-12, np.max(spans)))
+    u = (p - lo) / max_span
+    f = float(max(0.5, freq))
+
+    if mode == "stripes":
+        major_axis = int(np.argmax(spans))
+        band = np.floor(u[:, major_axis] * f).astype(np.int64) & 1
+        c0 = np.array([0.10, 0.58, 0.72], dtype=np.float32)
+        c1 = np.array([0.96, 0.88, 0.72], dtype=np.float32)
+        return np.where(band[:, None] == 0, c0[None, :], c1[None, :]).astype(np.float32)
+
+    # 3D checkerboard
+    parity = (np.floor(u * f).astype(np.int64).sum(axis=1)) & 1
+    c0 = np.array([0.15, 0.21, 0.30], dtype=np.float32)
+    c1 = np.array([0.95, 0.92, 0.84], dtype=np.float32)
+    return np.where(parity[:, None] == 0, c0[None, :], c1[None, :]).astype(np.float32)
+
+
 def _template_corr_rgb(tmpl_pts):
     """Map normalized 3D coordinates on the undeformed Atlas Template to smooth RGB [0.15, 0.95]."""
     p = np.asarray(tmpl_pts, dtype=np.float64)
@@ -419,8 +660,141 @@ def _find_original_subject_mesh(node, atlas_dir, subj_name, subj_idx):
     return None
 
 
-def _append_mesh_part(geo, points, faces, part_name, colors=None, alpha=None, scalars=None):
-    """Append a surface mesh into geo with primitive group & 'part' string attribute."""
+def _get_subject_entries(node, atlas_dir):
+    """Return ordered list of cohort subject entries {name, path, report}."""
+    report = _cached_json(node, "atlas_report", os.path.join(atlas_dir, "atlas_report.json"))
+    subj_dir = os.path.join(atlas_dir, "subjects")
+    entries = []
+    if isinstance(report, dict) and isinstance(report.get("subjects"), list) and report["subjects"]:
+        for sq in report["subjects"]:
+            sname = str(sq.get("name", ""))
+            safe = "".join(c if (c.isalnum() or c in "_-.") else ("_" if c.isspace() else "") for c in sname) or "subject"
+            fpath = os.path.join(subj_dir, f"{safe}_resampled.vtk")
+            if not os.path.isfile(fpath):
+                fpath = os.path.join(subj_dir, f"{sname}_resampled.vtk")
+            entries.append({"name": sname, "path": fpath, "report": sq})
+    else:
+        for fpath in sorted(glob.glob(os.path.join(subj_dir, "*_resampled.vtk"))):
+            sname = os.path.basename(fpath)[:-len("_resampled.vtk")]
+            entries.append({"name": sname, "path": fpath, "report": {}})
+    return entries
+
+
+def _resolve_atlas_subject_idx(node, n_subjects):
+    """Resolve active subject index from either manual slider or Houdini timeline ($F)."""
+    if n_subjects <= 0:
+        return 0
+    drv = node.parm("atlas_subject_driver")
+    if drv is not None and drv.evalAsString() == "timeline":
+        sf = int(node.evalParm("atlas_start_frame")) if node.parm("atlas_start_frame") else 1
+        return int(np.clip(int(round(hou.frame())) - sf, 0, n_subjects - 1))
+    return int(np.clip(node.evalParm("atlas_subject_idx"), 0, n_subjects - 1))
+
+
+def _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, entry, idx, pca_k=None):
+    """Compute & cache bidirectional point-to-triangle error, local distortion, and K-mode PCA recon."""
+    def_path = entry["path"]
+    deformed = _cached_mesh(node, f"qa_def_{idx}", def_path)
+    if deformed is None:
+        return None
+
+    def_mtime = os.path.getmtime(def_path) if os.path.isfile(def_path) else 0.0
+    cache_key = f"{node.path()}::qa_bundle::{idx}"
+    c = _cache()
+    cached = c.get(cache_key)
+    if cached is not None and cached["path"] == def_path and cached["mtime"] == def_mtime:
+        bundle = cached["data"]
+    else:
+        def_pts = deformed["points"]
+        def_faces = _faces_as_tri_array(deformed["faces"])
+        tmpl_pts = tmpl["points"]
+
+        orig_mesh = _find_original_subject_mesh(node, atlas_dir, entry["name"], idx)
+        sq_rep = entry["report"] if isinstance(entry["report"], dict) else {}
+        xf = sq_rep.get("procrustesTransform")
+        has_orig = orig_mesh is not None and len(orig_mesh["points"]) > 0
+        aligned_exact = False
+        orig_pts = None
+        orig_faces = None
+        if has_orig:
+            orig_faces = _faces_as_tri_array(orig_mesh["faces"])
+            if isinstance(xf, dict) and xf.get("rotation") and xf.get("translation"):
+                orig_pts = _apply_procrustes_dict(orig_mesh["points"], xf)
+                aligned_exact = True
+            else:
+                p_raw = np.asarray(orig_mesh["points"], dtype=np.float64)
+                mu_raw = p_raw.mean(axis=0)
+                mu_def = def_pts.mean(axis=0)
+                r_raw = np.sqrt(np.mean(np.sum((p_raw - mu_raw) ** 2, axis=1)))
+                r_def = np.sqrt(np.mean(np.sum((def_pts - mu_def) ** 2, axis=1)))
+                sc = (r_def / r_raw) if r_raw > 1e-12 else 1.0
+                orig_pts = sc * (p_raw - mu_raw) + mu_def
+
+        if has_orig:
+            fwd_err = _point_to_triangles_dist_mm(def_pts, orig_pts, orig_faces)
+            rev_err = _point_to_triangles_dist_mm(orig_pts, def_pts, def_faces)
+        else:
+            fwd_err = np.zeros((len(def_pts),), dtype=np.float64)
+            rev_err = np.zeros((0,), dtype=np.float64)
+
+        disp_from_mean = (
+            np.linalg.norm(def_pts - tmpl_pts, axis=1)
+            if len(def_pts) == len(tmpl_pts)
+            else np.zeros((len(def_pts),), dtype=np.float64)
+        )
+        dist = _compute_local_distortion(tmpl_pts, def_pts, def_faces)
+
+        bundle = {
+            "name": entry["name"],
+            "idx": idx,
+            "report": sq_rep,
+            "def_pts": def_pts,
+            "def_faces": def_faces,
+            "orig_pts": orig_pts,
+            "orig_faces": orig_faces,
+            "has_orig": has_orig,
+            "aligned_exact": aligned_exact,
+            "fwd_err": fwd_err,
+            "rev_err": rev_err,
+            "disp_from_mean": disp_from_mean,
+            "distortion": dist,
+        }
+        c[cache_key] = {"path": def_path, "mtime": def_mtime, "data": bundle}
+
+    # Compute K-mode PCA reconstruction on the fly (instant linear combination)
+    pca_recon_pts = None
+    pca_residual_mm = np.zeros((len(bundle["def_pts"]),), dtype=np.float64)
+    pca_k_used = 0
+    pca_var_pct = 0.0
+    if ssm is not None and ssm["nModes"] > 0 and idx < ssm["nSubjects"]:
+        k_req = int(pca_k) if pca_k is not None else (
+            int(node.evalParm("atlas_pca_k")) if node.parm("atlas_pca_k") else min(3, ssm["nModes"])
+        )
+        pca_k_used = int(np.clip(k_req, 0, ssm["nModes"]))
+        recon = ssm["meanShape"].copy()
+        if pca_k_used > 0:
+            scores = ssm["pcScores"][idx, :pca_k_used]
+            for m in range(pca_k_used):
+                recon += float(scores[m]) * ssm["modes"][m]
+        pca_recon_pts = recon
+        if len(recon) == len(bundle["def_pts"]):
+            pca_residual_mm = np.linalg.norm(recon - bundle["def_pts"], axis=1)
+        if pca_k_used > 0 and len(ssm["cumulative"]) >= pca_k_used:
+            pca_var_pct = float(ssm["cumulative"][pca_k_used - 1]) * 100.0
+
+    out = dict(bundle)
+    out["pca_recon_pts"] = pca_recon_pts
+    out["pca_residual_mm"] = pca_residual_mm
+    out["pca_k_used"] = pca_k_used
+    out["pca_var_pct"] = pca_var_pct
+    return out
+
+
+def _append_mesh_part(
+    geo, points, faces, part_name, colors=None, alpha=None, scalars=None,
+    extra_prim_groups=None, prim_attrs=None,
+):
+    """Append a surface mesh into geo with primitive group, 'part' attribute, and optional tags."""
     pts = np.asarray(points, dtype=np.float64)
     n_pts = len(pts)
     if n_pts == 0:
@@ -450,6 +824,33 @@ def _append_mesh_part(geo, points, faces, part_name, colors=None, alpha=None, sc
         grp.add(new_prims)
         for pr in new_prims:
             pr.setAttribValue("part", part_name)
+
+        if extra_prim_groups:
+            for gname, mask in extra_prim_groups.items():
+                if mask is None:
+                    continue
+                if isinstance(mask, bool):
+                    if not mask:
+                        continue
+                    g2 = geo.findPrimGroup(gname) or geo.createPrimGroup(gname)
+                    g2.add(new_prims)
+                else:
+                    idxs = np.flatnonzero(np.asarray(mask, dtype=bool))
+                    if len(idxs) > 0:
+                        g2 = geo.findPrimGroup(gname) or geo.createPrimGroup(gname)
+                        g2.add([new_prims[int(k)] for k in idxs if int(k) < n_new_prims])
+
+        if prim_attrs:
+            for aname, aval in prim_attrs.items():
+                if geo.findPrimAttrib(aname) is None:
+                    if isinstance(aval, str):
+                        geo.addAttrib(hou.attribType.Prim, aname, "")
+                    elif isinstance(aval, int):
+                        geo.addAttrib(hou.attribType.Prim, aname, 0)
+                    else:
+                        geo.addAttrib(hou.attribType.Prim, aname, 0.0)
+                for pr in new_prims:
+                    pr.setAttribValue(aname, aval)
 
     total_pts = len(geo.points())
     if colors is not None:
@@ -501,127 +902,132 @@ def _set_detail(geo, name, value):
     geo.setGlobalAttribValue(name, int(value) if isinstance(value, bool) else value)
 
 
-def _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl):
-    """Build Correspondence QA view comparing Atlas Template, Deformed Atlas, and Original Subject."""
-    report = _cached_json(node, "atlas_report", os.path.join(atlas_dir, "atlas_report.json"))
-    subj_dir = os.path.join(atlas_dir, "subjects")
+def _qa_color_bounds(node):
+    """Return (use_fixed, fixed_max) from Tab 4 Fixed Colorbar Scale controls."""
+    sm = node.parm("atlas_qa_color_scale").evalAsString() if node.parm("atlas_qa_color_scale") else "auto"
+    fmax = float(node.evalParm("atlas_qa_color_max")) if node.parm("atlas_qa_color_max") else 5.0
+    return (sm == "fixed"), max(1e-4, fmax)
 
-    subj_entries = []
-    if isinstance(report, dict) and isinstance(report.get("subjects"), list) and report["subjects"]:
-        for sq in report["subjects"]:
-            sname = str(sq.get("name", ""))
-            safe = "".join(c if (c.isalnum() or c in "_-.") else ("_" if c.isspace() else "") for c in sname) or "subject"
-            fpath = os.path.join(subj_dir, f"{safe}_resampled.vtk")
-            if not os.path.isfile(fpath):
-                fpath = os.path.join(subj_dir, f"{sname}_resampled.vtk")
-            subj_entries.append({"name": sname, "path": fpath, "report": sq})
-    else:
-        for fpath in sorted(glob.glob(os.path.join(subj_dir, "*_resampled.vtk"))):
-            sname = os.path.basename(fpath)[:-len("_resampled.vtk")]
-            subj_entries.append({"name": sname, "path": fpath, "report": {}})
 
-    if not subj_entries:
-        populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
-        return True
+def _compute_qa_colors(node, bundle, tmpl_pts, color_mode):
+    """Compute (tmpl_col, def_col, orig_col, vmin_used, vmax_used) for a QA bundle."""
+    use_fixed, fixed_max = _qa_color_bounds(node)
+    freq = float(node.evalParm("atlas_qa_pattern_freq")) if node.parm("atlas_qa_pattern_freq") else 8.0
+    def_pts = bundle["def_pts"]
+    has_orig = bundle["has_orig"]
+    fwd_err = bundle["fwd_err"]
+    rev_err = bundle["rev_err"]
+    disp = bundle["disp_from_mean"]
+    dist = bundle["distortion"]
+    inv_v = dist["is_inverted_v"] > 0.5
+    magenta = np.array([1.0, 0.0, 0.85], dtype=np.float32)
 
-    idx = int(np.clip(node.evalParm("atlas_subject_idx"), 0, len(subj_entries) - 1))
-    entry = subj_entries[idx]
-    subj_name = entry["name"]
-    deformed = _cached_mesh(node, f"qa_def_{idx}", entry["path"])
-    if deformed is None:
-        populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
-        return True
-
-    def_pts = deformed["points"]
-    def_faces = deformed["faces"]
-    tmpl_pts = tmpl["points"]
-    tmpl_faces = tmpl["faces"]
-
-    orig_mesh = _find_original_subject_mesh(node, atlas_dir, subj_name, idx)
-    sq_rep = entry["report"] if isinstance(entry["report"], dict) else {}
-    xf = sq_rep.get("procrustesTransform")
-    has_orig = orig_mesh is not None and len(orig_mesh["points"]) > 0
-    aligned_exact = False
-    orig_pts = None
-    orig_faces = None
-    if has_orig:
-        orig_faces = orig_mesh["faces"]
-        if isinstance(xf, dict) and xf.get("rotation") and xf.get("translation"):
-            orig_pts = _apply_procrustes_dict(orig_mesh["points"], xf)
-            aligned_exact = True
-        else:
-            p_raw = np.asarray(orig_mesh["points"], dtype=np.float64)
-            mu_raw = p_raw.mean(axis=0)
-            mu_def = def_pts.mean(axis=0)
-            r_raw = np.sqrt(np.mean(np.sum((p_raw - mu_raw) ** 2, axis=1)))
-            r_def = np.sqrt(np.mean(np.sum((def_pts - mu_def) ** 2, axis=1)))
-            sc = (r_def / r_raw) if r_raw > 1e-12 else 1.0
-            orig_pts = sc * (p_raw - mu_raw) + mu_def
-
-    surf_err = _nearest_vertex_dist_mm(def_pts, orig_pts) if has_orig else np.zeros((len(def_pts),), dtype=np.float64)
-    disp_from_mean = (
-        np.linalg.norm(def_pts - tmpl_pts, axis=1)
-        if len(def_pts) == len(tmpl_pts)
-        else np.zeros((len(def_pts),), dtype=np.float64)
-    )
-    corr_rgb = _template_corr_rgb(tmpl_pts)
-
-    display_mode = node.parm("atlas_qa_display").evalAsString() if node.parm("atlas_qa_display") else "overlay"
-    color_mode = node.parm("atlas_qa_color").evalAsString() if node.parm("atlas_qa_color") else "surface_error_mm"
-    subj_alpha = float(node.evalParm("atlas_qa_subject_alpha")) if node.parm("atlas_qa_subject_alpha") else 0.45
-
+    vmin_u, vmax_u = 0.0, 0.0
     if color_mode == "distinct":
-        def_col = np.array([0.12, 0.78, 0.95], dtype=np.float32)   # Cyan: deformed atlas
-        orig_col = np.array([0.98, 0.48, 0.14], dtype=np.float32)  # Orange: original subject
-        tmpl_col = np.array([0.65, 0.72, 0.80], dtype=np.float32)  # Cool gray: atlas template
+        def_col = np.array([0.12, 0.78, 0.95], dtype=np.float32)
+        orig_col = np.array([0.98, 0.48, 0.14], dtype=np.float32)
+        tmpl_col = np.array([0.65, 0.72, 0.80], dtype=np.float32)
     elif color_mode == "corr_rgb":
-        tmpl_col = corr_rgb
-        def_col = corr_rgb if len(corr_rgb) == len(def_pts) else np.array([0.12, 0.78, 0.95], dtype=np.float32)
+        corr = _template_corr_rgb(tmpl_pts)
+        tmpl_col = corr
+        def_col = corr if len(corr) == len(def_pts) else np.array([0.12, 0.78, 0.95], dtype=np.float32)
+        orig_col = np.array([0.82, 0.82, 0.82], dtype=np.float32)
+    elif color_mode in ("checkerboard", "stripes"):
+        pat = _template_pattern_rgb(tmpl_pts, mode=color_mode, freq=freq)
+        tmpl_col = pat
+        def_col = pat if len(pat) == len(def_pts) else np.array([0.12, 0.78, 0.95], dtype=np.float32)
         orig_col = np.array([0.82, 0.82, 0.82], dtype=np.float32)
     elif color_mode == "displacement_mm":
-        def_col = scalar_to_rgb(disp_from_mean)
+        vmin_u = 0.0
+        vmax_u = fixed_max if use_fixed else (float(np.max(disp)) if len(disp) else 1.0)
+        def_col = scalar_to_rgb(disp, vmin=vmin_u, vmax=vmax_u)
         orig_col = np.array([0.82, 0.82, 0.82], dtype=np.float32)
         tmpl_col = np.array([0.65, 0.72, 0.80], dtype=np.float32)
-    else:  # surface_error_mm
-        def_col = scalar_to_rgb(surf_err) if has_orig else scalar_to_rgb(disp_from_mean)
+    elif color_mode == "distortion_area":
+        lar = dist["log_area_ratio_v"]
+        vabs = fixed_max if use_fixed else None
+        def_col = diverging_scalar_to_rgb(lar, vabs=vabs)
+        if np.any(inv_v):
+            def_col = def_col.copy()
+            def_col[inv_v] = magenta
+        vmax_u = float(vabs) if vabs is not None else (float(np.percentile(np.abs(lar), 98.0)) if len(lar) else 1.0)
+        vmin_u = -vmax_u
         orig_col = np.array([0.82, 0.82, 0.82], dtype=np.float32)
-        tmpl_col = corr_rgb
-
-    def_scalars = {
-        "surface_error_mm": surf_err,
-        "displacement_mm": disp_from_mean,
-    }
-
-    geo.clear()
-    if display_mode == "deformed_only":
-        _append_mesh_part(geo, def_pts, def_faces, "deformed_atlas", colors=def_col, alpha=1.0, scalars=def_scalars)
-    elif display_mode == "subject_only":
-        if has_orig:
-            _append_mesh_part(geo, orig_pts, orig_faces, "original_subject", colors=orig_col, alpha=1.0)
+        tmpl_col = np.array([0.92, 0.92, 0.92], dtype=np.float32)
+    elif color_mode == "distortion_sd":
+        sd_excess = np.maximum(0.0, dist["sym_dir_v"] - 2.0)
+        vmin_u = 0.0
+        vmax_u = fixed_max if use_fixed else (float(np.percentile(sd_excess, 98.0)) if len(sd_excess) else 1.0)
+        if vmax_u < 1e-6:
+            vmax_u = float(np.max(sd_excess)) if len(sd_excess) else 1.0
+        def_col = scalar_to_rgb(sd_excess, vmin=vmin_u, vmax=vmax_u)
+        if np.any(inv_v):
+            def_col = def_col.copy()
+            def_col[inv_v] = magenta
+        orig_col = np.array([0.82, 0.82, 0.82], dtype=np.float32)
+        tmpl_col = np.array([0.65, 0.72, 0.80], dtype=np.float32)
+    else:  # surface_error_mm (bidirectional point-to-triangle)
+        vals = fwd_err if has_orig else disp
+        vmin_u = 0.0
+        if use_fixed:
+            vmax_u = fixed_max
         else:
-            _append_mesh_part(geo, def_pts, def_faces, "deformed_atlas", colors=def_col, alpha=1.0, scalars=def_scalars)
-    elif display_mode == "side_by_side":
-        span_x = float(max(1e-3, tmpl_pts[:, 0].max() - tmpl_pts[:, 0].min()))
-        step = np.array([1.2 * span_x, 0.0, 0.0], dtype=np.float64)
-        _append_mesh_part(geo, tmpl_pts - step, tmpl_faces, "atlas_template", colors=tmpl_col, alpha=1.0)
-        _append_mesh_part(geo, def_pts, def_faces, "deformed_atlas", colors=def_col, alpha=1.0, scalars=def_scalars)
-        if has_orig:
-            _append_mesh_part(geo, orig_pts + step, orig_faces, "original_subject", colors=orig_col, alpha=1.0)
-    else:  # overlay
-        _append_mesh_part(geo, def_pts, def_faces, "deformed_atlas", colors=def_col, alpha=1.0, scalars=def_scalars)
-        if has_orig:
-            _append_mesh_part(geo, orig_pts, orig_faces, "original_subject", colors=orig_col, alpha=subj_alpha)
+            vmax_u = float(np.max(vals)) if len(vals) else 1.0
+            if has_orig and len(rev_err):
+                vmax_u = max(vmax_u, float(np.max(rev_err)))
+        def_col = scalar_to_rgb(vals, vmin=vmin_u, vmax=vmax_u)
+        orig_col = (
+            scalar_to_rgb(rev_err, vmin=vmin_u, vmax=vmax_u)
+            if (has_orig and len(rev_err) == len(bundle["orig_pts"]))
+            else np.array([0.82, 0.82, 0.82], dtype=np.float32)
+        )
+        tmpl_col = _template_corr_rgb(tmpl_pts)
 
-    _set_detail(geo, "qa_subject_name", subj_name)
-    _set_detail(geo, "qa_subject_idx", idx)
-    _set_detail(geo, "qa_n_subjects", len(subj_entries))
-    _set_detail(geo, "qa_has_original_subject", has_orig)
-    _set_detail(geo, "qa_aligned_exact", aligned_exact)
-    if has_orig and len(surf_err) > 0:
-        _set_detail(geo, "qa_surface_err_mean_mm", float(np.mean(surf_err)))
-        _set_detail(geo, "qa_surface_err_median_mm", float(np.median(surf_err)))
-        _set_detail(geo, "qa_surface_err_p95_mm", float(np.percentile(surf_err, 95.0)))
-        _set_detail(geo, "qa_surface_err_max_mm", float(np.max(surf_err)))
+    return tmpl_col, def_col, orig_col, vmin_u, vmax_u
+
+
+def _stamp_subject_qa_details(geo, bundle, n_subjects, vmin_u=0.0, vmax_u=0.0):
+    """Stamp all quantitative Correspondence QA detail attributes onto geo."""
+    _set_detail(geo, "qa_subject_name", bundle["name"])
+    _set_detail(geo, "qa_subject_idx", int(bundle["idx"]))
+    _set_detail(geo, "qa_n_subjects", int(n_subjects))
+    _set_detail(geo, "qa_has_original_subject", bool(bundle["has_orig"]))
+    _set_detail(geo, "qa_aligned_exact", bool(bundle["aligned_exact"]))
+    _set_detail(geo, "qa_color_vmin", float(vmin_u))
+    _set_detail(geo, "qa_color_vmax", float(vmax_u))
+
+    fwd = bundle["fwd_err"]
+    rev = bundle["rev_err"]
+    if bundle["has_orig"] and len(fwd) > 0:
+        f_mean = float(np.mean(fwd))
+        f_med = float(np.median(fwd))
+        f_p95 = float(np.percentile(fwd, 95.0))
+        f_max = float(np.max(fwd))
+        _set_detail(geo, "qa_surface_err_mean_mm", f_mean)
+        _set_detail(geo, "qa_surface_err_median_mm", f_med)
+        _set_detail(geo, "qa_surface_err_p95_mm", f_p95)
+        _set_detail(geo, "qa_surface_err_max_mm", f_max)
+        if len(rev) > 0:
+            r_mean = float(np.mean(rev))
+            r_med = float(np.median(rev))
+            r_p95 = float(np.percentile(rev, 95.0))
+            r_max = float(np.max(rev))
+            _set_detail(geo, "qa_rev_err_mean_mm", r_mean)
+            _set_detail(geo, "qa_rev_err_median_mm", r_med)
+            _set_detail(geo, "qa_rev_err_p95_mm", r_p95)
+            _set_detail(geo, "qa_rev_err_max_mm", r_max)
+            _set_detail(geo, "qa_sym_chamfer_mean_mm", 0.5 * (f_mean + r_mean))
+            _set_detail(geo, "qa_sym_hausdorff_p95_mm", max(f_p95, r_p95))
+            _set_detail(geo, "qa_sym_hausdorff_max_mm", max(f_max, r_max))
+
+    dist = bundle["distortion"]
+    if len(dist["log_area_ratio_f"]) > 0:
+        _set_detail(geo, "qa_area_ratio_p95", float(np.percentile(np.abs(dist["log_area_ratio_f"]), 95.0)))
+        _set_detail(geo, "qa_sym_dir_median", float(np.median(dist["sym_dir_f"])))
+        _set_detail(geo, "qa_sym_dir_p95", float(np.percentile(dist["sym_dir_f"], 95.0)))
+        _set_detail(geo, "qa_local_inverted_faces", int(np.sum(dist["inv_face_mask"])))
+
+    sq_rep = bundle["report"]
     if sq_rep:
         _set_detail(geo, "qa_slices_unique", int(sq_rep.get("slicesUnique", 0)))
         _set_detail(geo, "qa_slices_total", int(sq_rep.get("slicesTotal", 0)))
@@ -632,6 +1038,212 @@ def _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl):
         _set_detail(geo, "qa_phi_exact", bool(sq_rep.get("phiExact", True)))
         qa_obj = sq_rep.get("qa", {}) if isinstance(sq_rep.get("qa"), dict) else {}
         _set_detail(geo, "qa_verdict", str(qa_obj.get("verdict", "OK")))
+
+
+def _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl, ssm):
+    """Build Correspondence QA view comparing Atlas Template, Deformed Atlas, and Original Subject."""
+    subj_entries = _get_subject_entries(node, atlas_dir)
+    if not subj_entries:
+        populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
+        return True
+
+    display_mode = node.parm("atlas_qa_display").evalAsString() if node.parm("atlas_qa_display") else "overlay"
+    color_mode = node.parm("atlas_qa_color").evalAsString() if node.parm("atlas_qa_color") else "surface_error_mm"
+    subj_alpha = float(node.evalParm("atlas_qa_subject_alpha")) if node.parm("atlas_qa_subject_alpha") else 0.45
+    tmpl_pts = tmpl["points"]
+    tmpl_faces = _faces_as_tri_array(tmpl["faces"])
+
+    # Enhancement #5: Cohort Contact-Sheet Grid (All Subjects)
+    if display_mode == "contact_sheet":
+        geo.clear()
+        n = len(subj_entries)
+        ncols = max(1, int(np.ceil(np.sqrt(float(n)))))
+        span_x = float(max(1e-3, tmpl_pts[:, 0].max() - tmpl_pts[:, 0].min()))
+        span_y = float(max(1e-3, tmpl_pts[:, 1].max() - tmpl_pts[:, 1].min()))
+        dx = 1.25 * span_x
+        dy = 1.25 * span_y
+        all_means = []
+        last_vmin, last_vmax = 0.0, 0.0
+        for i, ent in enumerate(subj_entries):
+            b = _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, ent, i)
+            if b is None:
+                continue
+            r = i // ncols
+            c_idx = i % ncols
+            offset = np.array([c_idx * dx, -r * dy, 0.0], dtype=np.float64)
+            _, def_col, orig_col, vmin_u, vmax_u = _compute_qa_colors(node, b, tmpl_pts, color_mode)
+            last_vmin, last_vmax = vmin_u, vmax_u
+            dist = b["distortion"]
+            def_scalars = {
+                "surface_error_mm": b["fwd_err"],
+                "displacement_mm": b["disp_from_mean"],
+                "log_area_ratio": dist["log_area_ratio_v"],
+                "sym_dirichlet": dist["sym_dir_v"],
+                "is_inverted": dist["is_inverted_v"],
+                "pca_residual_mm": b["pca_residual_mm"],
+            }
+            _append_mesh_part(
+                geo, b["def_pts"] + offset, b["def_faces"], "deformed_atlas",
+                colors=def_col, alpha=1.0, scalars=def_scalars,
+                extra_prim_groups={f"subj_{i:02d}": True, "inverted_faces": dist["inv_face_mask"]},
+                prim_attrs={"subject_name": b["name"], "subject_idx": int(i)},
+            )
+            if b["has_orig"] and subj_alpha > 0.02:
+                o_col = np.array([0.82, 0.82, 0.82], dtype=np.float32) if color_mode == "surface_error_mm" else orig_col
+                _append_mesh_part(
+                    geo, b["orig_pts"] + offset, b["orig_faces"], "original_subject",
+                    colors=o_col, alpha=subj_alpha,
+                    scalars={"reverse_error_mm": b["rev_err"]},
+                    extra_prim_groups={f"subj_{i:02d}": True},
+                    prim_attrs={"subject_name": b["name"], "subject_idx": int(i)},
+                )
+            if b["has_orig"] and len(b["fwd_err"]):
+                all_means.append(float(np.mean(b["fwd_err"])))
+
+        _set_detail(geo, "qa_n_subjects", n)
+        _set_detail(geo, "qa_contact_sheet_cols", ncols)
+        _set_detail(geo, "qa_color_vmin", float(last_vmin))
+        _set_detail(geo, "qa_color_vmax", float(last_vmax))
+        if all_means:
+            _set_detail(geo, "qa_cohort_mean_err_mm", float(np.mean(all_means)))
+            _set_detail(geo, "qa_cohort_worst_subject_idx", int(np.argmax(all_means)))
+        return True
+
+    idx = _resolve_atlas_subject_idx(node, len(subj_entries))
+    bundle = _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, subj_entries[idx], idx)
+    if bundle is None:
+        populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
+        return True
+
+    tmpl_col, def_col, orig_col, vmin_u, vmax_u = _compute_qa_colors(node, bundle, tmpl_pts, color_mode)
+    dist = bundle["distortion"]
+    def_scalars = {
+        "surface_error_mm": bundle["fwd_err"],
+        "displacement_mm": bundle["disp_from_mean"],
+        "log_area_ratio": dist["log_area_ratio_v"],
+        "sym_dirichlet": dist["sym_dir_v"],
+        "is_inverted": dist["is_inverted_v"],
+        "pca_residual_mm": bundle["pca_residual_mm"],
+    }
+    orig_scalars = {"reverse_error_mm": bundle["rev_err"]} if bundle["has_orig"] else None
+
+    geo.clear()
+    if display_mode == "deformed_only":
+        _append_mesh_part(
+            geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
+            colors=def_col, alpha=1.0, scalars=def_scalars,
+            extra_prim_groups={"inverted_faces": dist["inv_face_mask"]},
+        )
+    elif display_mode == "subject_only":
+        if bundle["has_orig"]:
+            _append_mesh_part(
+                geo, bundle["orig_pts"], bundle["orig_faces"], "original_subject",
+                colors=orig_col, alpha=1.0, scalars=orig_scalars,
+            )
+        else:
+            _append_mesh_part(
+                geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
+                colors=def_col, alpha=1.0, scalars=def_scalars,
+                extra_prim_groups={"inverted_faces": dist["inv_face_mask"]},
+            )
+    elif display_mode == "side_by_side":
+        span_x = float(max(1e-3, tmpl_pts[:, 0].max() - tmpl_pts[:, 0].min()))
+        step = np.array([1.2 * span_x, 0.0, 0.0], dtype=np.float64)
+        _append_mesh_part(geo, tmpl_pts - step, tmpl_faces, "atlas_template", colors=tmpl_col, alpha=1.0)
+        _append_mesh_part(
+            geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
+            colors=def_col, alpha=1.0, scalars=def_scalars,
+            extra_prim_groups={"inverted_faces": dist["inv_face_mask"]},
+        )
+        if bundle["has_orig"]:
+            _append_mesh_part(
+                geo, bundle["orig_pts"] + step, bundle["orig_faces"], "original_subject",
+                colors=orig_col, alpha=1.0, scalars=orig_scalars,
+            )
+    else:  # overlay
+        _append_mesh_part(
+            geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
+            colors=def_col, alpha=1.0, scalars=def_scalars,
+            extra_prim_groups={"inverted_faces": dist["inv_face_mask"]},
+        )
+        if bundle["has_orig"]:
+            o_col = np.array([0.82, 0.82, 0.82], dtype=np.float32) if color_mode == "surface_error_mm" else orig_col
+            _append_mesh_part(
+                geo, bundle["orig_pts"], bundle["orig_faces"], "original_subject",
+                colors=o_col, alpha=subj_alpha, scalars=orig_scalars,
+            )
+
+    _stamp_subject_qa_details(geo, bundle, len(subj_entries), vmin_u=vmin_u, vmax_u=vmax_u)
+    return True
+
+
+def _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm):
+    """Enhancement #7: Compare K-mode PCA reconstruction against full deformed atlas & subject."""
+    subj_entries = _get_subject_entries(node, atlas_dir)
+    if not subj_entries or ssm is None or ssm["nModes"] == 0:
+        populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
+        return True
+
+    idx = _resolve_atlas_subject_idx(node, len(subj_entries))
+    k_req = int(node.evalParm("atlas_pca_k")) if node.parm("atlas_pca_k") else min(3, ssm["nModes"])
+    bundle = _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, subj_entries[idx], idx, pca_k=k_req)
+    if bundle is None or bundle["pca_recon_pts"] is None:
+        populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
+        return True
+
+    recon_pts = bundle["pca_recon_pts"]
+    res_mm = bundle["pca_residual_mm"]
+    use_fixed, fixed_max = _qa_color_bounds(node)
+    vmin_u = 0.0
+    vmax_u = fixed_max if use_fixed else (float(np.max(res_mm)) if len(res_mm) else 1.0)
+    recon_col = scalar_to_rgb(res_mm, vmin=vmin_u, vmax=vmax_u)
+    def_col = np.array([0.78, 0.82, 0.86], dtype=np.float32)
+    orig_col = np.array([0.96, 0.56, 0.20], dtype=np.float32)
+
+    layout = node.parm("atlas_pca_recon_layout").evalAsString() if node.parm("atlas_pca_recon_layout") else "overlay"
+    subj_alpha = float(node.evalParm("atlas_qa_subject_alpha")) if node.parm("atlas_qa_subject_alpha") else 0.45
+    tmpl_pts = tmpl["points"]
+
+    geo.clear()
+    if layout == "recon_only":
+        _append_mesh_part(
+            geo, recon_pts, bundle["def_faces"], "pca_reconstruction",
+            colors=recon_col, alpha=1.0, scalars={"pca_residual_mm": res_mm},
+        )
+    elif layout == "side_by_side":
+        span_x = float(max(1e-3, tmpl_pts[:, 0].max() - tmpl_pts[:, 0].min()))
+        step = np.array([1.2 * span_x, 0.0, 0.0], dtype=np.float64)
+        _append_mesh_part(
+            geo, recon_pts - step, bundle["def_faces"], "pca_reconstruction",
+            colors=recon_col, alpha=1.0, scalars={"pca_residual_mm": res_mm},
+        )
+        _append_mesh_part(
+            geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
+            colors=def_col, alpha=1.0, scalars={"surface_error_mm": bundle["fwd_err"]},
+        )
+        if bundle["has_orig"]:
+            _append_mesh_part(
+                geo, bundle["orig_pts"] + step, bundle["orig_faces"], "original_subject",
+                colors=orig_col, alpha=1.0, scalars={"reverse_error_mm": bundle["rev_err"]},
+            )
+    else:  # overlay
+        _append_mesh_part(
+            geo, recon_pts, bundle["def_faces"], "pca_reconstruction",
+            colors=recon_col, alpha=1.0, scalars={"pca_residual_mm": res_mm},
+        )
+        _append_mesh_part(
+            geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
+            colors=def_col, alpha=subj_alpha, scalars={"surface_error_mm": bundle["fwd_err"]},
+        )
+
+    _stamp_subject_qa_details(geo, bundle, len(subj_entries), vmin_u=vmin_u, vmax_u=vmax_u)
+    _set_detail(geo, "qa_pca_k", int(bundle["pca_k_used"]))
+    _set_detail(geo, "qa_pca_var_explained_pct", float(bundle["pca_var_pct"]))
+    if len(res_mm) > 0:
+        _set_detail(geo, "qa_pca_err_mean_mm", float(np.mean(res_mm)))
+        _set_detail(geo, "qa_pca_err_median_mm", float(np.median(res_mm)))
+        _set_detail(geo, "qa_pca_err_p95_mm", float(np.percentile(res_mm, 95.0)))
+        _set_detail(geo, "qa_pca_err_max_mm", float(np.max(res_mm)))
     return True
 
 
@@ -652,10 +1264,14 @@ def _cook_atlas(node, geo):
     if tmpl is None:
         return False
 
-    if view == "correspondence_qa":
-        return _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl)
-
     ssm = _cached_ssm(node, atlas_dir)
+
+    if view == "correspondence_qa":
+        return _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl, ssm)
+
+    if view == "pca_recon":
+        return _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm)
+
     scalars = dict(tmpl["scalars"])
     vectors = dict(tmpl["vectors"])
 
@@ -665,13 +1281,15 @@ def _cook_atlas(node, geo):
         return True
 
     if view == "subject_morph":
-        subj_dir = os.path.join(atlas_dir, "subjects")
-        subj_files = sorted(glob.glob(os.path.join(subj_dir, "*_resampled.vtk")))
-        if not subj_files:
+        subj_entries = _get_subject_entries(node, atlas_dir)
+        if not subj_entries:
             populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], scalars, vectors)
             return True
-        idx = int(np.clip(node.evalParm("atlas_subject_idx"), 0, len(subj_files) - 1))
-        subj_mesh = _cached_mesh(node, f"subj_{idx}", subj_files[idx])
+        idx = _resolve_atlas_subject_idx(node, len(subj_entries))
+        subj_mesh = _cached_mesh(node, f"subj_{idx}", subj_entries[idx]["path"])
+        if subj_mesh is None:
+            populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], scalars, vectors)
+            return True
         t = float(np.clip(node.evalParm("atlas_morph_t"), 0.0, 1.0))
         X0 = tmpl["points"]
         X1 = subj_mesh["points"]
@@ -684,9 +1302,8 @@ def _cook_atlas(node, geo):
             Xt = X1
         cb = color_mode if color_mode != "none" else None
         populate_geo_from_mesh(geo, Xt, tmpl["faces"], scalars, vectors, color_by=cb)
-        if geo.findGlobalAttrib("atlas_subject_name") is None:
-            geo.addAttrib(hou.attribType.Global, "atlas_subject_name", "")
-        geo.setGlobalAttribValue("atlas_subject_name", os.path.basename(subj_files[idx]))
+        _set_detail(geo, "atlas_subject_name", subj_entries[idx]["name"])
+        _set_detail(geo, "atlas_subject_idx", int(idx))
         return True
 
     # Live PCA Mode Explorer (view == "pca")
@@ -711,12 +1328,8 @@ def _cook_atlas(node, geo):
     populate_geo_from_mesh(geo, pts, tmpl["faces"], scalars, vectors, color_by=cb)
 
     # Stamp SSM summary detail attributes
-    if geo.findGlobalAttrib("ssm_n_subjects") is None:
-        geo.addAttrib(hou.attribType.Global, "ssm_n_subjects", 0)
-    if geo.findGlobalAttrib("ssm_n_modes") is None:
-        geo.addAttrib(hou.attribType.Global, "ssm_n_modes", 0)
-    geo.setGlobalAttribValue("ssm_n_subjects", int(ssm["nSubjects"]))
-    geo.setGlobalAttribValue("ssm_n_modes", int(n_modes))
+    _set_detail(geo, "ssm_n_subjects", int(ssm["nSubjects"]))
+    _set_detail(geo, "ssm_n_modes", int(n_modes))
     return True
 
 
@@ -747,12 +1360,84 @@ def _cook_project(node, geo):
                 pdata = json.load(jf)
             for key in ("meanResidualMM", "medianResidualMM", "p95ResidualMM", "maxResidualMM", "mahalanobisDist"):
                 if key in pdata:
-                    if geo.findGlobalAttrib(key) is None:
-                        geo.addAttrib(hou.attribType.Global, key, 0.0)
-                    geo.setGlobalAttribValue(key, float(pdata[key]))
+                    _set_detail(geo, key, float(pdata[key]))
         except Exception:
             pass
     return True
+
+
+# ---------------------------------------------------------------------------
+# Multi-Output Auxiliary Cook (Enhancement #9)
+# ---------------------------------------------------------------------------
+
+def cook_aux(node, geo, output_slot):
+    """Populate auxiliary SOP outputs (1: Atlas Template, 2: Deformed Atlas, 3: Aligned Subject)."""
+    geo.clear()
+    mode = node.parm("mode").evalAsString()
+
+    if mode == "atlas":
+        atlas_dir = _atlas_dir_for_node(node)
+        tmpl = _cached_mesh(node, "atlas_template", os.path.join(atlas_dir, "atlas_template.vtk"))
+        if tmpl is None:
+            return
+        if output_slot == 1:
+            populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
+            _set_detail(geo, "aux_output_role", "atlas_template")
+            return
+
+        subj_entries = _get_subject_entries(node, atlas_dir)
+        if not subj_entries:
+            return
+        ssm = _cached_ssm(node, atlas_dir)
+        idx = _resolve_atlas_subject_idx(node, len(subj_entries))
+        bundle = _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, subj_entries[idx], idx)
+        if bundle is None:
+            return
+
+        if output_slot == 2:
+            dist = bundle["distortion"]
+            scalars = {
+                "surface_error_mm": bundle["fwd_err"],
+                "displacement_mm": bundle["disp_from_mean"],
+                "log_area_ratio": dist["log_area_ratio_v"],
+                "sym_dirichlet": dist["sym_dir_v"],
+                "is_inverted": dist["is_inverted_v"],
+                "pca_residual_mm": bundle["pca_residual_mm"],
+            }
+            _append_mesh_part(
+                geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
+                scalars=scalars,
+                extra_prim_groups={"inverted_faces": dist["inv_face_mask"]},
+            )
+            _stamp_subject_qa_details(geo, bundle, len(subj_entries))
+            _set_detail(geo, "aux_output_role", "deformed_atlas")
+        elif output_slot == 3 and bundle["has_orig"]:
+            _append_mesh_part(
+                geo, bundle["orig_pts"], bundle["orig_faces"], "original_subject",
+                scalars={"reverse_error_mm": bundle["rev_err"]},
+            )
+            _stamp_subject_qa_details(geo, bundle, len(subj_entries))
+            _set_detail(geo, "aux_output_role", "aligned_original_subject")
+        return
+
+    if mode == "pairwise":
+        inputs = node.inputs()
+        if output_slot == 1 and len(inputs) > 0 and inputs[0] is not None and inputs[0].geometry() is not None:
+            geo.merge(inputs[0].geometry())
+            _set_detail(geo, "aux_output_role", "mesh_a")
+        elif output_slot == 2:
+            out_dir = _mode_output_dir(node, "pairwise")
+            meta_path = os.path.join(out_dir, ".ims_run_meta.json")
+            if os.path.isfile(meta_path):
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                m = _cached_mesh(node, "mapped_a", _find_mapped_file(out_dir, meta.get("stem_a", "mesh_a")))
+                if m is not None:
+                    populate_geo_from_mesh(geo, m["points"], m["faces"], m["scalars"], m["vectors"])
+                    _set_detail(geo, "aux_output_role", "mapped_a")
+        elif output_slot == 3 and len(inputs) > 1 and inputs[1] is not None and inputs[1].geometry() is not None:
+            geo.merge(inputs[1].geometry())
+            _set_detail(geo, "aux_output_role", "mesh_b")
 
 
 # ---------------------------------------------------------------------------

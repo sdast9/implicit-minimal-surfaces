@@ -57,20 +57,31 @@ for _pname in (
     "atlas_view", "atlas_color", "atlas_model_dir",
     "pca_mode_1", "pca_mode_2", "pca_mode_3",
     "pca_mode_4", "pca_mode_5", "pca_mode_6",
+    "atlas_subject_driver", "atlas_start_frame",
     "atlas_subject_idx", "atlas_morph_t",
-    "atlas_qa_display", "atlas_qa_color", "atlas_qa_subject_alpha",
+    "atlas_qa_display", "atlas_qa_color", "atlas_qa_color_scale",
+    "atlas_qa_color_max", "atlas_qa_pattern_freq", "atlas_qa_subject_alpha",
+    "atlas_pca_k", "atlas_pca_recon_layout",
     "project_color_residual",
 ):
     _p = parent.parm(_pname)
     if _p is not None:
         _p.eval()
 
-# Mark node time-dependent when driving pairwise morph via Houdini's timeline
+# Mark node time-dependent when driving pairwise morph or atlas subject via timeline
+_mode = parent.parm("mode").evalAsString()
 if (
-    parent.parm("mode").evalAsString() == "pairwise"
+    _mode == "pairwise"
     and parent.parm("pairwise_view").evalAsString() == "morph"
     and parent.parm("morph_driver") is not None
     and parent.parm("morph_driver").evalAsString() == "timeline"
+):
+    hou.frame()
+elif (
+    _mode == "atlas"
+    and parent.parm("atlas_view").evalAsString() in ("correspondence_qa", "subject_morph", "pca_recon")
+    and parent.parm("atlas_subject_driver") is not None
+    and parent.parm("atlas_subject_driver").evalAsString() == "timeline"
 ):
     hou.frame()
 
@@ -80,6 +91,38 @@ except hou.Error:
     raise
 except Exception as exc:
     raise hou.NodeError(f"ImplicitMinimalSurfaces cook error: {exc}")
+'''
+
+
+def _aux_cook_script(slot):
+    return f'''"""Internal auxiliary Python SOP for Output {slot}."""
+node = hou.pwd()
+parent = node.parent()
+geo = node.geometry()
+
+for _pname in (
+    "mode", "result_version", "passthrough",
+    "atlas_model_dir", "atlas_subject_driver", "atlas_start_frame",
+    "atlas_subject_idx", "atlas_qa_color", "atlas_qa_color_scale",
+    "atlas_qa_color_max", "atlas_qa_pattern_freq", "atlas_pca_k",
+):
+    _p = parent.parm(_pname)
+    if _p is not None:
+        _p.eval()
+
+if (
+    parent.parm("mode").evalAsString() == "atlas"
+    and parent.parm("atlas_subject_driver") is not None
+    and parent.parm("atlas_subject_driver").evalAsString() == "timeline"
+):
+    hou.frame()
+
+try:
+    parent.hdaModule().cook_aux(parent, geo, {slot})
+except hou.Error:
+    raise
+except Exception as exc:
+    raise hou.NodeError(f"ImplicitMinimalSurfaces aux output {slot} error: {{exc}}")
 '''
 
 
@@ -387,10 +430,11 @@ def _build_parm_template_group():
     tab_at.addParmTemplate(p_ssum)
     tab_at.addParmTemplate(hou.MenuParmTemplate(
         "atlas_view", "Explorer View",
-        menu_items=("pca", "correspondence_qa", "subject_morph", "template", "inputs"),
+        menu_items=("pca", "correspondence_qa", "pca_recon", "subject_morph", "template", "inputs"),
         menu_labels=(
             "PCA Mode Explorer",
             "Correspondence QA (Deformed Atlas vs Subject)",
+            "PCA K-Mode Reconstruction vs Deformed Atlas",
             "Mean <-> Subject Morph",
             "Fréchet Mean Template",
             "Wired Cohort Inputs",
@@ -411,10 +455,27 @@ def _build_parm_template_group():
         p_mk.setConditional(hou.parmCondType.HideWhen, f"{{ ssm_active_modes < {k} }}")
         tab_at.addParmTemplate(p_mk)
     tab_at.addParmTemplate(_btn("reset_pca_btn", "Reset PCA Modes", "hou.phm().reset_pca_modes(kwargs)", join=True))
-    tab_at.addParmTemplate(_btn("export_pca_btn", "Export Mode VTKs (±SD)", "hou.phm().export_pca_modes_button(kwargs)"))
+    tab_at.addParmTemplate(_btn("export_pca_btn", "Export Mode VTKs (±SD)", "hou.phm().export_pca_modes_button(kwargs)", join=True))
+    tab_at.addParmTemplate(_btn("export_qa_btn", "Export Cohort QA (CSV + VTKs)", "hou.phm().export_cohort_qa_button(kwargs)"))
 
     tab_at.addParmTemplate(hou.SeparatorParmTemplate("sep_at_subj"))
+    _subj_hide = "{ atlas_view != correspondence_qa atlas_view != subject_morph atlas_view != pca_recon }"
+    p_sdrv = hou.MenuParmTemplate(
+        "atlas_subject_driver", "Subject Driven By",
+        menu_items=("manual", "timeline"),
+        menu_labels=("Manual Subject Index", "Houdini Timeline ($F)"),
+        default_value=0,
+    )
+    p_sdrv.setConditional(hou.parmCondType.HideWhen, _subj_hide)
+    p_sdrv.setJoinWithNext(True)
+    tab_at.addParmTemplate(p_sdrv)
+
+    p_asf = hou.IntParmTemplate("atlas_start_frame", "Start Frame", 1, default_value=(1,), min=1, max=10000)
+    p_asf.setConditional(hou.parmCondType.HideWhen, _subj_hide + " { atlas_subject_driver != timeline }")
+    tab_at.addParmTemplate(p_asf)
+
     p_sidx = hou.IntParmTemplate("atlas_subject_idx", "Subject Index", 1, default_value=(0,), min=0, max=63)
+    p_sidx.setConditional(hou.parmCondType.HideWhen, _subj_hide + " { atlas_subject_driver == timeline }")
     p_sidx.setJoinWithNext(True)
     tab_at.addParmTemplate(p_sidx)
     p_amt = hou.FloatParmTemplate("atlas_morph_t", "Mean <-> Subject t", 1, default_value=(0.0,), min=0.0, max=1.0)
@@ -423,10 +484,11 @@ def _build_parm_template_group():
 
     p_qadisp = hou.MenuParmTemplate(
         "atlas_qa_display", "QA Layout",
-        menu_items=("overlay", "side_by_side", "deformed_only", "subject_only"),
+        menu_items=("overlay", "side_by_side", "contact_sheet", "deformed_only", "subject_only"),
         menu_labels=(
             "Overlay (Deformed Atlas + Subject)",
             "Side-by-Side (Atlas | Deformed | Subject)",
+            "Cohort Contact-Sheet Grid (All Subjects)",
             "Deformed Atlas Only",
             "Original Subject Only (Aligned)",
         ),
@@ -437,23 +499,83 @@ def _build_parm_template_group():
 
     p_qacol = hou.MenuParmTemplate(
         "atlas_qa_color", "QA Coloring",
-        menu_items=("surface_error_mm", "distinct", "corr_rgb", "displacement_mm"),
+        menu_items=(
+            "surface_error_mm", "distinct", "corr_rgb", "displacement_mm",
+            "distortion_area", "distortion_sd", "checkerboard", "stripes",
+        ),
         menu_labels=(
-            "Surface Error Heatmap (mm)",
+            "Surface Error Heatmap (P2T mm)",
             "Two-Tone (Cyan Atlas vs Orange Subject)",
             "Correspondence Map (Template RGB)",
             "Deformation from Mean (mm)",
+            "Area Distortion (log2 Area Ratio)",
+            "Shear / Fold-Over (Sym. Dirichlet + Magenta)",
+            "Template Checkerboard (Tangential Drift)",
+            "Template Iso-Stripes (Tangential Drift)",
         ),
         default_value=0,
     )
     p_qacol.setConditional(hou.parmCondType.HideWhen, "{ atlas_view != correspondence_qa }")
     tab_at.addParmTemplate(p_qacol)
 
+    p_qacsc = hou.MenuParmTemplate(
+        "atlas_qa_color_scale", "Colorbar Scale",
+        menu_items=("auto", "fixed"),
+        menu_labels=("Auto (Per-Subject Max)", "Fixed Max (Cohort-Comparable)"),
+        default_value=0,
+    )
+    p_qacsc.setConditional(hou.parmCondType.HideWhen, "{ atlas_view != correspondence_qa atlas_view != pca_recon }")
+    p_qacsc.setJoinWithNext(True)
+    tab_at.addParmTemplate(p_qacsc)
+
+    p_qacmax = hou.FloatParmTemplate(
+        "atlas_qa_color_max", "Fixed Max (mm / ratio)", 1,
+        default_value=(5.0,), min=0.01, max=100.0, min_is_strict=True,
+    )
+    p_qacmax.setConditional(
+        hou.parmCondType.HideWhen,
+        "{ atlas_view != correspondence_qa atlas_view != pca_recon } { atlas_qa_color_scale != fixed }",
+    )
+    tab_at.addParmTemplate(p_qacmax)
+
+    p_qafreq = hou.FloatParmTemplate(
+        "atlas_qa_pattern_freq", "Pattern Frequency",
+        1, default_value=(8.0,), min=2.0, max=32.0, min_is_strict=True,
+    )
+    p_qafreq.setConditional(
+        hou.parmCondType.HideWhen,
+        "{ atlas_view != correspondence_qa } { atlas_qa_color != checkerboard atlas_qa_color != stripes }",
+    )
+    tab_at.addParmTemplate(p_qafreq)
+
+    p_pcak = hou.IntParmTemplate("atlas_pca_k", "PCA Modes (K)", 1, default_value=(3,), min=0, max=63)
+    p_pcak.setConditional(hou.parmCondType.HideWhen, "{ atlas_view != pca_recon }")
+    p_pcak.setJoinWithNext(True)
+    tab_at.addParmTemplate(p_pcak)
+
+    p_pcalay = hou.MenuParmTemplate(
+        "atlas_pca_recon_layout", "PCA Recon Layout",
+        menu_items=("overlay", "side_by_side", "recon_only"),
+        menu_labels=(
+            "Overlay (K-Mode Recon + Deformed Atlas)",
+            "Side-by-Side (Deformed Atlas | K-Mode Recon)",
+            "K-Mode Reconstruction Only",
+        ),
+        default_value=0,
+    )
+    p_pcalay.setConditional(hou.parmCondType.HideWhen, "{ atlas_view != pca_recon }")
+    tab_at.addParmTemplate(p_pcalay)
+
     p_qaalp = hou.FloatParmTemplate(
-        "atlas_qa_subject_alpha", "Subject Opacity (Overlay)", 1,
+        "atlas_qa_subject_alpha", "Reference Opacity (Overlay)", 1,
         default_value=(0.45,), min=0.05, max=1.0, min_is_strict=True, max_is_strict=True,
     )
-    p_qaalp.setConditional(hou.parmCondType.HideWhen, "{ atlas_view != correspondence_qa } { atlas_qa_display != overlay }")
+    p_qaalp.setConditional(
+        hou.parmCondType.HideWhen,
+        "{ atlas_view != correspondence_qa atlas_view != pca_recon } "
+        "{ atlas_view == correspondence_qa atlas_qa_display != overlay } "
+        "{ atlas_view == pca_recon atlas_pca_recon_layout != overlay }",
+    )
     tab_at.addParmTemplate(p_qaalp)
 
     ptg.append(tab_at)
@@ -724,7 +846,8 @@ _PARM_HELP = {
     "atlas_view": (
         "Choose what to view in Atlas & SSM mode:\n"
         "- PCA Mode Explorer: Deform the average shape live with the Mode 1-6 sliders.\n"
-        "- Correspondence QA (Deformed Atlas vs Subject): Compare the Atlas Template and each subject's deformed Atlas against its original target subject mesh (aligned in the exact GPA frame) with surface-error heatmaps and correspondence RGB colors.\n"
+        "- Correspondence QA (Deformed Atlas vs Subject): Compare the Atlas Template and each subject's deformed Atlas against its original target subject mesh (aligned in the exact GPA frame) with bidirectional P2T surface-error heatmaps, distortion metrics, checkerboard/iso-stripes, and contact-sheet grids.\n"
+        "- PCA K-Mode Reconstruction vs Deformed Atlas: Compare a subject's K-mode PCA reconstruction against its full deformed Atlas to evaluate SSM compactness and truncation residuals.\n"
         "- Mean <-> Subject Morph: Blend between the average template and any individual cohort subject.\n"
         "- Frechet Mean Template: View the undeformed average shape.\n"
         "- Wired Cohort Inputs: Preview all raw wired input meshes together."
@@ -743,22 +866,51 @@ _PARM_HELP = {
     "pca_mode_5": "Deform the average shape along Principal Component 5 in standard deviations (-3 to +3 SD).",
     "pca_mode_6": "Deform the average shape along Principal Component 6 in standard deviations (-3 to +3 SD).",
     "reset_pca_btn": "Reset all PCA Mode sliders (Modes 1-6) back to 0.0 (the undeformed average shape).",
-    "atlas_subject_idx": "0-based index of which cohort subject to inspect in 'Correspondence QA' or 'Mean <-> Subject Morph' view.",
+    "export_qa_btn": (
+        "Compute and export a full-cohort QA summary table (qa_export/cohort_qa_summary.csv) and "
+        "per-subject QA-annotated VTK meshes (<name>_qa.vtk with surface_error_mm, displacement_mm, "
+        "log_area_ratio, sym_dirichlet, is_inverted, and pca_residual_mm) for ParaView or publication."
+    ),
+    "atlas_subject_driver": (
+        "Choose how to step through cohort subjects in Correspondence QA, PCA Recon, or Mean <-> Subject Morph views:\n"
+        "- Manual Subject Index: Pick a single subject with the Subject Index slider.\n"
+        "- Houdini Timeline ($F): Scrub Houdini's timeline (frame = Start Frame + subject_idx) to flipbook through the entire cohort."
+    ),
+    "atlas_start_frame": "First Houdini timeline frame corresponding to Subject 0 when Subject Driven By is set to Timeline ($F).",
+    "atlas_subject_idx": "0-based index of which cohort subject to inspect in 'Correspondence QA', 'PCA K-Mode Reconstruction', or 'Mean <-> Subject Morph' view.",
     "atlas_morph_t": "Blend from the average template (0.0) to the selected cohort subject (1.0) in 'Mean <-> Subject Morph' view.",
     "atlas_qa_display": (
         "Layout for Correspondence QA view:\n"
         "- Overlay (Deformed Atlas + Subject): Superimposes the deformed Atlas directly on the GPA-aligned original subject mesh to spot any surface gaps or misalignment.\n"
         "- Side-by-Side (Atlas | Deformed | Subject): Places the undeformed Atlas Template (left), Deformed Atlas (center), and Original Subject (right) side-by-side.\n"
+        "- Cohort Contact-Sheet Grid (All Subjects): Lays out all N deformed cohort subjects in a 2D grid for at-a-glance outlier detection.\n"
         "- Deformed Atlas Only / Original Subject Only: Isolate either mesh while keeping identical framing."
     ),
     "atlas_qa_color": (
         "Color scheme for Correspondence QA view:\n"
-        "- Surface Error Heatmap (mm): Colors the deformed Atlas by pointwise distance to the original subject surface (Viridis).\n"
+        "- Surface Error Heatmap (P2T mm): Exact bidirectional point-to-triangle distance (Viridis) on both the deformed Atlas and aligned Subject.\n"
         "- Two-Tone (Cyan Atlas vs Orange Subject): Classic high-contrast registration check—tight fit shows clean marbling, gaps show solid patches.\n"
-        "- Correspondence Map (Template RGB): Maps undeformed Atlas 3D coordinates to RGB on both the Atlas and Deformed Atlas so you can verify anatomical regions match without twisting or sliding.\n"
-        "- Deformation from Mean (mm): Colors by distance moved from the Frechet mean template."
+        "- Correspondence Map (Template RGB): Maps undeformed Atlas 3D coordinates to RGB so you can verify anatomical regions match without twisting or sliding.\n"
+        "- Deformation from Mean (mm): Colors by distance moved from the Frechet mean template.\n"
+        "- Area Distortion (log2 Area Ratio): Cool-Warm diverging map (blue = compression, white = isometric, red = expansion).\n"
+        "- Shear / Fold-Over (Sym. Dirichlet + Magenta): Viridis map of isometric distortion with bright magenta highlighting any inverted/folded triangles.\n"
+        "- Template Checkerboard / Iso-Stripes: Procedural 3D pattern evaluated on the undeformed Atlas and mapped 1-to-1 to reveal tangential sliding or shear."
     ),
-    "atlas_qa_subject_alpha": "Opacity (Alpha) of the original target subject mesh in Overlay layout so you can see through to the deformed Atlas underneath.",
+    "atlas_qa_color_scale": (
+        "Choose how heatmap colors are scaled:\n"
+        "- Auto (Per-Subject Max): Stretches the colormap to each subject's own range.\n"
+        "- Fixed Max (Cohort-Comparable): Locks the upper bound to Fixed Max across all subjects so colors mean the exact same error everywhere."
+    ),
+    "atlas_qa_color_max": "Fixed upper bound (in mm for error/displacement, or abs log2 ratio / SD excess for distortion) when Colorbar Scale is set to Fixed Max.",
+    "atlas_qa_pattern_freq": "Spatial frequency (cycles across the bounding box) for Template Checkerboard and Template Iso-Stripes QA coloring.",
+    "atlas_pca_k": "Number of leading PCA modes (K) used to reconstruct the selected subject in 'PCA K-Mode Reconstruction' view (0 = Fréchet mean only).",
+    "atlas_pca_recon_layout": (
+        "Layout for PCA K-Mode Reconstruction view:\n"
+        "- Overlay (K-Mode Recon + Deformed Atlas): Superimposes the K-mode PCA reconstruction (colored by pca_residual_mm) against the translucent full deformed Atlas.\n"
+        "- Side-by-Side (Deformed Atlas | K-Mode Recon): Places the full deformed Atlas (left) next to the K-mode reconstruction (right).\n"
+        "- K-Mode Reconstruction Only: Isolate the K-mode reconstruction mesh."
+    ),
+    "atlas_qa_subject_alpha": "Opacity (Alpha) of the reference mesh (original target subject or full deformed Atlas) in Overlay layout so you can see through to the primary mesh underneath.",
 
     # --- Tab 5: Projection ---
     "project_mesh_file": (
@@ -862,10 +1014,25 @@ def build():
         py_sop.parm("python").set(INTERNAL_COOK_SCRIPT)
         py_sop.setInput(0, subnet.indirectInputs()[0])
 
-        out_sop = subnet.createNode("output", "output0")
-        out_sop.setInput(0, py_sop)
-        out_sop.setDisplayFlag(True)
-        out_sop.setRenderFlag(True)
+        out0 = subnet.createNode("output", "output0")
+        out0.parm("outputidx").set(0)
+        out0.setInput(0, py_sop)
+        out0.setDisplayFlag(True)
+        out0.setRenderFlag(True)
+
+        aux_specs = (
+            (1, "ims_aux_template", "output1"),
+            (2, "ims_aux_deformed", "output2"),
+            (3, "ims_aux_subject", "output3"),
+        )
+        for slot, py_name, out_name in aux_specs:
+            aux_py = subnet.createNode("python", py_name)
+            aux_py.parm("python").set(_aux_cook_script(slot))
+            aux_py.setInput(0, subnet.indirectInputs()[0])
+            out_n = subnet.createNode("output", out_name)
+            out_n.parm("outputidx").set(slot)
+            out_n.setInput(0, aux_py)
+
         subnet.layoutChildren()
 
         hda_node = subnet.createDigitalAsset(

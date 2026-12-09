@@ -59,6 +59,44 @@ def scalar_to_rgb(values, vmin=None, vmax=None):
     return np.ascontiguousarray(rgb, dtype=np.float32)
 
 
+_COOLWARM_STOPS = np.array([
+    [0.145, 0.275, 0.720],
+    [0.340, 0.525, 0.880],
+    [0.640, 0.765, 0.960],
+    [0.920, 0.920, 0.920],
+    [0.965, 0.690, 0.560],
+    [0.880, 0.390, 0.310],
+    [0.680, 0.080, 0.160],
+], dtype=np.float32)
+
+
+def diverging_scalar_to_rgb(values, vabs=None):
+    """Map signed 1D float array symmetrically around 0 to Cool-Warm RGB."""
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    finite = np.isfinite(arr)
+    if not np.any(finite):
+        return np.full((arr.size, 3), 0.92, dtype=np.float32)
+    if vabs is None:
+        m = float(np.percentile(np.abs(arr[finite]), 98.0))
+        if m < 1e-6:
+            m = float(np.max(np.abs(arr[finite])))
+    else:
+        m = float(vabs)
+    if m < 1e-12:
+        t = np.full(arr.size, 0.5, dtype=np.float64)
+    else:
+        t = np.clip(0.5 + 0.5 * (arr / m), 0.0, 1.0)
+    t = np.where(finite, t, 0.5)
+    idx_f = t * (len(_COOLWARM_STOPS) - 1)
+    i0 = np.floor(idx_f).astype(np.int32)
+    i1 = np.minimum(i0 + 1, len(_COOLWARM_STOPS) - 1)
+    frac = (idx_f - i0).astype(np.float32)[:, None]
+    rgb = _COOLWARM_STOPS[i0] * (1.0 - frac) + _COOLWARM_STOPS[i1] * frac
+    return np.ascontiguousarray(rgb, dtype=np.float32)
+
+
 # ---------------------------------------------------------------------------
 # OBJ Writer (strictly preserves Houdini point indices 0..N-1)
 # ---------------------------------------------------------------------------
