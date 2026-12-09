@@ -167,7 +167,7 @@ Pass `--allow-incomplete` to exit `0` even on a quality-gate failure.
 The repository includes a SideFX Houdini SOP Digital Asset (`stevenabramowitch::dev::ImplicitMinimalSurfaces::1.0`) in [`houdini_hda/`](houdini_hda/):
 
 - **Pre-built HDA:** [`houdini_hda/sop_stevenabramowitch.dev.ImplicitMinimalSurfaces.1.0.hdanc`](houdini_hda/sop_stevenabramowitch.dev.ImplicitMinimalSurfaces.1.0.hdanc)
-- **Source modules:** [`houdini_hda/src/`](houdini_hda/src/) (`ims_io.py`, `ims_topology.py`, `ims_runner.py`, `ims_cook.py`) and builder script [`houdini_hda/build_hda.py`](houdini_hda/build_hda.py)
+- **Source modules:** [`houdini_hda/src/`](houdini_hda/src/) (`ims_io.py`, `ims_topology.py`, `ims_runner.py`, `ims_group_stats.py`, `ims_cook.py`) and builder script [`houdini_hda/build_hda.py`](houdini_hda/build_hda.py)
 
 ### Installing & Using the HDA
 1. Build the C++ `implicit-minimal-matcher` binary (Section 1).
@@ -180,6 +180,7 @@ The repository includes a SideFX Houdini SOP Digital Asset (`stevenabramowitch::
 - **Non-blocking Background Execution:** Runs the C++ solver asynchronously with live log streaming, cancel button, QA verdict parsing, and automatic cook refresh.
 - **Topology Pre-Flight & Overlays:** Computes `(V, F, E, components, boundary loops, genus, non-manifold edges)` directly on `hou.Geometry` and visualizes boundary loops and landmarks in the viewport.
 - **Real-Time Viewport Synthesis, Parallel Analysis & Correspondence QA:** Scrub Pairwise `Morph t` (Linear or ARAP), explore Cohort PCA **Modes 1–6 ($\pm 3\sigma$)** and **K-Mode PCA Reconstruction**, filter noise modes via **Monte Carlo Parallel Analysis** (3D-Vertex Permutation [Buja-Eyuboglu] or Isotropic Gaussian [Horn-Wishart]), inspect **Correspondence QA** (overlay, side-by-side, or cohort contact-sheet grid with timeline `$F` scrubbing, surface-error / area-distortion / shear heatmaps, checkerboard/stripe tangential-drift patterns, fixed/auto colorbars, and CSV + VTK QA export), save/reload SSM state, morph `Mean <-> Subject`, and inspect Viridis scalar heatmaps (`displacement_mm`, `rms_displacement_mm`, `pointwise_variance`, `residual_mm`).
+- **Statistical Group & 2-Way Factorial Comparison Engine (`ims_group_stats.py`):** 1-Way and 2-Way Factorial designs (with automatic split-plot permutation for repeated Subject IDs), exact full-$3V$ RRPP Procrustes ANOVA, permutation Hotelling's $T^2$ / Pillai's trace MANOVA, mode-by-mode Welch's $t$/ANOVA with BH-FDR & Bonferroni correction, regularized LDA (LOO-CV accuracy, ROC AUC, Mahalanobis $D^2$, 3D discriminant axis), localized vertex-wise 3D Hotelling's $T^2$ + signed normal difference maps, centroid-size/allometry ANOVA, and one-click CSV + VTK export.
 
 ### Rebuilding the HDA from Source
 After editing files in `houdini_hda/src/`:

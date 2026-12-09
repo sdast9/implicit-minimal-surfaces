@@ -29,7 +29,7 @@ DEFAULT_BINARY = ""
 
 
 def _assemble_python_module():
-    order = ["ims_io.py", "ims_topology.py", "ims_runner.py", "ims_cook.py"]
+    order = ["ims_io.py", "ims_topology.py", "ims_group_stats.py", "ims_runner.py", "ims_cook.py"]
     parts = [
         '"""Bundled PythonModule for stevenabramowitch::dev::ImplicitMinimalSurfaces::1.0."""\n'
     ]
@@ -62,6 +62,8 @@ for _pname in (
     "atlas_qa_display", "atlas_qa_color", "atlas_qa_color_scale",
     "atlas_qa_color_max", "atlas_qa_pattern_freq", "atlas_qa_subject_alpha",
     "atlas_pca_k", "atlas_pca_recon_layout",
+    "gs_map_layout", "gs_map_color",
+    "gs_morph_mode", "gs_morph_t", "gs_morph_exag",
     "project_color_residual",
 ):
     _p = parent.parm(_pname)
@@ -430,11 +432,13 @@ def _build_parm_template_group():
     tab_at.addParmTemplate(p_ssum)
     tab_at.addParmTemplate(hou.MenuParmTemplate(
         "atlas_view", "Explorer View",
-        menu_items=("pca", "correspondence_qa", "pca_recon", "subject_morph", "template", "inputs"),
+        menu_items=("pca", "correspondence_qa", "pca_recon", "group_map", "group_morph", "subject_morph", "template", "inputs"),
         menu_labels=(
             "PCA Mode Explorer",
             "Correspondence QA (Deformed Atlas vs Subject)",
             "PCA K-Mode Reconstruction vs Deformed Atlas",
+            "Group Comparison Map (Diff / Significance)",
+            "Group Morph (Level A <-> Level B)",
             "Mean <-> Subject Morph",
             "Fréchet Mean Template",
             "Wired Cohort Inputs",
@@ -581,7 +585,141 @@ def _build_parm_template_group():
     ptg.append(tab_at)
 
     # =========================================================================
-    # Tab 5: Out-of-Sample Projection
+    # Tab 5: Group & Factorial Stats (1-Way & 2-Way RRPP, LDA, Vertex Testing)
+    # =========================================================================
+    tab_gs = hou.FolderParmTemplate("tab_group_stats", "Group Stats", folder_type=hou.folderType.Tabs)
+
+    p_gssrc = hou.MenuParmTemplate(
+        "gs_source", "Factor Assignment Source",
+        menu_items=("table", "csv"),
+        menu_labels=("In-HDA Subject Table", "CSV File (Large Cohorts)"),
+        default_value=0,
+    )
+    p_gssrc.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gssrc)
+
+    p_gsdes = hou.MenuParmTemplate(
+        "gs_design", "Design",
+        menu_items=("one_way", "two_way"),
+        menu_labels=("1-Way (2+ Groups)", "2-Way Factorial (Factor A x Factor B)"),
+        default_value=0,
+    )
+    tab_gs.addParmTemplate(p_gsdes)
+
+    p_gfa = hou.StringParmTemplate("gs_factor_a_name", "Factor A Name", 1, default_value=("Factor A",))
+    p_gfa.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gfa)
+    p_gfb = hou.StringParmTemplate("gs_factor_b_name", "Factor B Name", 1, default_value=("Factor B",))
+    p_gfb.setConditional(hou.parmCondType.HideWhen, "{ gs_design != two_way }")
+    tab_gs.addParmTemplate(p_gfb)
+
+    p_gcsv = hou.StringParmTemplate(
+        "gs_csv_path", "Group CSV File", 1, default_value=("",),
+        string_type=hou.stringParmType.FileReference,
+    )
+    p_gcsv.setConditional(hou.parmCondType.HideWhen, "{ gs_source != csv }")
+    tab_gs.addParmTemplate(p_gcsv)
+
+    tab_gs.addParmTemplate(_btn("gs_populate_btn", "Populate from Atlas", "hou.phm().populate_group_table_button(kwargs)", join=True))
+    tab_gs.addParmTemplate(_btn("gs_autotag_btn", "Auto-Tag from Names", "hou.phm().auto_tag_groups_button(kwargs)", join=True))
+    tab_gs.addParmTemplate(_btn("gs_import_csv_btn", "Import CSV -> Table", "hou.phm().import_group_csv_button(kwargs)", join=True))
+    tab_gs.addParmTemplate(_btn("gs_export_csv_btn", "Export Table -> CSV", "hou.phm().export_group_csv_button(kwargs)"))
+
+    mp_gs = hou.FolderParmTemplate(
+        "gs_num_subjects", "Subject Factor Assignments", folder_type=hou.folderType.MultiparmBlock
+    )
+    mp_gs.setConditional(hou.parmCondType.HideWhen, "{ gs_source != table }")
+    p_gsn = hou.StringParmTemplate("gs_subj_name#", "Subject", 1, default_value=("",))
+    p_gsn.setJoinWithNext(True)
+    mp_gs.addParmTemplate(p_gsn)
+    p_gsfa = hou.StringParmTemplate("gs_factor_a#", "Factor A", 1, default_value=("",))
+    p_gsfa.setJoinWithNext(True)
+    mp_gs.addParmTemplate(p_gsfa)
+    p_gsfb = hou.StringParmTemplate("gs_factor_b#", "Factor B", 1, default_value=("",))
+    p_gsfb.setConditional(hou.parmCondType.HideWhen, "{ gs_design != two_way }")
+    p_gsfb.setJoinWithNext(True)
+    mp_gs.addParmTemplate(p_gsfb)
+    p_gsid = hou.StringParmTemplate("gs_subj_id#", "Subject ID (Paired)", 1, default_value=("",))
+    p_gsid.setConditional(hou.parmCondType.HideWhen, "{ gs_design != two_way }")
+    p_gsid.setJoinWithNext(True)
+    mp_gs.addParmTemplate(p_gsid)
+    mp_gs.addParmTemplate(hou.ToggleParmTemplate("gs_include#", "Include", default_value=True))
+    tab_gs.addParmTemplate(mp_gs)
+
+    tab_gs.addParmTemplate(hou.SeparatorParmTemplate("sep_gs_stat"))
+    p_gsk = hou.IntParmTemplate("gs_k_modes", "PC Modes (0=Auto PA)", 1, default_value=(0,), min=0, max=63)
+    p_gsk.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gsk)
+    p_gsp = hou.IntParmTemplate("gs_n_perms", "Permutations", 1, default_value=(1000,), min=99, max=10000)
+    p_gsp.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gsp)
+    p_gsa = hou.FloatParmTemplate("gs_alpha", "Alpha", 1, default_value=(0.05,), min=0.001, max=0.25)
+    tab_gs.addParmTemplate(p_gsa)
+
+    p_gsseed = hou.IntParmTemplate("gs_seed", "Random Seed (0=random)", 1, default_value=(42,), min=0, max=999999)
+    p_gsseed.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gsseed)
+    tab_gs.addParmTemplate(hou.ToggleParmTemplate("gs_vertex_fwer", "Compute Vertex Permutation Max-T2 FWER", default_value=False))
+
+    p_gscf = hou.MenuParmTemplate(
+        "gs_contrast_factor", "Active Contrast Factor",
+        menu_items=("factor_a", "factor_b", "cell"),
+        menu_labels=("Factor A", "Factor B", "Factor A : Factor B Cell"),
+        default_value=0,
+    )
+    p_gscf.setConditional(hou.parmCondType.HideWhen, "{ gs_design != two_way }")
+    tab_gs.addParmTemplate(p_gscf)
+
+    p_gsla = hou.StringParmTemplate("gs_level_a", "Contrast Level A (blank=auto)", 1, default_value=("",))
+    p_gsla.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gsla)
+    tab_gs.addParmTemplate(hou.StringParmTemplate("gs_level_b", "Contrast Level B (blank=auto)", 1, default_value=("",)))
+
+    tab_gs.addParmTemplate(_btn("gs_run_btn", "Run Group Comparison", "hou.phm().run_group_stats_button(kwargs)", join=True))
+    tab_gs.addParmTemplate(_btn("gs_export_btn", "Export Group Stats (CSV + VTKs)", "hou.phm().export_group_stats_button(kwargs)"))
+
+    p_gsrep = hou.StringParmTemplate("gs_report", "Statistical Comparison Report", 1, default_value=("Assign groups and click 'Run Group Comparison'.",))
+    p_gsrep.setTags({"editor": "1", "editorlines": "8-16"})
+    tab_gs.addParmTemplate(p_gsrep)
+
+    tab_gs.addParmTemplate(hou.SeparatorParmTemplate("sep_gs_viz"))
+    p_gsml = hou.MenuParmTemplate(
+        "gs_map_layout", "Group Map Layout",
+        menu_items=("mean_map", "side_by_side", "overlay"),
+        menu_labels=("Mean Atlas Difference Map", "Side-by-Side (Level A | Diff | Level B)", "Overlay (Level A + Level B)"),
+        default_value=0,
+    )
+    p_gsml.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gsml)
+    tab_gs.addParmTemplate(hou.MenuParmTemplate(
+        "gs_map_color", "Group Map Coloring",
+        menu_items=("signed_normal_mm", "mean_diff_mm", "fdr_sig_mask", "vertex_t2"),
+        menu_labels=(
+            "Signed Normal Difference (mm, Cool-Warm)",
+            "Mean Difference Magnitude (mm, Viridis)",
+            "FDR Significance Mask (p_FDR < Alpha)",
+            "Vertex-Wise Hotelling T^2",
+        ),
+        default_value=0,
+    ))
+
+    p_gsmm = hou.MenuParmTemplate(
+        "gs_morph_mode", "Group Morph Axis",
+        menu_items=("mean_diff", "lda_axis"),
+        menu_labels=("Group Mean Difference (A -> B)", "Regularized LDA Discriminant Axis"),
+        default_value=0,
+    )
+    p_gsmm.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gsmm)
+    p_gsmt = hou.FloatParmTemplate("gs_morph_t", "Group Morph t (A -> B)", 1, default_value=(0.5,), min=0.0, max=1.0, min_is_strict=True, max_is_strict=True)
+    p_gsmt.setJoinWithNext(True)
+    tab_gs.addParmTemplate(p_gsmt)
+    tab_gs.addParmTemplate(hou.FloatParmTemplate("gs_morph_exag", "Exaggeration (x)", 1, default_value=(1.0,), min=0.5, max=5.0, min_is_strict=True))
+
+    ptg.append(tab_gs)
+
+    # =========================================================================
+    # Tab 6: Out-of-Sample Projection
     # =========================================================================
     tab_pr = hou.FolderParmTemplate("tab_project", "Projection", folder_type=hou.folderType.Tabs)
     tab_pr.addParmTemplate(hou.StringParmTemplate(
@@ -912,7 +1050,48 @@ _PARM_HELP = {
     ),
     "atlas_qa_subject_alpha": "Opacity (Alpha) of the reference mesh (original target subject or full deformed Atlas) in Overlay layout so you can see through to the primary mesh underneath.",
 
-    # --- Tab 5: Projection ---
+    # --- Tab 5: Group Stats ---
+    "gs_source": (
+        "Where to read subject group/factor assignments:\n"
+        "- In-HDA Subject Table: Edit factor labels directly in the multiparm table below (ideal for small-to-medium cohorts).\n"
+        "- CSV File: Read subject, factor_a, optional factor_b, and optional subject_id columns from an external CSV (ideal for large cohorts)."
+    ),
+    "gs_design": (
+        "Statistical model design:\n"
+        "- 1-Way (2+ Groups): Compare 2 or more levels of Factor A (Shape ~ Factor A).\n"
+        "- 2-Way Factorial (Factor A x Factor B): Test main effects of Factor A, Factor B, and their interaction (Shape ~ A + B + A:B), automatically using split-plot permutations if Subject ID repeats across Factor B."
+    ),
+    "gs_factor_a_name": "Custom display label for Factor A used in reports and CSV headers (e.g., 'Group', 'Diagnosis', 'Sex').",
+    "gs_factor_b_name": "Custom display label for Factor B in 2-Way designs (e.g., 'Condition', 'Timepoint', 'Maneuver', 'Load').",
+    "gs_csv_path": "Path to a CSV file containing 'subject' and factor columns ('factor_a' / custom name, optional 'factor_b', 'subject_id', 'include').",
+    "gs_populate_btn": "Auto-fill the Subject Factor Assignments table with all subjects from the loaded Atlas & SSM.",
+    "gs_autotag_btn": "Attempt to infer Factor A (and Factor B / Subject ID in 2-Way mode) from wired SOP attributes or underscore/hyphen-separated subject filenames.",
+    "gs_import_csv_btn": "Load rows from Group CSV File into the editable In-HDA Subject Table.",
+    "gs_export_csv_btn": "Save the current In-HDA Subject Table to <atlas_dir>/group_design.csv for reuse or external analysis.",
+    "gs_num_subjects": "Per-subject factor assignments for statistical group and factorial comparisons.",
+    "gs_subj_name#": "Subject name matching atlas_report.json / subjects/*_resampled.vtk.",
+    "gs_factor_a#": "Factor A level for this subject (e.g., 'Control', 'Patient').",
+    "gs_factor_b#": "Factor B level for this subject in 2-Way factorial designs (e.g., 'Baseline', 'Loaded').",
+    "gs_subj_id#": "Optional subject/patient identifier for repeated-measures 2-Way designs. When identical IDs appear across Factor B levels, whole-plot / split-plot permutations are used automatically.",
+    "gs_include#": "Uncheck to exclude this subject from the statistical comparison without rebuilding the Atlas.",
+    "gs_k_modes": "Number of leading PCA modes used for Hotelling's T^2 / Pillai's trace, mode-by-mode tests, and Regularized LDA (0 = automatically use the Parallel Analysis retained mode count).",
+    "gs_n_perms": "Number of permutations for RRPP Procrustes ANOVA, Hotelling's T^2 / Pillai's trace, per-mode tests, and LDA significance (default 1000).",
+    "gs_alpha": "Significance threshold alpha used for reporting flags and FDR vertex significance masking (default 0.05).",
+    "gs_seed": "Fixed random seed for reproducible permutation p-values (set to 0 for a fresh random seed).",
+    "gs_vertex_fwer": "Also compute permutation max-T^2 family-wise error rate (FWER) adjusted p-values across all vertices (more conservative than BH-FDR; adds ~1-3s).",
+    "gs_contrast_factor": "Which factor defines the pairwise Level A vs Level B contrast for LDA, vertex-wise surface testing, and viewport morphing in 2-Way designs.",
+    "gs_level_a": "First level for the pairwise contrast (leave blank to automatically pick the first sorted level).",
+    "gs_level_b": "Second level for the pairwise contrast (leave blank to automatically pick the second sorted level).",
+    "gs_run_btn": "Run 1-Way or 2-Way RRPP Procrustes ANOVA, multivariate PC test, FDR mode-by-mode tests, LOO-CV Regularized LDA, vertex-wise Hotelling's T^2, and centroid-size check.",
+    "gs_export_btn": "Export group_stats_summary.csv, group_modes.csv, group_vertex_stats.vtk, and per-level mean VTKs into <atlas_dir>/group_stats_export/.",
+    "gs_report": "Summary of omnibus RRPP Procrustes ANOVA, multivariate PC test, centroid-size allometry check, cross-validated LDA, vertex-wise FDR hits, and mode-by-mode tests.",
+    "gs_map_layout": "Viewport layout when Explorer View is set to 'Group Comparison Map': Mean Atlas Difference Map, Side-by-Side (Level A | Diff | Level B), or Overlay.",
+    "gs_map_color": "Vertex coloring for 'Group Comparison Map': Signed Normal Difference (mm, Cool-Warm), Mean Difference Magnitude (mm), FDR Significance Mask, or Vertex Hotelling's T^2.",
+    "gs_morph_mode": "Direction for 'Group Morph (Level A <-> Level B)': raw Group Mean Difference vector or Regularized LDA Discriminant Axis.",
+    "gs_morph_t": "Morph blend from Level A (0.0) through midpoint (0.5) to Level B (1.0) in 'Group Morph' view.",
+    "gs_morph_exag": "Geometric exaggeration multiplier (1.0 = true physical difference, >1.0 amplifies subtle anatomical shifts for visualization).",
+
+    # --- Tab 6: Projection ---
     "project_mesh_file": (
         "Optional path to a new subject mesh (.vtk/.obj/.ply/.off) to project onto the Atlas. "
         "Leave blank to use the mesh wired into Input 0."

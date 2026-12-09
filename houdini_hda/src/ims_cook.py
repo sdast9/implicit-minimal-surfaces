@@ -1247,6 +1247,129 @@ def _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm):
     return True
 
 
+def _cook_atlas_group_map(node, geo, tmpl):
+    """Viewport Group Comparison Map (Difference Magnitude, Signed Normal, FDR Significance, T^2)."""
+    res = get_cached_group_stats(node)
+    if res is None:
+        populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
+        _set_detail(geo, "gs_ready", False)
+        return True
+
+    v = res["vertex"]
+    tmpl_pts = res["tmpl_points"]
+    tmpl_faces = res["tmpl_faces"]
+    layout = node.parm("gs_map_layout").evalAsString() if node.parm("gs_map_layout") else "mean_map"
+    cmode = node.parm("gs_map_color").evalAsString() if node.parm("gs_map_color") else "signed_normal_mm"
+    alpha_ov = float(node.evalParm("atlas_qa_subject_alpha")) if node.parm("atlas_qa_subject_alpha") else 0.45
+    use_fixed, fixed_max = _qa_color_bounds(node)
+
+    if cmode == "mean_diff_mm":
+        vmin_u, vmax_u = 0.0, (fixed_max if use_fixed else float(np.max(v["diff_mm"])) if len(v["diff_mm"]) else 1.0)
+        map_col = scalar_to_rgb(v["diff_mm"], vmin=vmin_u, vmax=vmax_u)
+    elif cmode == "vertex_t2":
+        vmin_u, vmax_u = 0.0, (fixed_max if use_fixed else float(np.max(v["vertex_t2"])) if len(v["vertex_t2"]) else 1.0)
+        map_col = scalar_to_rgb(v["vertex_t2"], vmin=vmin_u, vmax=vmax_u)
+    elif cmode == "fdr_sig_mask":
+        vabs = fixed_max if use_fixed else None
+        base_col = diverging_scalar_to_rgb(v["signed_mm"], vabs=vabs)
+        sig = v["vertex_sig"] > 0.5
+        gray = np.array([0.72, 0.72, 0.72], dtype=np.float32)
+        map_col = np.where(sig[:, None], base_col, gray[None, :]).astype(np.float32)
+        vmax_u = float(vabs) if vabs is not None else (float(np.percentile(np.abs(v["signed_mm"]), 98.0)) if len(v["signed_mm"]) else 1.0)
+        vmin_u = -vmax_u
+    else:  # signed_normal_mm
+        vabs = fixed_max if use_fixed else None
+        map_col = diverging_scalar_to_rgb(v["signed_mm"], vabs=vabs)
+        vmax_u = float(vabs) if vabs is not None else (float(np.percentile(np.abs(v["signed_mm"]), 98.0)) if len(v["signed_mm"]) else 1.0)
+        vmin_u = -vmax_u
+
+    v_scalars = {
+        "group_diff_mm": v["diff_mm"],
+        "group_signed_mm": v["signed_mm"],
+        "vertex_t2": v["vertex_t2"],
+        "vertex_p_raw": v["vertex_p_raw"],
+        "vertex_p_fdr": v["vertex_p_fdr"],
+        "vertex_sig": v["vertex_sig"],
+    }
+    if v["vertex_p_fwer"] is not None:
+        v_scalars["vertex_p_fwer"] = v["vertex_p_fwer"]
+
+    col_a = np.array([0.16, 0.68, 0.92], dtype=np.float32)
+    col_b = np.array([0.96, 0.48, 0.16], dtype=np.float32)
+
+    geo.clear()
+    if layout == "side_by_side":
+        span_x = float(max(1e-3, tmpl_pts[:, 0].max() - tmpl_pts[:, 0].min()))
+        step = np.array([1.2 * span_x, 0.0, 0.0], dtype=np.float64)
+        _append_mesh_part(geo, v["mean_a"] - step, tmpl_faces, "level_a_mean", colors=col_a, alpha=1.0)
+        _append_mesh_part(geo, tmpl_pts, tmpl_faces, "group_diff_map", colors=map_col, alpha=1.0, scalars=v_scalars)
+        _append_mesh_part(geo, v["mean_b"] + step, tmpl_faces, "level_b_mean", colors=col_b, alpha=1.0)
+    elif layout == "overlay":
+        _append_mesh_part(geo, v["mean_a"], tmpl_faces, "level_a_mean", colors=col_a, alpha=1.0, scalars=v_scalars)
+        _append_mesh_part(geo, v["mean_b"], tmpl_faces, "level_b_mean", colors=col_b, alpha=alpha_ov)
+    else:  # mean_map
+        _append_mesh_part(geo, tmpl_pts, tmpl_faces, "group_diff_map", colors=map_col, alpha=1.0, scalars=v_scalars)
+
+    _set_detail(geo, "gs_ready", True)
+    _set_detail(geo, "gs_level_a", res["level_a"])
+    _set_detail(geo, "gs_level_b", res["level_b"])
+    _set_detail(geo, "gs_n_sig_fdr", int(v["n_sig_fdr"]))
+    _set_detail(geo, "gs_pct_sig_fdr", float(v["pct_sig_fdr"]))
+    _set_detail(geo, "gs_mean_diff_mm", float(np.mean(v["diff_mm"])) if len(v["diff_mm"]) else 0.0)
+    _set_detail(geo, "gs_max_diff_mm", float(np.max(v["diff_mm"])) if len(v["diff_mm"]) else 0.0)
+    _set_detail(geo, "gs_color_vmin", float(vmin_u))
+    _set_detail(geo, "gs_color_vmax", float(vmax_u))
+    for k_term, tinfo in res["proc_anova"]["terms"].items():
+        _set_detail(geo, f"gs_anova_{k_term}_p", float(tinfo["p_perm"]))
+        _set_detail(geo, f"gs_anova_{k_term}_r2", float(tinfo["r2"]))
+    if res["lda"]["valid"]:
+        _set_detail(geo, "gs_lda_loo_acc", float(res["lda"]["loo_acc"]))
+        _set_detail(geo, "gs_lda_loo_auc", float(res["lda"]["loo_auc"]))
+        _set_detail(geo, "gs_lda_p_perm", float(res["lda"]["p_perm"]))
+    return True
+
+
+def _cook_atlas_group_morph(node, geo, tmpl):
+    """Live morph between Level A and Level B along Mean Difference or LDA Discriminant Axis."""
+    res = get_cached_group_stats(node)
+    if res is None:
+        populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
+        _set_detail(geo, "gs_ready", False)
+        return True
+
+    v = res["vertex"]
+    tmpl_pts = res["tmpl_points"]
+    tmpl_faces = res["tmpl_faces"]
+    mmode = node.parm("gs_morph_mode").evalAsString() if node.parm("gs_morph_mode") else "mean_diff"
+    t = float(np.clip(node.evalParm("gs_morph_t"), 0.0, 1.0)) if node.parm("gs_morph_t") else 0.5
+    exag = float(max(0.1, node.evalParm("gs_morph_exag"))) if node.parm("gs_morph_exag") else 1.0
+
+    mid = 0.5 * (v["mean_a"] + v["mean_b"])
+    if mmode == "lda_axis" and res["lda"]["valid"] and res["lda"]["axis_3d"] is not None:
+        delta = res["lda"]["axis_3d"]
+    else:
+        delta = v["diff_vec"]
+
+    # t = 0 -> Level A (exaggerated around midpoint), t = 0.5 -> midpoint, t = 1 -> Level B
+    pts = mid + ((t - 0.5) * exag) * delta
+    disp_mm = np.linalg.norm(pts - (mid - 0.5 * exag * delta), axis=1)
+    col = scalar_to_rgb(disp_mm, vmin=0.0, vmax=max(1e-6, float(np.max(np.linalg.norm(exag * delta, axis=1)))))
+
+    geo.clear()
+    _append_mesh_part(
+        geo, pts, tmpl_faces, "group_morph",
+        colors=col, alpha=1.0,
+        scalars={"group_morph_disp_mm": disp_mm, "group_signed_mm": v["signed_mm"], "vertex_p_fdr": v["vertex_p_fdr"]},
+    )
+    _set_detail(geo, "gs_ready", True)
+    _set_detail(geo, "gs_level_a", res["level_a"])
+    _set_detail(geo, "gs_level_b", res["level_b"])
+    _set_detail(geo, "gs_morph_mode", mmode)
+    _set_detail(geo, "gs_morph_t", t)
+    _set_detail(geo, "gs_morph_exag", exag)
+    return True
+
+
 def _cook_atlas(node, geo):
     view = node.parm("atlas_view").evalAsString()
     color_mode = node.parm("atlas_color").evalAsString()
@@ -1271,6 +1394,12 @@ def _cook_atlas(node, geo):
 
     if view == "pca_recon":
         return _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm)
+
+    if view == "group_map":
+        return _cook_atlas_group_map(node, geo, tmpl)
+
+    if view == "group_morph":
+        return _cook_atlas_group_morph(node, geo, tmpl)
 
     scalars = dict(tmpl["scalars"])
     vectors = dict(tmpl["vectors"])
