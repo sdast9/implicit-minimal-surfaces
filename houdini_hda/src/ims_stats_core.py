@@ -19,10 +19,12 @@ Provides:
 
 import csv
 import glob
+import hashlib
 import json
 import math
 import os
 import struct
+import sys
 import numpy as np
 
 
@@ -330,13 +332,264 @@ def write_vtk_polydata_standalone(path, points, faces, scalars=None, vectors=Non
                         f.write(b"\n")
 
 
+def _require_registration_qa(record, context):
+    qa = record.get("qa") if isinstance(record, dict) else None
+    if (not isinstance(qa, dict) or qa.get("status") not in ("PASS", "WARN")
+            or qa.get("failures") != []):
+        raise ValueError(f"{context}: missing or failed registration QA")
+
+
+_REGISTRATION_FIELDS = (
+    "initialization", "slicesTotal", "slicesUnique", "missing", "totalFaces", "invertedFaces",
+    "reverseSlices", "reverseUnique", "reverseMissing", "reverseFaces", "reverseInversions",
+    "cappedMissingA", "cappedMissingB", "optimizerStages", "phiExact", "qa",
+)
+
+
+def _checked_registration(record, context, allow_identity=False, require_phi=False):
+    _require_registration_qa(record, context)
+    if type(record.get("phiExact")) is not bool or (require_phi and not record["phiExact"]):
+        raise ValueError(f"{context}: missing or inexact homology evidence")
+    warnings = record["qa"].get("warnings")
+    if not isinstance(warnings, list) or record["qa"]["status"] != ("WARN" if warnings else "PASS"):
+        raise ValueError(f"{context}: inconsistent warnings")
+    init = record.get("initialization")
+    stages = record.get("optimizerStages")
+    identity = init == "identity"
+    if (not isinstance(init, str) or not init or (identity and not allow_identity)
+            or not isinstance(stages, list) or bool(stages) == identity):
+        raise ValueError(f"{context}: missing or unexpected optimizer stages")
+    for stage in stages:
+        if not isinstance(stage, dict):
+            raise ValueError(f"{context}: malformed optimizer stage")
+        code = stage.get("ret")
+        weight = stage.get("epsilon")
+        steps = stage.get("iterations")
+        if (stage.get("stage") not in ("dense", "fine", "coarse")
+                or type(code) is not int or code not in (0, 1)
+                or stage.get("reason") != ("converged", "relative_decrease")[code]
+                or type(weight) not in (int, float) or not math.isfinite(weight) or weight <= 0
+                or type(steps) is not int or steps < 0):
+            raise ValueError(f"{context}: incomplete or failed optimizer stage")
+    for keys in (("slicesTotal", "slicesUnique", "missing", "totalFaces", "invertedFaces", "cappedMissingA"),
+                 ("reverseSlices", "reverseUnique", "reverseMissing", "reverseFaces", "reverseInversions", "cappedMissingB")):
+        counts = [record.get(k) for k in keys]
+        if any(type(v) is not int or v < 0 for v in counts):
+            raise ValueError(f"{context}: missing or invalid registration counts")
+        total, unique, missing, faces, inverted, capped = counts
+        if (not total or not faces or missing or capped or unique > total
+                or unique / total < 0.99 or inverted / faces > 0.01
+                or ((inverted or unique != total) and not warnings)):
+            raise ValueError(f"{context}: registration counts contradict eligibility")
+
+
+def _require_gate(report):
+    if (type(report.get("registrationGate")) is not int or report["registrationGate"] != 2
+            or report.get("diagnosticOnly") is not False):
+        raise ValueError("Expected non-diagnostic version 2 registration evidence. Rebuild the atlas.")
+
+
+class _ModelReader:
+    """Digest exactly the SSM1 bytes used in the fit, without reopening the path."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+
+    def read(self, count):
+        block = self.stream.read(count)
+        if len(block) != count:
+            raise ValueError("Truncated ssm_modes.bin")
+        self.digest.update(block)
+        return block
+
+    def finish(self, shape_flag, modes):
+        if self.stream.read(1) or shape_flag not in (0, 1):
+            raise ValueError("Unexpected trailing bytes or invalid shape-space flag in ssm_modes.bin")
+        return {
+            "schema": "ims-ssm1-sha256-v1",
+            "sha256": self.digest.hexdigest(),
+            "coordinates": "gpa-shape-xyz" if shape_flag else "gpa-form-xyz",
+            "scores": "pcScoresMM-raw",
+            "nModes": modes,
+        }
+
+
+def _score_identity(identity, context):
+    digest = identity.get("sha256") if isinstance(identity, dict) else None
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+            or identity.get("schema") != "ims-ssm1-sha256-v1"
+            or identity.get("coordinates") not in ("gpa-shape-xyz", "gpa-form-xyz")
+            or identity.get("scores") != "pcScoresMM-raw"
+            or type(identity.get("nModes")) is not int or identity["nModes"] < 1):
+        raise ValueError(f"{context}: missing or invalid fitted model identity or score convention. "
+                         "Regenerate the classifier and projections from the same atlas.")
+    return dict(identity)
+
+
+def _fiducial_keys(labels, context):
+    """Match the C++ trim and ASCII case normalization without folding Unicode names."""
+    table = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+    keys = [s.strip(" \t\n\r\v\f").translate(table) for s in labels if isinstance(s, str)]
+    if len(keys) != len(labels) or "" in keys or len(set(keys)) != len(keys):
+        raise ValueError(f"{context}: missing or duplicate named fiducial labels")
+
+
+def _checked_sites(row, context, *, required=False):
+    """Check the two *snapped* sets separately, including the subject side."""
+    if required and "namedFiducials" not in row:
+        raise ValueError(f"{context}: no named fiducial snap evidence. Rebuild the named atlas.")
+    sites = row.get("namedFiducials", [])
+    if not isinstance(sites, list) or not all(isinstance(s, dict) for s in sites):
+        raise ValueError(f"{context}: invalid namedFiducials list")
+    if not sites:
+        return sites
+    _fiducial_keys([s.get("label") for s in sites], context)
+    for side, total in (("A", row["slicesTotal"]), ("B", row["reverseSlices"])):
+        seen = {}
+        for s in sites:
+            v = s.get("vertex" + side)
+            distance = s.get("snapDistance" + side)
+            if (type(v) is not int or not 0 <= v < total or type(distance) not in (int, float)
+                    or not 0 <= distance <= sys.float_info.max):
+                raise ValueError(f"{context}: invalid named fiducial vertex or distance on side {side}")
+            if v in seen:
+                raise ValueError(f"{context}: named fiducials {seen[v]!r} and {s['label']!r} "
+                                 f"share vertex {v} on side {side}")
+            seen[v] = s["label"]
+    return sites
+
+
+def _check_atlas_fiducials(report):
+    """Require auditable snaps in named atlases. Keep pins and curves ordered."""
+    labels = report.get("templateLandmarkLabels", [])
+    groups = report.get("templateLandmarkGroups", [])
+    if (not isinstance(labels, list) or not isinstance(groups, list)
+            or (groups and "templateLandmarkLabels" not in report)):
+        raise ValueError("Missing or malformed template landmark labels")
+    if labels:
+        _fiducial_keys(labels, "template")
+        if (report.get("templateCurveType") != "" or type(report.get("nTemplateLandmarks")) is not int
+                or report["nTemplateLandmarks"] != len(labels)
+                or len(groups) != len(labels)
+                or not all(isinstance(g, list) and len(g) == 1 and type(g[0]) is int
+                           and 0 <= g[0] < report["templateVertices"] for g in groups)
+                or len({g[0] for g in groups}) != len(labels)):
+            raise ValueError("Named template fiducials need distinct single vertices. Rebuild the atlas.")
+    if "seedRegistration" in report and _checked_sites(
+            report["seedRegistration"], "template seed", required=bool(labels)):
+        raise ValueError("Unexpected named fiducials on unguided template seed transfer")
+
+    previous = {}
+    for row in report["initializationHistory"] + report["subjects"]:
+        name = row["name"]
+        # An absent sidecar produces an explicit empty list. Earlier named
+        # reports that never recorded the subject's snaps must be rebuilt.
+        sites = _checked_sites(row, name, required=bool(labels))
+        if row["initialization"] == "identity":
+            if sites:
+                raise ValueError("Unexpected named fiducials on identity")
+            continue
+        if sites and (row["slicesTotal"] != report["templateVertices"]
+                      or [s["label"] for s in sites] != labels
+                      or [[s["vertexA"]] for s in sites] != groups):
+            raise ValueError(f"{name}: named fiducials disagree with template sites")
+        if previous.setdefault(name, sites) != sites:
+            raise ValueError(f"{name}: named fiducials changed between registration records")
+
+
+def checked_projection_scores(data):
+    _require_gate(data)
+    _checked_registration(data, "projection")
+    _checked_sites(data, "projection")
+    identity = _score_identity(data.get("modelIdentity"), "Projection")
+    scores = data.get("pcScoresMM")
+    if (not isinstance(scores, list) or len(scores) != identity["nModes"] or
+            any(type(x) not in (int, float) or not math.isfinite(x) for x in scores)):
+        raise ValueError("Expected finite raw pcScoresMM in the projection report")
+    return scores
+
+
+def checked_atlas_report(atlas_dir, names, n_vertices):
+    """Validate eligibility and subject identity before using a saved model."""
+    with open(os.path.join(atlas_dir, "atlas_report.json"), encoding="utf-8") as f:
+        report = json.load(f)
+    if not isinstance(report, dict):
+        raise ValueError("Expected an atlas report")
+    subjects = report.get("subjects")
+    if (not names or not all(names) or not isinstance(subjects, list) or len(set(names)) != len(names)
+            or not all(isinstance(row, dict) for row in subjects)
+            or [row.get("name") for row in subjects] != names):
+        raise ValueError("Atlas QA and binary subject IDs or order disagree")
+    for row in subjects:
+        _require_registration_qa(row, row["name"])
+    if report.get("diagnosticOnly", False) or report.get("qa", {}).get("status") == "FAIL":
+        raise ValueError("Diagnostic or failed atlas cannot enter analysis")
+    # Never downgrade a surface report to a different workflow.
+    if "registrationGate" not in report and "initializationHistory" not in report:
+        if report.get("geomType") == "curve":
+            return report
+        if (report.get("multiPart") is True and report.get("partsChecked") is True
+                and report.get("jointGate") == 2):
+            return report
+    _require_gate(report)
+    count = report.get("completedOuterIterations")
+    history = report.get("initializationHistory")
+    template = report.get("initialTemplateIndex")
+    genus = report.get("genus")
+    if (type(genus) is not int or genus < 0
+            or type(report.get("nSubjects")) is not int or report["nSubjects"] != len(names)
+            or type(report.get("templateVertices")) is not int or report["templateVertices"] != n_vertices
+            or type(template) is not int or not -1 <= template < len(names)
+            or type(count) is not int or count < 1 or not isinstance(history, list)
+            or len(history) != count * len(names)):
+        raise ValueError("Incomplete atlas registration QA. Rebuild with per-iteration checks.")
+    if "seedRegistration" in report:
+        seed = report["seedRegistration"]
+        if (not isinstance(seed, dict) or seed.get("name") not in names
+                or type(seed.get("outerIter")) is not int or seed["outerIter"] != 1):
+            raise ValueError("Inconsistent template seed identity")
+        _checked_registration(seed, "template seed", require_phi=genus > 0)
+    for i, row in enumerate(history):
+        it, idx = divmod(i, len(names))
+        if (not isinstance(row, dict) or row.get("name") != names[idx]
+                or type(row.get("outerIter")) is not int or row["outerIter"] != it + 1):
+            raise ValueError("Atlas QA iteration or subject mismatch")
+        _checked_registration(row, f"{names[idx]} iteration {it + 1}", it == 0 and idx == template, genus > 0)
+    for i, (row, last) in enumerate(zip(subjects, history[-len(names):])):
+        _checked_registration(row, names[i], count == 1 and i == template, genus > 0)
+        if (type(row.get("outerIter")) is not int or row["outerIter"] != count
+                or any(row[k] != last[k] for k in _REGISTRATION_FIELDS)):
+            raise ValueError("Final subject QA disagrees with registration history")
+    _check_atlas_fiducials(report)
+    return report
+
+
+def checked_subject_entries(atlas_dir, ssm):
+    entries = []
+    report = ssm["registrationReport"]
+    for row in report["subjects"]:
+        name = row["name"]
+        safe = "".join(c if c.isalnum() or c in "_-." else ("_" if c.isspace() else "")
+                       for c in name) or "subject"
+        if report.get("multiPart") or report.get("geomType") == "curve":
+            safe = name
+        path = os.path.join(atlas_dir, "subjects", safe + "_resampled.vtk")
+        entries.append({"name": name, "path": path, "report": row})
+    if len({os.path.realpath(e["path"]) for e in entries}) != len(entries):
+        raise ValueError("Atlas subject filenames collide")
+    return entries
+
+
 def load_ssm_model_standalone(atlas_dir):
     """Load ssm_modes.bin (SSM1 format) + optional ssm_model.json from atlas_dir."""
     bin_path = os.path.join(atlas_dir, "ssm_modes.bin")
     if not os.path.isfile(bin_path):
         raise FileNotFoundError(f"ssm_modes.bin not found in {atlas_dir}")
 
-    with open(bin_path, "rb") as f:
+    with open(bin_path, "rb") as stream:
+        f = _ModelReader(stream)
         magic = f.read(4)
         if magic != b"SSM1":
             raise ValueError(f"Invalid ssm_modes.bin magic header: {magic!r}")
@@ -367,6 +620,7 @@ def load_ssm_model_standalone(atlas_dir):
             cumulative = np.zeros((0,), dtype=np.float64)
             pc_scores = np.zeros((nSub, 0), dtype=np.float64)
             std_devs = np.zeros((0,), dtype=np.float64)
+        identity = f.finish(ss_flag, nM)
 
     json_meta = {}
     json_path = os.path.join(atlas_dir, "ssm_model.json")
@@ -378,6 +632,8 @@ def load_ssm_model_standalone(atlas_dir):
             pass
 
     return {
+        "modelIdentity": identity,
+        "registrationReport": checked_atlas_report(atlas_dir, subject_names, nV),
         "nVertices": int(nV),
         "nSubjects": int(nSub),
         "nModes": int(nM),
@@ -406,35 +662,17 @@ def load_atlas_bundle_from_disk(atlas_dir):
     tmpl = read_vtk_polydata_standalone(tmpl_path)
     ssm = load_ssm_model_standalone(atlas_dir)
 
-    report = {}
-    rep_path = os.path.join(atlas_dir, "atlas_report.json")
-    if os.path.isfile(rep_path):
-        try:
-            with open(rep_path, "r", encoding="utf-8") as f:
-                report = json.load(f)
-        except Exception:
-            report = {}
-
-    subj_dir = os.path.join(atlas_dir, "subjects")
-    entries = []
-    if isinstance(report, dict) and isinstance(report.get("subjects"), list) and report["subjects"]:
-        for sq in report["subjects"]:
-            sname = str(sq.get("name", ""))
-            safe = "".join(c if (c.isalnum() or c in "_-.") else ("_" if c.isspace() else "") for c in sname) or "subject"
-            fpath = os.path.join(subj_dir, f"{safe}_resampled.vtk")
-            if not os.path.isfile(fpath):
-                fpath = os.path.join(subj_dir, f"{sname}_resampled.vtk")
-            entries.append({"name": sname, "path": fpath, "report": sq})
-    else:
-        for fpath in sorted(glob.glob(os.path.join(subj_dir, "*_resampled.vtk"))):
-            sname = os.path.basename(fpath)[:-len("_resampled.vtk")]
-            entries.append({"name": sname, "path": fpath, "report": {}})
-
+    entries = checked_subject_entries(atlas_dir, ssm)
+    if len(tmpl["points"]) != ssm["nVertices"]:
+        raise ValueError("Atlas template and binary model vertex counts disagree")
     X_list = []
     for ent in entries:
         if not os.path.isfile(ent["path"]):
             raise FileNotFoundError(f"Resampled subject mesh missing: {ent['path']}")
         m = read_vtk_polydata_standalone(ent["path"])
+        if (not np.isfinite(m["points"]).all() or m["points"].shape != tmpl["points"].shape
+                or not np.array_equal(m["faces"], tmpl["faces"])):
+            raise ValueError(f"Invalid resampling or connectivity mismatch for {ent['name']}")
         X_list.append(m["points"])
     X_all = np.asarray(X_list, dtype=np.float64) if X_list else np.zeros((0, len(tmpl["points"]), 3), dtype=np.float64)
     return {
@@ -1125,20 +1363,43 @@ def _roc_auc_binary(scores, y_bin):
     return wins / float(len(pos) * len(neg))
 
 
-def _binary_lda_analysis(Z_k, mask_a, mask_b, modes_k, n_perms, rng, subject_ids=None):
+def _centered_rank(s, shape):
+    """Roundoff-aware rank, also excluding the null dimension introduced by centering."""
+    if not len(s) or s[0] <= 0:
+        return 0
+    tol = np.finfo(np.float64).eps * max(shape) * s[0]
+    return min(shape[0] - 1, int(np.count_nonzero(s > tol)))
+
+
+def _training_pca(training, heldout, limit):
+    """Projection conditional on the existing correspondences and alignment."""
+    mean = training.mean(axis=0)
+    centered = (training - mean).reshape(len(training), -1)
+    _, singular, modes = np.linalg.svd(centered, full_matrices=False)
+    rank = min(limit, _centered_rank(singular, centered.shape))
+    if not rank or not np.any(training != training[0]):
+        raise ValueError("No training shape variation in validation fold")
+    return (centered @ modes[:rank].T,
+            (heldout - mean).reshape(len(heldout), -1) @ modes[:rank].T)
+
+
+def _binary_lda_analysis(Z_k, mask_a, mask_b, modes_k, n_perms, rng, subject_ids=None, *, coordinates):
     """Subject-aware LOO/LOSO-CV Regularized LDA + restricted permutation p-value + 3D axis."""
     idx_a = np.flatnonzero(mask_a)
     idx_b = np.flatnonzero(mask_b)
     na, nb = len(idx_a), len(idx_b)
     k = Z_k.shape[1]
-    if na < 2 or nb < 2 or k == 0:
+    def unavailable():
         return {
             "valid": False, "loo_acc": 0.0, "loo_auc": 0.5,
             "mahalanobis_d2": 0.0, "p_perm": 1.0, "axis_3d": None,
             "cv_scheme": "LOO-CV", "n_cv_folds": 0, "perm_scheme": "free",
         }
 
+    if na < 2 or nb < 2 or k == 0:
+        return unavailable()
     idx_all = np.concatenate([idx_a, idx_b])
+    X_sub = np.asarray(coordinates)[idx_all]
     Z_sub = Z_k[idx_all]
     y_sub = np.concatenate([np.zeros(na, dtype=np.int32), np.ones(nb, dtype=np.int32)])
     n_sub = len(y_sub)
@@ -1161,15 +1422,17 @@ def _binary_lda_analysis(Z_k, mask_a, mask_b, modes_k, n_perms, rng, subject_ids
         keep = np.ones((n_sub,), dtype=bool)
         keep[fold_idx] = False
         yt = y_sub[keep]
-        Zt = Z_sub[keep]
         if np.sum(yt == 0) < 1 or np.sum(yt == 1) < 1:
-            loo_scores[fold_idx] = 0.0
-            loo_preds[fold_idx] = 0
-            continue
+            return unavailable()
+        try:
+            Zt, test = _training_pca(X_sub[keep], X_sub[fold_idx], k)
+        except ValueError:
+            return unavailable()
         wi, ti, _, _, _ = _fit_reg_lda_binary(Zt[yt == 0], Zt[yt == 1])
-        sc = Z_sub[fold_idx] @ wi
-        loo_scores[fold_idx] = sc
-        loo_preds[fold_idx] = (sc >= ti).astype(np.int32)
+        # Fold origins differ. Use signed distance from each training decision plane.
+        margin = test @ wi - ti
+        loo_scores[fold_idx] = margin
+        loo_preds[fold_idx] = (margin >= 0).astype(np.int32)
 
     loo_acc = float(np.mean(loo_preds == y_sub))
     loo_auc = _roc_auc_binary(loo_scores, y_sub)
@@ -1209,7 +1472,7 @@ def _binary_lda_analysis(Z_k, mask_a, mask_b, modes_k, n_perms, rng, subject_ids
     }
 
 
-def build_classifier_artifact(res, Z_k, mask_a, mask_b, shrink=0.10):
+def build_classifier_artifact(res, Z_k, mask_a, mask_b, shrink=0.10, *, model_identity=None):
     """Build JSON-serializable group_classifier.json artifact for out-of-sample scoring."""
     lda = res.get("lda", {})
     if not lda.get("valid"):
@@ -1236,7 +1499,8 @@ def build_classifier_artifact(res, Z_k, mask_a, mask_b, shrink=0.10):
     la = res["level_a"]
     lb = res["level_b"]
     return {
-        "schema": "ims-group-classifier-v1",
+        "schema": "ims-group-classifier-v2",
+        "modelIdentity": _score_identity(model_identity, "Classifier training"),
         "factor_name": res.get("factor_a_name", "Factor A"),
         "contrast_factor": res.get("contrast_factor", "factor_a"),
         "level_a": la,
@@ -1262,6 +1526,7 @@ def build_classifier_artifact(res, Z_k, mask_a, mask_b, shrink=0.10):
             lb: _group_pc_block(Zb),
         },
         "cv_metrics": {
+            "scope": "Training-fold PCA and LDA on fixed atlas correspondences and alignment",
             "cv_scheme": lda.get("cv_scheme", "LOO-CV"),
             "loo_acc": float(lda.get("loo_acc", 0.0)),
             "loo_auc": float(lda.get("loo_auc", 0.5)),
@@ -1287,15 +1552,20 @@ def load_group_classifier(path):
         return json.load(f)
 
 
-def score_projected_subject(pc_scores, classifier):
-    """Score a new projected subject's PC scores against a saved group_classifier.json."""
-    if not classifier or classifier.get("schema") != "ims-group-classifier-v1":
-        return None
-    k = int(classifier["k_modes"])
-    raw = np.asarray(pc_scores, dtype=np.float64).ravel()
-    z = np.zeros((k,), dtype=np.float64)
-    m = min(k, len(raw))
-    z[:m] = raw[:m]
+def score_projected_subject(pc_scores, classifier, *, model_identity=None):
+    """Require the complete raw PC vector and identity from the model that produced it."""
+    if not isinstance(classifier, dict) or classifier.get("schema") != "ims-group-classifier-v2":
+        raise ValueError("Expected a version 2 group classifier. Refit it from the original atlas.")
+    trained = _score_identity(classifier.get("modelIdentity"), "Classifier")
+    if _score_identity(model_identity, "Input") != trained:
+        raise ValueError("Classifier and input fitted model identities or score conventions differ. "
+                         "Project the subject using the exact atlas used to train the classifier.")
+    k = classifier.get("k_modes")
+    raw = np.asarray(pc_scores, dtype=np.float64)
+    if (type(k) is not int or not 1 <= k <= trained["nModes"]
+            or raw.shape != (trained["nModes"],) or not np.isfinite(raw).all()):
+        raise ValueError("Expected one finite raw pcScoresMM value per fitted model mode")
+    z = raw[:k]
 
     w = np.asarray(classifier["w_unit"], dtype=np.float64)
     thresh = float(classifier["threshold"])
@@ -1338,6 +1608,7 @@ def score_projected_subject(pc_scores, classifier):
         "k_modes": k,
         "lda_score": lda_score,
         "threshold": thresh,
+        "modelIdentity": trained,
         "predicted_class": pred,
         "posterior": {la: post_a, lb: post_b},
         "percentile": {la: pct_a, lb: pct_b},
@@ -1481,10 +1752,15 @@ def compute_ssm_validation_triad(
     Returns dict with mode counts k = 1..M and per-k metrics.
     """
     X = np.asarray(X_all, dtype=np.float64)
+    if X.ndim != 3 or X.shape[-1] != 3 or not np.isfinite(X).all():
+        raise ValueError("Expected finite (N, V, 3) aligned shapes")
     n, n_v, _ = X.shape
     if n < 3 or n_v == 0:
         raise ValueError("SSM Validation Triad requires at least 3 aligned subjects.")
-
+    if subject_ids is not None:
+        subject_ids = list(subject_ids)
+        if len(subject_ids) != n or any(s is None or not str(s).strip() for s in subject_ids):
+            raise ValueError("Expected one nonempty participant ID per scan")
     norm_sids, has_rep = _normalize_subject_ids(subject_ids, n)
     fold_map = {}
     for i, sid in enumerate(norm_sids):
@@ -1497,16 +1773,13 @@ def compute_ssm_validation_triad(
     Y_all = (X - mu_all[None, :, :]).reshape(n, 3 * n_v)
     U, s, Vt = np.linalg.svd(Y_all, full_matrices=False)
     evals = (s * s) / float(max(1, n - 1))
-    # Maximum usable modes across both full cohort and held-out folds
+    # Shrink the available modes to the common numerical rank across folds.
     min_train = min(n - len(f) for f in folds)
-    m_full = max(1, min(len(evals), n - 1))
-    m_max = min(m_full, max(1, min_train - 1))
+    m_max = min(_centered_rank(s, Y_all.shape), min_train - 1)
     if max_modes is not None and int(max_modes) > 0:
         m_max = min(m_max, int(max_modes))
-
-    tot_var = max(float(np.sum(evals)), 1e-18)
-    explained = evals[:m_max] / tot_var
-    compactness = np.cumsum(explained)
+    if m_max < 1:
+        raise ValueError("No estimable modes: at least two distinct training shapes are needed per fold")
 
     # Generalization(k): LOO or LOSO mean vertex-wise Euclidean error (mm)
     gen_per_subj = np.zeros((n, m_max), dtype=np.float64)
@@ -1516,7 +1789,10 @@ def compute_ssm_validation_triad(
         X_tr = X[keep]
         mu_tr = X_tr.mean(axis=0)
         Y_tr = (X_tr - mu_tr[None, :, :]).reshape(len(X_tr), 3 * n_v)
-        _, _, Vt_tr = np.linalg.svd(Y_tr, full_matrices=False)
+        _, s_tr, Vt_tr = np.linalg.svd(Y_tr, full_matrices=False)
+        m_max = min(m_max, _centered_rank(s_tr, Y_tr.shape))
+        if not m_max or not np.any(X_tr != X_tr[0]):
+            raise ValueError("No training shape variation in validation fold")
         B_tr = Vt_tr[:m_max]  # (m_max, 3V)
 
         for si in fold_idx:
@@ -1528,6 +1804,11 @@ def compute_ssm_validation_triad(
                 diff_v = (d_hold - recon).reshape(n_v, 3)
                 gen_per_subj[si, k] = float(np.mean(np.linalg.norm(diff_v, axis=1)))
 
+    # A later fold can reduce the common rank. Only compare modes seen in every fold.
+    gen_per_subj = gen_per_subj[:, :m_max]
+    tot_var = float(np.sum(evals))
+    explained = evals[:m_max] / tot_var
+    compactness = np.cumsum(explained)
     gen_mean = gen_per_subj.mean(axis=0)
     gen_sd = gen_per_subj.std(axis=0, ddof=1) if n > 1 else np.zeros((m_max,), dtype=np.float64)
 
@@ -1892,7 +2173,7 @@ def extract_log_centroid_sizes_standalone(entries, included_indices, X_all):
         sc = float(xf.get("scale", 0.0)) if xf else 0.0
         pts_al = X_all[k_i]
         rms_al = float(np.sqrt(np.mean(np.sum((pts_al - pts_al.mean(axis=0)) ** 2, axis=1))))
-        if sc > 1e-12 and abs(sc - 1.0) > 1e-6:
+        if sc > 1e-12:
             sizes.append(rms_al / sc)
         else:
             sizes.append(rms_al)
@@ -1992,7 +2273,8 @@ def run_group_stats_core(
     )
 
     # Gate 3: Subject-aware Cross-Validated Regularized LDA
-    lda_res = _binary_lda_analysis(Z_k, mask_a, mask_b, ssm["modes"], n_perms, rng, subject_ids=sids)
+    lda_res = _binary_lda_analysis(Z_k, mask_a, mask_b, ssm["modes"], n_perms, rng,
+                                   subject_ids=sids, coordinates=X_all)
 
     # Gate 4: Localized Vertex-Wise Surface Testing
     vtx_res = _vertex_wise_contrast(
@@ -2072,7 +2354,9 @@ def run_group_stats_core(
     }
 
     # Build out-of-sample classifier artifact
-    res["classifier_artifact"] = build_classifier_artifact(res, Z_k, mask_a, mask_b)
+    res["classifier_artifact"] = build_classifier_artifact(
+        res, Z_k, mask_a, mask_b, model_identity=ssm.get("modelIdentity")
+    )
     return res
 
 
@@ -2149,7 +2433,7 @@ def format_group_stats_report_core(res):
         cv_lbl = lda.get("cv_scheme", "LOO-CV")
         pm_lbl = lda.get("perm_scheme", "free")
         lines.append(
-            f"   Regularized LDA: {cv_lbl} Acc = {lda['loo_acc']*100:.1f}%, AUC = {lda['loo_auc']:.3f}, "
+            f"   Training-fold PCA and regularized LDA on fixed atlas coordinates: {cv_lbl} Acc = {lda['loo_acc']*100:.1f}%, AUC = {lda['loo_auc']:.3f}, "
             f"Mahalanobis D^2 = {lda['mahalanobis_d2']:.2f}, p = {lda['p_perm']:.4f} ({pm_lbl}){lsig}"
         )
     v = res["vertex"]

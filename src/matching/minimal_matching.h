@@ -55,6 +55,18 @@ namespace minimalmatching
         AUTO
     };
 
+    inline const char* initModeName(InitMode mode)
+    {
+        switch (mode)
+        {
+            case InitMode::AUTO: return "auto";
+            case InitMode::SPECTRAL: return "spectral";
+            case InitMode::PROCRUSTES: return "procrustes";
+            case InitMode::CLOSEST: return "closest";
+        }
+        return "unknown";
+    }
+
     struct SpectralInitOptions;
     struct SpectralInitResult;
     struct ProcrustesInitResult;
@@ -64,6 +76,10 @@ namespace minimalmatching
         std::vector<SurfacePoint> pt_B;
 
         double weight = 1.0;
+
+        // Only named one-to-one atlas fiducials carry snap evidence.
+        std::string atlasLabel{};
+        double snapDistanceA = 0.0, snapDistanceB = 0.0;
     };
 
     struct MinimalMatchingOptions {
@@ -90,6 +106,7 @@ namespace minimalmatching
         bool initializeFlatHolonomyFromMap = true;
         bool removeResidualSliceHolonomyOnInit = true;
         bool useBfsWarmStart = true;
+        bool supplementAutoAnchors = false; // opt-in: keep soft salient auto-anchors far from sparse user landmarks
         BaseCurvatureMode poincareBaseCurvature = BaseCurvatureMode::ARAKELOV;
         int arakelovSmoothingSteps = 0;
         double maxSafeFaceCurvature = 0.25 * M_PI;
@@ -115,11 +132,16 @@ namespace minimalmatching
         // slice is the location of a -1 vortex, which is not a correspondence.
         size_t negativeOnlyA = 0;
         size_t negativeOnlyB = 0;
+        // Faces whose discrete winding number (index_twoform / (2*pi)) was non-integral or non-finite.
+        size_t nonIntegralWindingA = 0;
+        size_t nonIntegralWindingB = 0;
+        double maxWindingResidual = 0.0;
     };
 
     // What the last initialization learned about the pair, for the caller's quality report.
     struct InitDiagnostics
     {
+        size_t autoAnchorCount = 0;
         bool available = false; // an initializer has run since construction
 
         // Rigid pose search (runs in AUTO without landmarks and in PROCRUSTES mode).
@@ -134,11 +156,12 @@ namespace minimalmatching
         bool reflectionFitsBetter = false;
 
         // Homology map (genus >= 1).
-        bool phiRepaired = false;          // needed repair and has no independent (raw) confirmation
-        int phiRepairedCols = 0;           // number of columns repaired (both directions)
-        bool explicitPhiDisagrees = false; // a supplied Phi was kept although the initial map implies another
+        bool phiRepaired = false;             // needed repair and has no independent (raw) confirmation
+        int phiRepairedCols = 0;              // number of columns repaired (both directions)
+        bool phiRawReverseChecked = false;    // raw (pre-repair) reverse consistency was evaluated
+        bool phiRawReverseConsistent = true;  // Phi_BA_raw * Phi_AB_raw == I before repair
+        bool explicitPhiDisagrees = false;    // a supplied Phi was kept although the initial map implies another
     };
-
 
     class MinimalMatchingSolver
     {

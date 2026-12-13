@@ -1,10 +1,12 @@
 #include "atlas/shape_model.h"
+#include "atlas/model_reader.h"
 
 #include "utilities/parallel_for.h"
 #include "utilities/vtk_io.h"
 
 #include <Eigen/Eigenvalues>
 #include <Eigen/SVD>
+#include "atlas/atlas_report.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -611,6 +613,8 @@ namespace minimalmatching
             }
             out << "  ]\n";
             out << "}\n";
+            out.close();
+            if (!out) throw std::runtime_error("saveShapeModel: write error on " + jsonPath);
         }
 
         // 2. Write pc_scores.csv
@@ -632,6 +636,8 @@ namespace minimalmatching
                     out << "," << model.pcScoresNormalized(static_cast<Eigen::Index>(i), k);
                 out << "\n";
             }
+            out.close();
+            if (!out) throw std::runtime_error("saveShapeModel: write error on " + csvPath);
         }
 
         // 3. Write compact binary ssm_modes.bin
@@ -684,22 +690,19 @@ namespace minimalmatching
                 out.write(reinterpret_cast<const char*>(model.pcScores.data()),
                           static_cast<std::streamsize>(static_cast<size_t>(nSub) * nM * sizeof(double)));
             }
+            out.close();
             if (!out) throw std::runtime_error("saveShapeModel: write error on " + binPath);
         }
     }
 
-    ShapeModel loadShapeModel(const std::string& atlasDir)
+    ShapeModel loadShapeModel(const std::string& atlasDir, bool allowIncomplete)
     {
         const std::string binPath = (std::filesystem::path(atlasDir) / "ssm_modes.bin").string();
-        std::ifstream in(binPath, std::ios::binary);
-        if (!in)
-        {
-            throw std::runtime_error("loadShapeModel: failed to open " + binPath);
-        }
+        ModelReader in(binPath);
 
         char magic[4] = {};
         in.read(magic, 4);
-        if (!in || std::string(magic, 4) != "SSM1")
+        if (std::string(magic, 4) != "SSM1")
         {
             throw std::runtime_error("loadShapeModel: invalid magic header in " + binPath);
         }
@@ -717,6 +720,7 @@ namespace minimalmatching
         model.nVertices = nV;
         model.nSubjects = nSub;
         model.nModes = static_cast<int>(nM);
+        if (ssFlag > 1) throw std::runtime_error("Unknown shape-space flag in " + binPath);
         model.shapeSpace = (ssFlag != 0);
         model.referenceScale = refScale;
 
@@ -777,10 +781,10 @@ namespace minimalmatching
             }
         }
 
-        if (!in)
-        {
-            throw std::runtime_error("loadShapeModel: truncated binary file " + binPath);
-        }
+        model.ssmSha256 = in.finish();
+        model.diagnosticOnly = diagnosticAtlas(atlasDir, model.subjectNames, model.nVertices);
+        if (model.diagnosticOnly && !allowIncomplete)
+            throw std::runtime_error("Diagnostic atlas failed registration QA and cannot be used for projection");
         return model;
     }
 

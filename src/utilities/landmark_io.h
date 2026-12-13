@@ -39,6 +39,7 @@ namespace minimalmatching
         std::string coordinateSystem;        // "LPS" or "RAS" as stated in the file; "" when the file does not say
         std::vector<NamedFiducial> controlPoints; // every control point in file order, including undefined ones
         std::vector<std::string> warnings;        // non-fatal notes from the reader
+        bool multipleMarkups = false;
         std::vector<std::string> malformedRows;   // .fcsv rows that could not be parsed ("line N: reason")
     };
 
@@ -52,12 +53,15 @@ namespace minimalmatching
         const std::vector<size_t>* oldToNewVertexA = nullptr; // .pinned index remap after component cleanup; (size_t)-1 = removed
         const std::vector<size_t>* oldToNewVertexB = nullptr;
         bool strict = true; // true: throw std::runtime_error instead of dropping anything
+        bool requireAtlasIdentity = false; // never pair named atlas fiducials by row or drop sites
     };
 
     // What loadLandmarksPairAuto() did.
     struct LandmarkLoadReport
     {
         size_t nLoaded = 0;
+        std::vector<std::string> pairedLabels; // side A spelling in actual match order
+        std::string curveType;
         std::string format;  // "pinned" | "mrk.json" | "fcsv"
         std::string pairing; // "index" | "label" | "order" | "curve"
         std::string coordinateSystemA, coordinateSystemB; // as stated in the landmark files ("" if absent)
@@ -579,6 +583,7 @@ namespace minimalmatching
             const size_t nextOpen = text.find('{', firstClose + 1);
             if (nextOpen != std::string::npos && nextOpen < valueEnd)
             {
+                out.multipleMarkups = true;
                 out.warnings.push_back(filename + ": the file holds more than one markup; only the first is read");
             }
         }
@@ -722,6 +727,7 @@ namespace minimalmatching
         out << "    }\n";
         out << "  ]\n";
         out << "}\n";
+        out.close();
         if (!out)
         {
             throw std::runtime_error("writeSlicerMrkJson: write error on " + filename);
@@ -942,7 +948,7 @@ namespace minimalmatching
                                    bool& converted,
                                    size_t& skippedUndefined,
                                    double& maxSnapDistance,
-                                   std::vector<size_t>& snapped) {
+                                   std::vector<size_t>& snapped, std::vector<double>& distances) {
                 for (const std::string& w : set.warnings) rep.warnings.push_back(w);
                 if (!set.malformedRows.empty())
                 {
@@ -976,6 +982,7 @@ namespace minimalmatching
                     std::max(opts.maxSnapEdgeLengths * meanEdge, opts.maxSnapBBoxFraction * bboxDiagonal);
 
                 snapped.assign(set.controlPoints.size(), kNoVertex);
+                distances.resize(snapped.size());
                 for (size_t i = 0; i < set.controlPoints.size(); ++i)
                 {
                     const NamedFiducial& cp = set.controlPoints[i];
@@ -1022,15 +1029,17 @@ namespace minimalmatching
                         continue; // not strict: this fiducial is dropped
                     }
                     snapped[i] = vertex;
+                    distances[i] = distance;
                     maxSnapDistance = std::max(maxSnapDistance, distance);
                 }
             };
 
             std::vector<size_t> snappedA, snappedB;
+            std::vector<double> distancesA, distancesB;
             prepareSide(pathA, setA, opts.meshCoordinateSystemA, meshA, geomA, rep.coordinateSystemA,
-                        rep.convertedA, rep.skippedUndefinedA, rep.maxSnapDistanceA, snappedA);
+                        rep.convertedA, rep.skippedUndefinedA, rep.maxSnapDistanceA, snappedA, distancesA);
             prepareSide(pathB, setB, opts.meshCoordinateSystemB, meshB, geomB, rep.coordinateSystemB,
-                        rep.convertedB, rep.skippedUndefinedB, rep.maxSnapDistanceB, snappedB);
+                        rep.convertedB, rep.skippedUndefinedB, rep.maxSnapDistanceB, snappedB, distancesB);
 
             const std::string typeA = landmark_detail::toLowerTrim(setA.markupType);
             const std::string typeB = landmark_detail::toLowerTrim(setB.markupType);
@@ -1038,8 +1047,17 @@ namespace minimalmatching
                                   typeB == "curve" || typeB == "closedcurve");
             const bool isClosedCurve = (typeA == "closedcurve" || typeB == "closedcurve");
 
+            if (opts.requireAtlasIdentity && (setA.multipleMarkups || setB.multipleMarkups))
+                throw std::runtime_error("Atlas landmark files must contain a single markup");
+            if (opts.requireAtlasIdentity && !isCurve && (typeA != "fiducial" || typeB != "fiducial"))
+                throw std::runtime_error("Unsupported atlas landmark type");
+            if (opts.requireAtlasIdentity && (rep.skippedUndefinedA || rep.skippedUndefinedB))
+                throw std::runtime_error("Atlas landmark files contain unplaced sites");
             if (isCurve)
             {
+                if (opts.requireAtlasIdentity && typeA != typeB)
+                    throw std::runtime_error("Atlas curves require matching open or closed curve types");
+                rep.curveType = isClosedCurve ? "ClosedCurve" : "Curve";
                 // Waypoints are the placed, accepted control points of each side, in file order
                 std::vector<size_t> wpA, wpB;
                 wpA.reserve(snappedA.size());
@@ -1058,11 +1076,15 @@ namespace minimalmatching
                     lm.pt_A = traceVertexCurveOnMesh(meshA, geomA, wpA, isClosedCurve);
                     lm.pt_B = traceVertexCurveOnMesh(meshB, geomB, wpB, isClosedCurve);
                     lm.weight = weight;
+                    if (opts.requireAtlasIdentity && (lm.pt_A.size() < 2 || lm.pt_B.size() < 2))
+                        throw std::runtime_error("Atlas curve collapsed after snapping");
                     if (!lm.pt_A.empty() && !lm.pt_B.empty()) lms.push_back(std::move(lm));
                     rep.pairing = "curve";
                     rep.nLoaded = lms.size();
                     return lms;
                 }
+                if (opts.requireAtlasIdentity)
+                    throw std::runtime_error("Atlas curves require at least two placed control points per side");
                 rep.warnings.push_back("a curve markup has fewer than 2 usable control points on one side; "
                                        "the control points are paired as point fiducials instead");
             }
@@ -1121,6 +1143,8 @@ namespace minimalmatching
                                       onlyInA.empty() && onlyInB.empty();
 
             std::vector<std::pair<size_t, size_t>> pairs; // (control point of A, control point of B)
+            if (opts.requireAtlasIdentity && !labelsUsable)
+                throw std::runtime_error("Atlas fiducials require matching, unique, nonempty labels in both files");
             if (labelsUsable)
             {
                 rep.pairing = "label";
@@ -1178,7 +1202,14 @@ namespace minimalmatching
                 const size_t vA = snappedA[pr.first];
                 const size_t vB = snappedB[pr.second];
                 if (vA == kNoVertex || vB == kNoVertex) continue; // unplaced or rejected on either side
+                if (labelsUsable) rep.pairedLabels.push_back(setA.controlPoints[pr.first].label);
                 lms.push_back(Landmark{{SurfacePoint(meshA.vertex(vA))}, {SurfacePoint(meshB.vertex(vB))}, weight});
+                if (opts.requireAtlasIdentity)
+                {
+                    lms.back().atlasLabel = setA.controlPoints[pr.first].label;
+                    lms.back().snapDistanceA = distancesA[pr.first];
+                    lms.back().snapDistanceB = distancesB[pr.second];
+                }
             }
             rep.nLoaded = lms.size();
             return lms;
@@ -1283,6 +1314,8 @@ namespace minimalmatching
                 continue;
             }
             if (!okA || !okB) continue; // not strict: the landmark is dropped (already reported)
+            if (opts.requireAtlasIdentity && (pA.size() == 1) != (pB.size() == 1))
+                throw std::runtime_error("Atlas pinned point and ordered curve cannot be paired");
             lms.push_back(Landmark{std::move(pA), std::move(pB), weight});
         }
         rep.nLoaded = lms.size();

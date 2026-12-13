@@ -2,6 +2,7 @@
 
 #include "geometrycentral/numerical/linear_solvers.h"
 
+#include <Eigen/Cholesky>
 #include <Eigen/LU>
 #include <algorithm>
 #include <cmath>
@@ -1687,6 +1688,173 @@ namespace minimalmatching
         for (int i = 0; i < 16; ++i)
         {
             out[static_cast<size_t>(i)] = kHexDigits[(h >> (60 - 4 * i)) & 0xFULL];
+        }
+        return out;
+    }
+
+    Eigen::MatrixXd CohomologyBasis::harmonicGramMatrix() const
+    {
+        const int twoG = 2 * genus;
+        if (twoG == 0 || harmonicForms.rows() == 0 || star1Weights.size() != harmonicForms.rows())
+        {
+            return Eigen::MatrixXd::Zero(twoG, twoG);
+        }
+        Eigen::MatrixXd G = harmonicForms.transpose() * star1Weights.asDiagonal() * harmonicForms;
+        return 0.5 * (G + G.transpose());
+    }
+
+    Eigen::MatrixXi CohomologyBasis::elementaryDehnTwist(const Eigen::MatrixXi& J, int generatorIdx, int power)
+    {
+        const int twoG = static_cast<int>(J.rows());
+        if (twoG <= 0 || J.cols() != twoG || generatorIdx < 0 || generatorIdx >= twoG)
+        {
+            throw std::runtime_error("elementaryDehnTwist: invalid intersection matrix or generator index");
+        }
+        Eigen::MatrixXi T = Eigen::MatrixXi::Identity(twoG, twoG);
+        // T = I + power * e_k * (J * e_k)^T; since J^T = -J and (J)_{kk} = 0, T^T J T == J identically.
+        const Eigen::VectorXi jCol = J.col(generatorIdx);
+        for (int c = 0; c < twoG; ++c)
+        {
+            T(generatorIdx, c) += power * jCol(c);
+        }
+        return T;
+    }
+
+    namespace
+    {
+        double hodgeDistortionWithSolvers(const Eigen::MatrixXd& G_A,
+                                          const Eigen::LLT<Eigen::MatrixXd>& lltA,
+                                          const Eigen::MatrixXd& G_B,
+                                          const Eigen::LLT<Eigen::MatrixXd>& lltB,
+                                          const Eigen::MatrixXi& cupA,
+                                          const Eigen::MatrixXi& J_B,
+                                          const Eigen::MatrixXi& Phi)
+        {
+            const int twoG = static_cast<int>(Phi.rows());
+            if (twoG <= 0) return std::numeric_limits<double>::infinity();
+            const Eigen::MatrixXd PhiD = Phi.cast<double>();
+            const Eigen::MatrixXd pushedGA = PhiD * G_A * PhiD.transpose();
+            const double trFwd = lltB.solve(pushedGA).trace();
+
+            // Exact integer inverse for symplectic Phi: Phi^{-1} = -cupA * Phi^T * J_B
+            const Eigen::MatrixXd PhiInvD =
+                ((-cupA.cast<int64_t>()) * Phi.cast<int64_t>().transpose() * J_B.cast<int64_t>()).cast<double>();
+            const Eigen::MatrixXd pulledGB = PhiInvD * G_B * PhiInvD.transpose();
+            const double trBwd = lltA.solve(pulledGB).trace();
+
+            const double dist = (trFwd + trBwd) / static_cast<double>(2 * twoG);
+            return std::isfinite(dist) ? dist : std::numeric_limits<double>::infinity();
+        }
+    } // namespace
+
+    double CohomologyBasis::computeHodgeDistortion(const CohomologyBasis& cohomA,
+                                                   const CohomologyBasis& cohomB,
+                                                   const Eigen::MatrixXi& Phi)
+    {
+        if (cohomA.genus != cohomB.genus || cohomA.genus < 1)
+        {
+            return std::numeric_limits<double>::infinity();
+        }
+        if (!isSymplectic(Phi, cohomA.J, cohomB.J))
+        {
+            return std::numeric_limits<double>::infinity();
+        }
+        const Eigen::MatrixXd G_A = cohomA.harmonicGramMatrix();
+        const Eigen::MatrixXd G_B = cohomB.harmonicGramMatrix();
+        Eigen::LLT<Eigen::MatrixXd> lltA(G_A);
+        Eigen::LLT<Eigen::MatrixXd> lltB(G_B);
+        if (lltA.info() != Eigen::Success || lltB.info() != Eigen::Success)
+        {
+            return std::numeric_limits<double>::infinity();
+        }
+        return hodgeDistortionWithSolvers(G_A, lltA, G_B, lltB, cohomA.cupMatrix, cohomB.J, Phi);
+    }
+
+    PhiNearbyScreenResult CohomologyBasis::screenNearbySymplecticCandidates(
+        const CohomologyBasis& cohomA,
+        const CohomologyBasis& cohomB,
+        const Eigen::MatrixXi& activePhi,
+        const std::vector<Eigen::MatrixXi>& extraCandidates,
+        int maxTopCandidates)
+    {
+        PhiNearbyScreenResult out;
+        if (cohomA.genus != cohomB.genus || cohomA.genus < 1) return out;
+        if (!isSymplectic(activePhi, cohomA.J, cohomB.J)) return out;
+
+        const Eigen::MatrixXd G_A = cohomA.harmonicGramMatrix();
+        const Eigen::MatrixXd G_B = cohomB.harmonicGramMatrix();
+        Eigen::LLT<Eigen::MatrixXd> lltA(G_A);
+        Eigen::LLT<Eigen::MatrixXd> lltB(G_B);
+        if (lltA.info() != Eigen::Success || lltB.info() != Eigen::Success) return out;
+
+        const double activeDist = hodgeDistortionWithSolvers(
+            G_A, lltA, G_B, lltB, cohomA.cupMatrix, cohomB.J, activePhi);
+        if (!std::isfinite(activeDist)) return out;
+
+        out.checked = true;
+        out.activeHodgeDistortion = activeDist;
+
+        const int twoG = 2 * cohomA.genus;
+        std::vector<PhiCandidateScore> scored;
+        scored.reserve(static_cast<size_t>(4 * twoG) + extraCandidates.size());
+
+        auto tryAdd = [&](const Eigen::MatrixXi& cand, const std::string& label) {
+            if (cand.rows() != twoG || cand.cols() != twoG) return;
+            if (cand == activePhi) return;
+            for (const auto& existing : scored)
+            {
+                if (existing.Phi == cand) return;
+            }
+            if (!isSymplectic(cand, cohomA.J, cohomB.J)) return;
+            const double d = hodgeDistortionWithSolvers(
+                G_A, lltA, G_B, lltB, cohomA.cupMatrix, cohomB.J, cand);
+            if (!std::isfinite(d)) return;
+            scored.push_back(PhiCandidateScore{cand, d, label});
+        };
+
+        // 1. All elementary Dehn twists around basis curves of A: Phi * T_{A,k}^{+/-1}
+        for (int k = 0; k < twoG; ++k)
+        {
+            const Eigen::MatrixXi Tp = elementaryDehnTwist(cohomA.J, k, +1);
+            const Eigen::MatrixXi Tm = elementaryDehnTwist(cohomA.J, k, -1);
+            tryAdd((activePhi.cast<int64_t>() * Tp.cast<int64_t>()).cast<int>(),
+                   "twistA[" + std::to_string(k) + "]+1");
+            tryAdd((activePhi.cast<int64_t>() * Tm.cast<int64_t>()).cast<int>(),
+                   "twistA[" + std::to_string(k) + "]-1");
+        }
+
+        // 2. All elementary Dehn twists around basis curves of B: T_{B,k}^{+/-1} * Phi
+        for (int k = 0; k < twoG; ++k)
+        {
+            const Eigen::MatrixXi Tp = elementaryDehnTwist(cohomB.J, k, +1);
+            const Eigen::MatrixXi Tm = elementaryDehnTwist(cohomB.J, k, -1);
+            tryAdd((Tp.cast<int64_t>() * activePhi.cast<int64_t>()).cast<int>(),
+                   "twistB[" + std::to_string(k) + "]+1");
+            tryAdd((Tm.cast<int64_t>() * activePhi.cast<int64_t>()).cast<int>(),
+                   "twistB[" + std::to_string(k) + "]-1");
+        }
+
+        // 3. Any caller-supplied extra candidates (e.g. from alternate initializers)
+        for (size_t i = 0; i < extraCandidates.size(); ++i)
+        {
+            tryAdd(extraCandidates[i], "extra[" + std::to_string(i) + "]");
+        }
+
+        std::sort(scored.begin(), scored.end(), [](const PhiCandidateScore& a, const PhiCandidateScore& b) {
+            if (a.hodgeDistortion != b.hodgeDistortion) return a.hodgeDistortion < b.hodgeDistortion;
+            return a.source < b.source;
+        });
+
+        out.candidatesEvaluated = static_cast<int>(scored.size());
+        if (!scored.empty())
+        {
+            out.bestNearbyHodgeDistortion = scored.front().hodgeDistortion;
+            out.bestNearbyPhi = scored.front().Phi;
+            out.bestNearbySource = scored.front().source;
+            const size_t keep = (maxTopCandidates > 0)
+                ? std::min<size_t>(scored.size(), static_cast<size_t>(maxTopCandidates))
+                : scored.size();
+            out.topCandidates.assign(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(keep));
         }
         return out;
     }

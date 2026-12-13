@@ -13,6 +13,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <unordered_map>
 #include <sstream>
 #include <stdexcept>
 #include <sys/resource.h>
@@ -622,6 +623,7 @@ namespace minimalmatching
             coarseSolver.options.poincareBaseCurvature = opts.baseCurvature;
             coarseSolver.options.optimizeFlatHolonomy = opts.optimizeFlatHolonomy;
             coarseSolver.options.initializeFlatHolonomyFromMap = opts.initializeFlatHolonomyFromMap;
+            coarseSolver.options.supplementAutoAnchors = opts.supplementAutoAnchors;
             coarseSolver.options.numThreads = opts.numThreads;
 
             // Transfer fine landmarks onto coarse intrinsic meshes by nearest coarse vertex position
@@ -641,6 +643,16 @@ namespace minimalmatching
                     return bestIdx;
                 };
 
+                // Coarsening may merge distinct fine sites. Report the lost information
+                // without declaring a fine-mesh collision or changing the optimizer.
+                std::unordered_map<size_t, std::string> coarseSitesA, coarseSitesB;
+                auto noteCoarseSite = [&](auto& seen, const char* side, size_t v, const std::string& label) {
+                    auto [first, distinct] = seen.emplace(v, label);
+                    if (!distinct)
+                        result.stats.coarseFiducialWarnings.push_back(
+                            std::string("coarse mesh ") + side + ": fiducials '" + first->second + "' and '" +
+                            label + "' share vertex " + std::to_string(v) + ". Check the coarse resolution");
+                };
                 std::vector<Landmark> coarseLms;
                 coarseLms.reserve(landmarks.size());
                 for (const Landmark& lm : landmarks)
@@ -677,6 +689,11 @@ namespace minimalmatching
                     }
                     if (!clm.pt_A.empty() && !clm.pt_B.empty())
                     {
+                        if (!lm.atlasLabel.empty())
+                        {
+                            noteCoarseSite(coarseSitesA, "A", clm.pt_A.front().vertex.getIndex(), lm.atlasLabel);
+                            noteCoarseSite(coarseSitesB, "B", clm.pt_B.front().vertex.getIndex(), lm.atlasLabel);
+                        }
                         coarseLms.push_back(std::move(clm));
                     }
                 }
@@ -707,7 +724,7 @@ namespace minimalmatching
                 coarseSolver.options.verbose = opts.verbose;
                 result.stats.chosenInitMode = coarseSolver.autoInitialization(
                     decA.geom->vertexPositions, decB.geom->vertexPositions, specOpts, true, &coarsePhiRes,
-                    landmarks.empty() ? &coarseAutoAnchors : nullptr);
+                    (landmarks.empty() || opts.supplementAutoAnchors) ? &coarseAutoAnchors : nullptr);
                 coarseSolver.options.verbose = false;
                 result.stats.coarsePhiSymplectic = coarsePhiRes.symplecticAtoB;
                 result.stats.coarsePhiReverseConsistent = coarsePhiRes.reverseConsistent;
@@ -785,6 +802,8 @@ namespace minimalmatching
             for (double e : coarseSolver.recommendedEpsilonSchedule())
             {
                 coarseSolver.optimize(e);
+                result.stats.optimizerStages.push_back(
+                    {"coarse", e, coarseSolver.lastLbfgsRet, coarseSolver.lastLbfgsIters});
             }
 
             ExtractionStats cExtStats;
@@ -989,6 +1008,7 @@ namespace minimalmatching
             result.stats.finePhiSource = "explicit";
             result.stats.finePhiSymplectic = true;
             result.stats.finePhiReverseConsistent = true;
+            result.stats.finePhiRawReverseConsistent = true;
             result.stats.finePhiUnanimousCols = 2 * g;
             result.stats.finePhiRepairedCols = 0;
         }
@@ -1065,6 +1085,9 @@ namespace minimalmatching
                         // The composition adds no evidence about A <-> B: it inherits whatever the coarse
                         // initializer could not confirm, plus any repair made in the two transfers.
                         const InitDiagnostics& cd = result.stats.coarseInitDiagnostics;
+                        const bool coarseRawRevOk = !cd.available || !cd.phiRawReverseChecked || cd.phiRawReverseConsistent;
+                        result.stats.finePhiRawReverseConsistent =
+                            coarseRawRevOk && psiARes.rawReverseConsistent && psiBRes.rawReverseConsistent;
                         const bool coarseUnconfirmed = cd.available && cd.phiRepaired;
                         const bool psiAUnconfirmed = psiARes.repairedColsAtoB > 0 && !psiARes.rawReverseConsistent;
                         const bool psiBUnconfirmed = psiBRes.repairedColsBtoA > 0 && !psiBRes.rawReverseConsistent;
@@ -1084,13 +1107,14 @@ namespace minimalmatching
                     intrVMapAtoB, intrVMapBtoA);
                 result.stats.finePhiSymplectic = finePhiRes.symplecticAtoB;
                 result.stats.finePhiReverseConsistent = finePhiRes.reverseConsistent;
-                result.stats.finePhiRawReverseConsistent = finePhiRes.rawReverseConsistent;
                 result.stats.finePhiUnanimousCols = finePhiRes.unanimousColsAtoB;
                 result.stats.finePhiRepairedCols = finePhiRes.repairedColsAtoB;
                 {
                     // The upsampled coarse solution lies in the class the coarse initializer chose, so its
                     // caveat carries over; a repair at this level adds to it.
                     const InitDiagnostics& cd = result.stats.coarseInitDiagnostics;
+                    const bool coarseRawRevOk = !cd.available || !cd.phiRawReverseChecked || cd.phiRawReverseConsistent;
+                    result.stats.finePhiRawReverseConsistent = coarseRawRevOk && finePhiRes.rawReverseConsistent;
                     const bool coarseUnconfirmed = cd.available && cd.phiRepaired;
                     const bool fineUnconfirmed = (finePhiRes.repairedColsAtoB > 0 || finePhiRes.repairedColsBtoA > 0) &&
                                                  !finePhiRes.rawReverseConsistent;
@@ -1107,6 +1131,9 @@ namespace minimalmatching
                 finePhi = finePhiRes.PhiAtoB;
             }
         }
+
+        result.stats.phiNearbyScreen =
+            CohomologyBasis::screenNearbySymplecticCandidates(cohomA, cohomB, finePhi);
 
         // Release all coarse-level structures before allocating fine coexact/band memory
         // (upAtoB is released right after lifting smooth auto-anchors below)
@@ -1154,7 +1181,7 @@ namespace minimalmatching
                 fineIntrLandmarks.push_back(std::move(flm));
             }
         }
-        if (fineIntrLandmarks.empty() && !liftedAutoAnchors.empty())
+        if ((fineIntrLandmarks.empty() || opts.supplementAutoAnchors) && !liftedAutoAnchors.empty())
         {
             for (const auto& [fA, fB, w] : liftedAutoAnchors)
             {
@@ -1217,6 +1244,8 @@ namespace minimalmatching
             for (double e : sched)
             {
                 banded.optimize(e);
+                result.stats.optimizerStages.push_back(
+                    {"fine", e, banded.stats().lbfgsRet, banded.stats().lbfgsIters});
             }
             const auto tS1 = std::chrono::high_resolution_clock::now();
             result.stats.fineSolveMs += std::chrono::duration<double, std::milli>(tS1 - tS0).count();
@@ -1312,6 +1341,8 @@ namespace minimalmatching
                     intrMeshA, intrA, cohomA, intrMeshB, intrB, cohomB,
                     finalVMapA, finalVMapB);
                 result.inducedFinePhi = checkRes.PhiAtoB;
+                result.stats.postOptPhiRawReverseChecked = true;
+                result.stats.postOptPhiRawReverseConsistent = checkRes.rawReverseConsistent;
             }
             else
             {
@@ -1528,6 +1559,7 @@ namespace minimalmatching
             result.stats.finePhiSource = "transferred";
             result.stats.finePhiSymplectic = true;
             result.stats.finePhiReverseConsistent = true;
+            result.stats.finePhiRawReverseConsistent = true;
             result.stats.finePhiUnanimousCols = 2 * g;
             result.stats.finePhiRepairedCols = 0;
         }
@@ -1561,6 +1593,7 @@ namespace minimalmatching
                 result.stats.finePhiUnconfirmed = true;
                 result.stats.finePhiSymplectic = true;
                 result.stats.finePhiReverseConsistent = true;
+                result.stats.finePhiRawReverseConsistent = false;
                 result.stats.finePhiUnanimousCols = 2 * g;
                 result.stats.finePhiRepairedCols = 0;
             }
@@ -1570,6 +1603,9 @@ namespace minimalmatching
                     "runWarmStartedBandedRefinement: failed to infer symplectic fine Phi from warm-start map");
             }
         }
+
+        result.stats.phiNearbyScreen =
+            CohomologyBasis::screenNearbySymplecticCandidates(cohomA, cohomB, finePhi);
 
         PinnedCoexactSolver coexactA(intrMeshA, intrA);
         PinnedCoexactSolver coexactB(intrMeshB, intrB);
@@ -1657,7 +1693,12 @@ namespace minimalmatching
             }
 
             const auto tS0 = std::chrono::high_resolution_clock::now();
-            for (double e : sched) banded.optimize(e);
+            for (double e : sched)
+            {
+                banded.optimize(e);
+                result.stats.optimizerStages.push_back(
+                    {"fine", e, banded.stats().lbfgsRet, banded.stats().lbfgsIters});
+            }
             const auto tS1 = std::chrono::high_resolution_clock::now();
             result.stats.fineSolveMs += std::chrono::duration<double, std::milli>(tS1 - tS0).count();
 
@@ -1760,6 +1801,8 @@ namespace minimalmatching
                     intrMeshA, intrA, cohomA, intrMeshB, intrB, cohomB,
                     finalVMapA, finalVMapB);
                 result.inducedFinePhi = checkRes.PhiAtoB;
+                result.stats.postOptPhiRawReverseChecked = true;
+                result.stats.postOptPhiRawReverseConsistent = checkRes.rawReverseConsistent;
             }
             else
             {

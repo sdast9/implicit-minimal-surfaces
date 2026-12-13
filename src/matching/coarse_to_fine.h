@@ -29,6 +29,7 @@ namespace minimalmatching
         BaseCurvatureMode baseCurvature = BaseCurvatureMode::ARAKELOV;
         bool optimizeFlatHolonomy = true;
         bool initializeFlatHolonomyFromMap = true;
+        bool supplementAutoAnchors = false; // opt-in: supplement sparse user landmarks with distant soft auto-anchors
         double doubleWellCoeff = 20.0;
         int coarseMaxIterations = 350;
         int fineMaxIterations = 300;
@@ -46,8 +47,33 @@ namespace minimalmatching
         bool useCustomSpectralOpts = false;
     };
 
+    // One record per optimize() call, including recentering and warm-start passes.
+    // Retain failures even when the next epsilon returns success.
+    struct OptimizerStage
+    {
+        std::string stage;
+        double epsilon;
+        int ret, iterations;
+
+        bool completed() const { return ret == 0 || ret == 1; }
+        const char* reason() const
+        {
+            switch (ret)
+            {
+            case 0: return "converged";
+            case 1: return "relative_decrease";
+            case 2: return "canceled";
+            case -1008: return "iteration_limit";
+            case -1009: return "line_search_limit";
+            default: return "optimizer_error";
+            }
+        }
+    };
+
     struct CoarseToFineStats
     {
+        std::vector<OptimizerStage> optimizerStages;
+        std::vector<std::string> coarseFiducialWarnings;
         int genus = 0;
         size_t fineVA = 0;
         size_t fineVB = 0;
@@ -76,6 +102,8 @@ namespace minimalmatching
         // symplecticity, so finePhiReverseConsistent and finePhiUnanimousCols are not evidence in that case).
         std::string finePhiSource = "inferred";
         bool finePhiRawReverseConsistent = false; // independent evidence, before any repair
+        bool postOptPhiRawReverseChecked = false;
+        bool postOptPhiRawReverseConsistent = true;
         // True when the fine homology map rests on evidence that was patched rather than observed: columns
         // repaired from the reverse direction while the two raw directions disagreed (in the coarse
         // initializer, in the transfer through the decimation, or at the fine level), or a previous matrix
@@ -83,6 +111,7 @@ namespace minimalmatching
         bool finePhiUnconfirmed = false;
         int finePhiUnconfirmedCols = 0;
         InitMode chosenInitMode = InitMode::AUTO;
+        PhiNearbyScreenResult phiNearbyScreen;
 
         double coarseDecimateMs = 0.0;
         double coarseSolveMs = 0.0;

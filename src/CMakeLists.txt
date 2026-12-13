@@ -81,7 +81,18 @@ endif()
 target_link_libraries(blopex PUBLIC ${LAPACK_LIBRARIES})
 
 # Add all includes and link libraries from dependencies
-target_link_libraries(implicit-minimal-matching geometry-central blopex::blopex Threads::Threads)
+# The JSON header bundled with Polyscope uses std::allocator::construct (removed
+# in C++20). Keep just this reader in a C++17 translation unit.
+add_library(ims-atlas-report OBJECT atlas/atlas_report.cpp)
+set_target_properties(ims-atlas-report PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED TRUE POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(ims-atlas-report PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(implicit-minimal-matching PUBLIC geometry-central blopex::blopex Threads::Threads PRIVATE ims-atlas-report)
+
+# Stream the fitted model digest with the system SHA-256 implementation.
+if(NOT APPLE)
+    find_package(OpenSSL 1.1 REQUIRED COMPONENTS Crypto)
+    target_link_libraries(implicit-minimal-matching PRIVATE OpenSSL::Crypto)
+endif()
 
 # Set compiler properties for the library
 target_compile_features(implicit-minimal-matching PUBLIC cxx_std_20)

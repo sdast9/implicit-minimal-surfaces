@@ -37,6 +37,12 @@ namespace minimalmatching
         double totalSum = 0.0;
     };
 
+    // Validates that total face curvature is finite and within `tol` of 2*pi (Gauss-Bonnet / degree-1 check).
+    // Throws std::runtime_error if violated rather than silently spreading large curvature errors across faces.
+    void validateTotalCurvature2Pi(const geometrycentral::Vector<double>& F,
+                                   const char* label,
+                                   double tol = 1e-4);
+
     // Exact non-separable Poincare complex line bundle L_Phi -> A x B for closed genus g >= 1 surfaces.
     // Carries first Chern class:
     //   c_1(L_Phi) = pi_A^* omega_A + pi_B^* omega_B + sum_{j,k} M_{jk} (pi_A^*[n_j] \smile pi_B^*[n'_k]),

@@ -13,7 +13,7 @@ import tempfile
 import numpy as np
 
 REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-HDA_SRC = os.path.normpath(os.path.join(REPO_ROOT, "..", "houdini_hda", "src"))
+HDA_SRC = os.path.join(REPO_ROOT, "houdini_hda", "src")
 if HDA_SRC not in sys.path:
     sys.path.insert(0, HDA_SRC)
 
@@ -124,9 +124,22 @@ def _write_synthetic_atlas(atlas_dir, names, X_all, faces, transforms=None):
             "rotation": np.eye(3).reshape(-1).tolist(),
             "translation": [0.0, 0.0, 0.0],
         }
-        subj_recs.append({"name": sname, "procrustesTransform": tf})
+        # Synthetic shapes are generated directly in correspondence.
+        subj_recs.append({
+            "name": sname, "procrustesTransform": tf, "outerIter": 1,
+            "initialization": "synthetic", "slicesTotal": V, "slicesUnique": V,
+            "missing": 0, "invertedFaces": 0, "totalFaces": len(faces),
+            "reverseSlices": V, "reverseUnique": V, "reverseMissing": 0,
+            "reverseInversions": 0, "reverseFaces": len(faces),
+            "cappedMissingA": 0, "cappedMissingB": 0, "phiExact": True,
+            "optimizerStages": [{"stage": "dense", "epsilon": 1.0, "ret": 0,
+                                 "reason": "converged", "iterations": 1}],
+            "qa": {"status": "PASS", "failures": [], "warnings": []},
+        })
     with open(os.path.join(atlas_dir, "atlas_report.json"), "w", encoding="utf-8") as f:
-        json.dump({"subjects": subj_recs}, f, indent=2)
+        json.dump({"subjects": subj_recs, "initializationHistory": subj_recs,
+                   "registrationGate": 2, "completedOuterIterations": 1, "diagnosticOnly": False,
+                   "templateVertices": V, "initialTemplateIndex": -1, "genus": 0, "nSubjects": N}, f, indent=2)
 
 
 def test_curvature_and_thickness():
@@ -289,9 +302,19 @@ def test_mancova_longitudinal_scalars_classifier_and_triad(tmp_dir):
     ssm = bundle["ssm"]
     new_patient = V_base + (3.5 * cap_z)[:, None] * unit_n
     pc_new = ssm["modes"].reshape(ssm["nModes"], -1) @ (new_patient - ssm["meanShape"]).reshape(-1)
-    scored = core.score_projected_subject(pc_new, clf)
+    scored = core.score_projected_subject(pc_new, clf, model_identity=ssm["modelIdentity"])
     assert scored["predicted_class"] == "Patient", scored
     assert scored["posterior"]["Patient"] > 0.7, scored
+    # Same vector length, different fitted basis. Never infer identity from rank.
+    wrong_model = dict(ssm["modelIdentity"], sha256="0" * 64)
+    for vector, identity in [(pc_new, wrong_model), (pc_new, None),
+                             (pc_new[:-1], ssm["modelIdentity"]),
+                             (np.full_like(pc_new, np.nan), ssm["modelIdentity"])]:
+        try:
+            core.score_projected_subject(vector, clf, model_identity=identity)
+        except ValueError:
+            continue
+        raise AssertionError("Classifier accepted invalid scores or fitted model")
 
     # (c) 3-Metric SSM Validation Triad (with LOSO subject_ids)
     sids = [r["subject_id"] for r in rows]

@@ -100,6 +100,7 @@ int POINCARE_BASE_CURVATURE_MODE = static_cast<int>(BaseCurvatureMode::ARAKELOV)
 int INIT_MODE = static_cast<int>(InitMode::AUTO);
 bool INIT_MODE_EXPLICIT = false;
 bool OPTIMIZE_FLAT_HOLONOMY = true;
+bool SUPPLEMENT_AUTO_ANCHORS = false;
 bool INIT_FLAT_HOLONOMY_FROM_MAP = true;
 std::vector<double> EPS_SCHEDULE;
 bool EPS_OVERRIDDEN = false;
@@ -455,6 +456,7 @@ void solve()
         minimalMatcher->options.poincareBaseCurvature =
             static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
         minimalMatcher->options.optimizeFlatHolonomy = OPTIMIZE_FLAT_HOLONOMY;
+        minimalMatcher->options.supplementAutoAnchors = SUPPLEMENT_AUTO_ANCHORS;
         minimalMatcher->options.initializeFlatHolonomyFromMap = INIT_FLAT_HOLONOMY_FROM_MAP;
         if (!EPS_SCHEDULE.empty())
         {
@@ -495,6 +497,7 @@ void refreshSolver()
         const bool curvChanged = (minimalMatcher->options.poincareBaseCurvature != desiredMode);
         minimalMatcher->options.poincareBaseCurvature = desiredMode;
         minimalMatcher->options.optimizeFlatHolonomy = OPTIMIZE_FLAT_HOLONOMY;
+        minimalMatcher->options.supplementAutoAnchors = SUPPLEMENT_AUTO_ANCHORS;
         minimalMatcher->options.initializeFlatHolonomyFromMap = INIT_FLAT_HOLONOMY_FROM_MAP;
         minimalMatcher->options.laplacianType = DiscretizationType::DEC;
         minimalMatcher->options.massMatrixType = DiscretizationType::DEC;
@@ -1494,6 +1497,7 @@ void runCoarseToFinePipeline()
     c2fOpts.baseCurvature = static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
     c2fOpts.optimizeFlatHolonomy = OPTIMIZE_FLAT_HOLONOMY;
     c2fOpts.initializeFlatHolonomyFromMap = INIT_FLAT_HOLONOMY_FROM_MAP;
+    c2fOpts.supplementAutoAnchors = SUPPLEMENT_AUTO_ANCHORS;
     c2fOpts.doubleWellCoeff = (DOUBLE_WELL_COEF > 1.0f) ? static_cast<double>(DOUBLE_WELL_COEF) : 20.0;
     if (CLI_MAX_ITERS > 0)
     {
@@ -1600,6 +1604,9 @@ struct MatcherMetricsSummary
     Eigen::MatrixXi inducedPhi;
     bool phiExact = false;
     bool phiSymplectic = false;
+    bool postOptPhiRawReverseChecked = false;
+    bool postOptPhiRawReverseConsistent = true;
+    PhiNearbyScreenResult phiNearbyScreen;
 };
 
 double computeDirectionalSymDirAndInversions(ManifoldSurfaceMesh& meshSrc,
@@ -1755,12 +1762,17 @@ MatcherMetricsSummary computeCorrespondenceMetrics()
         m.phiSymplectic = LAST_C2F_RESULT.stats.finePhiSymplectic;
         m.inducedPhi = LAST_C2F_RESULT.inducedFinePhi;
         m.phiExact = LAST_C2F_RESULT.finePhiExact;
+        m.postOptPhiRawReverseChecked = LAST_C2F_RESULT.stats.postOptPhiRawReverseChecked;
+        m.postOptPhiRawReverseConsistent = LAST_C2F_RESULT.stats.postOptPhiRawReverseConsistent;
+        m.phiNearbyScreen = LAST_C2F_RESULT.stats.phiNearbyScreen;
     }
     else if (minimalMatcher && minimalMatcher->genus() >= 1 && minimalMatcher->poincare().isBuilt())
     {
         const Eigen::MatrixXi& activePhi = minimalMatcher->poincare().homologyMap();
         m.phiSymplectic = CohomologyBasis::isSymplectic(
             activePhi, minimalMatcher->cohomologyA().J, minimalMatcher->cohomologyB().J);
+        m.phiNearbyScreen = CohomologyBasis::screenNearbySymplecticCandidates(
+            minimalMatcher->cohomologyA(), minimalMatcher->cohomologyB(), activePhi);
 
         if (LAST_EXTRACTION_STATS.missingA == 0)
         {
@@ -1802,6 +1814,8 @@ MatcherMetricsSummary computeCorrespondenceMetrics()
                     intrMeshB, *intrinsic_geometry_B, minimalMatcher->cohomologyB(),
                     vMapAtoB, vMapBtoA);
                 m.inducedPhi = phiRes.PhiAtoB;
+                m.postOptPhiRawReverseChecked = true;
+                m.postOptPhiRawReverseConsistent = phiRes.rawReverseConsistent;
             }
             else
             {
@@ -1831,6 +1845,8 @@ RegistrationQAVerdict evaluatePairwiseQA(const MatcherMetricsSummary& m)
     in.missingB = LAST_EXTRACTION_STATS.missingB;
     in.negativeOnlyA = LAST_EXTRACTION_STATS.negativeOnlyA;
     in.negativeOnlyB = LAST_EXTRACTION_STATS.negativeOnlyB;
+    in.nonIntegralWindingA = LAST_EXTRACTION_STATS.nonIntegralWindingA;
+    in.nonIntegralWindingB = LAST_EXTRACTION_STATS.nonIntegralWindingB;
     in.facesA = mesh_A ? mesh_A->nFaces() : 0;
     in.invertedA = m.invertedFacesA;
     in.facesB = mesh_B ? mesh_B->nFaces() : 0;
@@ -1841,6 +1857,15 @@ RegistrationQAVerdict evaluatePairwiseQA(const MatcherMetricsSummary& m)
         // The induced homology map can only be computed when every vertex is mapped.
         in.phiChecked = usedC2F ? (LAST_C2F_RESULT.inducedFinePhi.size() > 0) : (m.inducedPhi.size() > 0);
         in.phiExact = m.phiExact;
+        in.phiPostOptRawReverseChecked = m.postOptPhiRawReverseChecked;
+        in.phiPostOptRawReverseConsistent = m.postOptPhiRawReverseConsistent;
+        if (m.phiNearbyScreen.checked)
+        {
+            in.phiNearbyChecked = true;
+            in.phiHodgeDistortion = m.phiNearbyScreen.activeHodgeDistortion;
+            in.phiBestNearbyHodgeDistortion = m.phiNearbyScreen.bestNearbyHodgeDistortion;
+            in.phiBestNearbySource = m.phiNearbyScreen.bestNearbySource;
+        }
     }
     // What the initializer reported: a symmetric shape, or a homology map without independent confirmation.
     const InitDiagnostics* initDiag =
@@ -1850,17 +1875,26 @@ RegistrationQAVerdict evaluatePairwiseQA(const MatcherMetricsSummary& m)
         in.poseAmbiguous = initDiag->poseAmbiguous;
         in.phiRepaired = initDiag->phiRepaired;
         in.phiRepairedCols = initDiag->phiRepairedCols;
+        in.phiRawReverseChecked = initDiag->phiRawReverseChecked;
+        in.phiRawReverseConsistent = initDiag->phiRawReverseConsistent;
         in.reflectionFitsBetter = initDiag->reflectionFitsBetter;
     }
     if (usedC2F)
     {
         // The coarse-to-fine code knows where the fine homology map came from (inferred, composed, supplied).
-        in.phiRepaired = LAST_C2F_RESULT.stats.finePhiUnconfirmed;
-        in.phiRepairedCols = LAST_C2F_RESULT.stats.finePhiUnconfirmedCols;
-    }
-    if (usedC2F)
-    {
         const auto& cs = LAST_C2F_RESULT.stats;
+        in.phiRepaired = cs.finePhiUnconfirmed;
+        in.phiRepairedCols = cs.finePhiUnconfirmedCols;
+        if (in.genus >= 1 && cs.finePhiSource != "explicit")
+        {
+            in.phiRawReverseChecked = true;
+            in.phiRawReverseConsistent = cs.finePhiRawReverseConsistent;
+        }
+        else if (cs.finePhiSource == "explicit")
+        {
+            in.phiRawReverseChecked = false;
+            in.phiRawReverseConsistent = true;
+        }
         in.stokesChecked = true;
         in.stokesFailedA = (cs.fineVA > cs.collarDegOkA) ? (cs.fineVA - cs.collarDegOkA) : 0;
         in.stokesFailedB = (cs.fineVB > cs.collarDegOkB) ? (cs.fineVB - cs.collarDegOkB) : 0;
@@ -2543,6 +2577,8 @@ void drawPairwiseTab()
         pathInputWithBrowse("Mesh A Path##pl", PAIR_MESH_A_PATH_BUF, sizeof(PAIR_MESH_A_PATH_BUF), file_dialog::PickMode::File, "Choose mesh A");
         pathInputWithBrowse("Mesh B Path##pl", PAIR_MESH_B_PATH_BUF, sizeof(PAIR_MESH_B_PATH_BUF), file_dialog::PickMode::File, "Choose mesh B");
         ImGui::Checkbox("Keep Largest Component##pl", &KEEP_LARGEST_COMPONENT);
+        if (KEEP_LARGEST_COMPONENT)
+            ImGui::TextWrapped("Only the shell with the most faces is kept. Inspect discarded anatomy and verify matching openings before use.");
         if (ImGui::Button("Load Pair"))
         {
             loadPairwiseMeshesForGui(PAIR_MESH_A_PATH_BUF, PAIR_MESH_B_PATH_BUF);
@@ -2588,7 +2624,7 @@ void drawPairwiseTab()
     if (!PAIRWISE_TOPO_CHECK.compatible)
     {
         ImGui::Separator();
-        ImGui::TextWrapped("Fix the topology mismatch above (or re-launch with --keep-largest-component if detached islands exist) before solving.");
+        ImGui::TextWrapped("Review each segmentation for extra shells, tunnels and cuts. Each mesh needs one component and corresponding openings before solving.");
         return;
     }
 
@@ -2921,6 +2957,8 @@ void drawCohortAtlasTab()
     ImGui::Text("Cohort Directory or Manifest:");
     pathInputWithBrowse("##cohortDir", ATLAS_COHORT_PATH_BUF, sizeof(ATLAS_COHORT_PATH_BUF), file_dialog::PickMode::FileOrDirectory, "Choose cohort directory or manifest file");
     ImGui::Checkbox("Keep Largest Component (strip islands)", &ATLAS_KEEP_LARGEST);
+    if (ATLAS_KEEP_LARGEST)
+        ImGui::TextWrapped("Only the shell with the most faces is kept. Inspect discarded anatomy and verify matching openings before use.");
     if (ImGui::Button("Load Cohort & Run Pre-Flight"))
     {
         loadCohortForGui(ATLAS_COHORT_PATH_BUF);
@@ -3412,15 +3450,18 @@ static int runMain(int argc, char** argv)
     // Phase 3 Pairwise, Cohort Atlas / SSM, Morphing & Projection flags
     args::ValueFlag<std::string> landmarksAFlag(group, "path", "Source landmarks file (.pinned, .mrk.json, or .fcsv).", {"landmarks-a"});
     args::ValueFlag<std::string> landmarksBFlag(group, "path", "Target landmarks file (.pinned, .mrk.json, or .fcsv).", {"landmarks-b"});
-    args::Flag keepLargestFlag(group, "keep-largest-component", "Drop detached island components before matching/atlas.", {"keep-largest-component"});
-    args::Flag allowIncompleteFlag(group, "allow-incomplete", "Exit 0 even when the result fails the quality check (outputs are written either way; default exit code is 3).", {"allow-incomplete"});
+    args::Flag supplementAutoAnchorsFlag(group, "supplement-auto-anchors", "When sparse user landmarks are supplied, supplement distant un-anchored regions with soft automatic anchors.", {"supplement-auto-anchors"});
+    args::Flag keepLargestFlag(group, "keep-largest-component", "Keep only the component with the most faces. Check discarded anatomy and matching openings first.", {"keep-largest-component"});
+    args::Flag allowIncompleteFlag(group, "allow-incomplete", "Permit diagnostic outputs on completed QA failures (exit 0). Failed atlases and projections remain diagnostic only.", {"allow-incomplete"});
     args::ValueFlag<int> exportMorphFlag(group, "N", "Export N-frame pairwise morph sequence (.vtk) with POINT_DATA.", {"export-morph"});
     args::ValueFlag<std::string> morphModeFlag(group, "mode", "Morph interpolation mode: linear or arap (default: linear).", {"morph-mode"});
     args::ValueFlag<std::string> outputDirFlag(group, "dir", "Output directory for exports, atlas bundle, or projection.", {"output"});
     args::ValueFlag<std::string> atlasFlag(group, "dir_or_manifest", "Run Cohort Atlas & SSM/PCA on a directory or manifest.", {"atlas"});
     args::ValueFlag<int> atlasItersFlag(group, "M", "Outer Fréchet mean iterations for --atlas (default: 2).", {"atlas-iters"});
     args::Flag formSpaceFlag(group, "form-space", "Use Form Space (rigid-only GPA, preserving physical mm size).", {"form-space"});
-    args::ValueFlag<std::string> templateFlag(group, "path_or_idx", "Initial template path, name, or index for --atlas.", {"template"});
+    args::ValueFlag<std::string> templateFlag(group, "path_or_idx", "Initial or fixed template mesh path, name, or index for --atlas.", {"template"});
+    args::Flag fixedTemplateFlag(group, "fixed-template", "Keep the user-supplied --template fixed (single registration pass onto it without Fréchet mean template updates).", {"fixed-template"});
+    args::ValueFlag<std::string> templateLandmarksFlag(group, "path", "Landmark file (.mrk.json, .fcsv, or .pinned) for an external --template mesh.", {"template-landmarks"});
     args::ValueFlag<int> pcaModesFlag(group, "K", "Number of PCA modes to export as +/-2sd .vtk (default: 5).", {"pca-modes"});
     args::Flag noLooFlag(group, "no-loo", "Skip Leave-One-Out generalization QA during SSM build.", {"no-loo"});
     args::ValueFlag<int> atlasWorkersFlag(group, "W", "Concurrent subject registration workers for --atlas (0 = auto, 1 = sequential).", {"atlas-workers"});
@@ -3448,6 +3489,7 @@ static int runMain(int argc, char** argv)
     VERBOSE = verbose;
     KEEP_LARGEST_COMPONENT = keepLargestFlag;
     ATLAS_KEEP_LARGEST = keepLargestFlag;
+    SUPPLEMENT_AUTO_ANCHORS = supplementAutoAnchorsFlag;
 
     // Parse common optional CLI flags before dispatching by mode
     if (epsFlag)
@@ -3616,9 +3658,11 @@ static int runMain(int argc, char** argv)
         pOpts.keepLargestComponent = KEEP_LARGEST_COMPONENT;
         pOpts.initMode = static_cast<InitMode>(INIT_MODE);
         pOpts.baseCurvature = static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
+        pOpts.supplementAutoAnchors = SUPPLEMENT_AUTO_ANCHORS;
         pOpts.targetCoarseVertices = COARSE_TARGET_VERTS;
         pOpts.bandRings = BAND_RINGS;
         pOpts.numThreads = CLI_NUM_THREADS;
+        pOpts.allowIncomplete = ALLOW_INCOMPLETE;
         pOpts.verbose = VERBOSE;
         if (!EPS_SCHEDULE.empty()) pOpts.epsSchedule = EPS_SCHEDULE;
         else if (EPS_OVERRIDDEN) pOpts.epsSchedule = {static_cast<double>(EPSCOEF)};
@@ -3630,7 +3674,7 @@ static int runMain(int argc, char** argv)
         if (!proj.success)
         {
             std::cerr << "Projection failed: " << proj.errorMessage << std::endl;
-            return EXIT_FAILURE;
+            return proj.qaRejected ? kExitQaFailure : EXIT_FAILURE;
         }
         const RegistrationQAVerdict projQa = evaluateSubjectQA(proj.registrationQA);
         std::cout << "[Projection] Subject='" << proj.subjectName
@@ -3643,16 +3687,8 @@ static int runMain(int argc, char** argv)
                   << " -> " << outDir << std::endl;
         std::cout << formatRegistrationQA(projQa, "registration of '" + proj.subjectName + "' to the atlas template")
                   << std::endl;
-        if (!projQa.passed())
-        {
-            if (!ALLOW_INCOMPLETE)
-            {
-                std::cerr << "The projection was written, but its registration failed the quality check above (exit code "
-                          << kExitQaFailure << "). Pass --allow-incomplete to accept it." << std::endl;
-                return kExitQaFailure;
-            }
-            std::cerr << "[QA] Accepted because --allow-incomplete was given." << std::endl;
-        }
+        if (proj.diagnosticOnly)
+            std::cerr << "[QA] Diagnostic projection only (--allow-incomplete)." << std::endl;
         return EXIT_SUCCESS;
     }
 
@@ -3673,10 +3709,12 @@ static int runMain(int argc, char** argv)
         aOpts.keepLargestComponent = KEEP_LARGEST_COMPONENT;
         aOpts.initMode = static_cast<InitMode>(ATLAS_INIT_MODE);
         aOpts.baseCurvature = static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
+        aOpts.supplementAutoAnchors = SUPPLEMENT_AUTO_ANCHORS;
         aOpts.targetCoarseVertices = COARSE_TARGET_VERTS;
         aOpts.bandRings = BAND_RINGS;
         aOpts.exportPcaModes = ATLAS_PCA_EXPORT_MODES;
         aOpts.computeLOO = !noLooFlag;
+        aOpts.allowIncomplete = ALLOW_INCOMPLETE;
         aOpts.numThreads = CLI_NUM_THREADS;
         if (atlasWorkersFlag) aOpts.subjectWorkers = std::max(0, args::get(atlasWorkersFlag));
         if (earlyStopIter1Flag) aOpts.allowEarlyStopAfterIter1 = true;
@@ -3713,6 +3751,8 @@ static int runMain(int argc, char** argv)
             if (allDigits) aOpts.templateIndex = std::stoi(tSpec);
             else aOpts.templatePath = tSpec;
         }
+        aOpts.fixedTemplate = fixedTemplateFlag;
+        if (templateLandmarksFlag) aOpts.templateLandmarkPath = args::get(templateLandmarksFlag);
 
         if (HEADLESS)
         {
@@ -3723,7 +3763,7 @@ static int runMain(int argc, char** argv)
                 if (!atlas.success)
                 {
                     std::cerr << "[CohortAtlas] Failed:\n" << atlas.errorMessage << std::endl;
-                    return EXIT_FAILURE;
+                    return atlas.qaRejected ? kExitQaFailure : EXIT_FAILURE;
                 }
                 if (!exportCohortAtlasBundle(atlas, atlasOut, aOpts))
                 {
@@ -3768,17 +3808,8 @@ static int runMain(int argc, char** argv)
                     std::cout << "  WARN (" << kv.second.size() << " subject" << (kv.second.size() == 1 ? "" : "s")
                               << "): " << kv.first << std::endl;
                 }
-                if (nFail > 0)
-                {
-                    if (!ALLOW_INCOMPLETE)
-                    {
-                        std::cerr << "The atlas bundle was written, but " << nFail
-                                  << " registration(s) failed the quality check and are part of the model (exit code "
-                                  << kExitQaFailure << "). Pass --allow-incomplete to accept it." << std::endl;
-                        return kExitQaFailure;
-                    }
-                    std::cerr << "[QA] Accepted because --allow-incomplete was given." << std::endl;
-                }
+                if (atlas.diagnosticOnly)
+                    std::cerr << "[QA] FAIL. Diagnostic atlas only (--allow-incomplete)." << std::endl;
                 return EXIT_SUCCESS;
             }
             catch (const std::exception& e)
@@ -4351,6 +4382,12 @@ int main(int argc, char** argv)
     // never with std::terminate (SIGABRT).
     try
     {
+        // Query without initializing a GUI, reading inputs or creating output.
+        if (argc == 2 && std::string(argv[1]) == "--ims-capabilities")
+        {
+            std::cout << R"({"hdaProtocol":1,"registrationGate":2,"modelIdentity":"ims-ssm1-sha256-v1"})" << std::endl;
+            return 0;
+        }
         return runMain(argc, argv);
     }
     catch (const std::exception& e)

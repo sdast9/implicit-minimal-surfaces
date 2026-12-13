@@ -2,9 +2,11 @@
 #include "utilities/parallel_for.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -12,6 +14,28 @@ namespace minimalmatching
 {
     using namespace geometrycentral;
     using namespace geometrycentral::surface;
+
+    void validateTotalCurvature2Pi(const Vector<double>& F, const char* label, double tol)
+    {
+        const char* tag = (label != nullptr && label[0] != '\0') ? label : "?";
+        if (!F.allFinite())
+        {
+            std::ostringstream oss;
+            oss << "PoincareBundleConnection: non-finite face curvature entry on mesh " << tag;
+            throw std::runtime_error(oss.str());
+        }
+        const double total = F.sum();
+        const double err = std::abs(total - 2.0 * M_PI);
+        if (!std::isfinite(total) || err > tol)
+        {
+            std::ostringstream oss;
+            oss << "PoincareBundleConnection: total curvature on mesh " << tag
+                << " deviates from 2*pi (sum=" << std::setprecision(12) << total
+                << ", |sum - 2*pi|=" << err << " > tol=" << tol << ")";
+            throw std::runtime_error(oss.str());
+        }
+        assert(std::isfinite(total) && err <= tol);
+    }
 
     namespace
     {
@@ -144,7 +168,8 @@ namespace minimalmatching
             stats = CurvatureGuardStats{};
             if (nF == 0) return;
 
-            // Remove any floating-point rounding drift in total curvature (exact 2*pi)
+            // Validate total curvature is within tolerance of 2*pi before removing rounding drift
+            validateTotalCurvature2Pi(F, meshLabel);
             F.array() += (2.0 * M_PI - F.sum()) / static_cast<double>(nF);
             stats.rawMaxAbs = F.cwiseAbs().maxCoeff();
 
@@ -229,6 +254,7 @@ namespace minimalmatching
                 }
 
                 F = F_area + excess;
+                validateTotalCurvature2Pi(F, meshLabel);
                 F.array() += (2.0 * M_PI - F.sum()) / static_cast<double>(nF);
             }
 

@@ -771,6 +771,7 @@ namespace minimalmatching
             }
         }
 
+        out.close();
         if (!out)
         {
             throw std::runtime_error("writeVTKSurfaceMesh: write error on " + filename);

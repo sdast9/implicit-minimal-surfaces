@@ -34,6 +34,24 @@ namespace minimalmatching
         bool antiSymplecticAtoB = false;   // raw A->B satisfies Phi^T J_B Phi == -J_A (orientation-reversing map)
     };
 
+    struct PhiCandidateScore
+    {
+        Eigen::MatrixXi Phi;
+        double hodgeDistortion = 0.0; // >= 1.0 (1.0 = exact conformal isometry on H^1)
+        std::string source;           // e.g. "twistA[0]+1", "twistB[1]-1", "extra[0]"
+    };
+
+    struct PhiNearbyScreenResult
+    {
+        bool checked = false;
+        double activeHodgeDistortion = 0.0;
+        double bestNearbyHodgeDistortion = 0.0;
+        Eigen::MatrixXi bestNearbyPhi;
+        std::string bestNearbySource;
+        int candidatesEvaluated = 0;
+        std::vector<PhiCandidateScore> topCandidates; // sorted ascending by hodgeDistortion (excluding active)
+    };
+
     struct CohomologyBasis
     {
         int genus = 0;
@@ -144,5 +162,29 @@ namespace minimalmatching
 
         // Exact unimodular integer matrix inversion for skew-symmetric/unimodular C (|det(C)| == 1).
         static Eigen::MatrixXi invertUnimodularIntegerMatrix(const Eigen::MatrixXi& C);
+
+        // L2 Hodge Gram matrix G_{jk} = <eta_j, eta_k>_{star1} of the discrete harmonic 1-forms (2g x 2g SPD).
+        Eigen::MatrixXd harmonicGramMatrix() const;
+
+        // Elementary symplectic transvection (Dehn twist around basis curve k): T = I + power * e_k (J e_k)^T.
+        // Satisfies T^T * J * T == J identically for any skew-symmetric J.
+        static Eigen::MatrixXi elementaryDehnTwist(const Eigen::MatrixXi& J, int generatorIdx, int power = 1);
+
+        // Symmetrized conformal/Hodge distortion of a symplectic homology map Phi on H^1:
+        //   D_Hodge(Phi) = (1 / 4g) * [tr(G_B^{-1} Phi G_A Phi^T) + tr(G_A^{-1} Phi^{-1} G_B Phi^{-T})] >= 1.
+        // Equals 1 iff Phi is induced by a conformal isomorphism on H^1; spikes under Dehn twists.
+        // Returns +inf if Phi is not symplectic or genus == 0.
+        static double computeHodgeDistortion(const CohomologyBasis& cohomA,
+                                             const CohomologyBasis& cohomB,
+                                             const Eigen::MatrixXi& Phi);
+
+        // Screen all elementary Dehn twists (Phi * T_{A,k}^{+/-1} and T_{B,k}^{+/-1} * Phi) plus any
+        // caller-supplied extra symplectic candidates by Hodge distortion in O(g^4) time (< 2 ms at g=22).
+        static PhiNearbyScreenResult screenNearbySymplecticCandidates(
+            const CohomologyBasis& cohomA,
+            const CohomologyBasis& cohomB,
+            const Eigen::MatrixXi& activePhi,
+            const std::vector<Eigen::MatrixXi>& extraCandidates = {},
+            int maxTopCandidates = 5);
     };
 } // namespace minimalmatching

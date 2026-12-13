@@ -1,4 +1,5 @@
 #include "atlas/cohort_atlas.h"
+#include "atlas/atlas_report.h"
 
 #include "topology/hole_capper.h"
 #include "utilities/landmark_io.h"
@@ -38,6 +39,62 @@ namespace minimalmatching
             return s;
         }
 
+        // Curves and positional pins are ordered constraints, not named sites.
+        void checkNamedSites(const std::vector<Landmark>& lms, const std::string& pathA, const std::string& pathB)
+        {
+            std::map<size_t, const Landmark*> seenA, seenB;
+            for (const auto& lm : lms)
+            {
+                if (lm.atlasLabel.empty()) continue;
+                auto checkSide = [&](bool sideA, auto& seen, const std::string& path) {
+                    const auto& points = sideA ? lm.pt_A : lm.pt_B;
+                    if (points.size() != 1 || points.front().type != SurfacePointType::Vertex)
+                        throw std::runtime_error(path + ": missing vertex for named fiducial " + lm.atlasLabel);
+                    const size_t v = points.front().vertex.getIndex();
+                    const auto [it, unique] = seen.emplace(v, &lm);
+                    if (unique) return;
+                    auto describe = [&](const Landmark& site) {
+                        return "'" + site.atlasLabel + "' (distance " +
+                            landmark_detail::formatNumber(sideA ? site.snapDistanceA : site.snapDistanceB) + ")";
+                    };
+                    throw std::runtime_error(path + ": named fiducials " + describe(*it->second) + " and " +
+                        describe(lm) + " snap to the same vertex " + std::to_string(v) +
+                        " on side " + (sideA ? "A" : "B") + ". Check placement and mesh resolution");
+                };
+                checkSide(true, seenA, pathA);
+                checkSide(false, seenB, pathB);
+            }
+        }
+
+        std::vector<Landmark> loadAtlasLandmarks(
+            const std::string& pathA, const std::string& pathB,
+            ManifoldSurfaceMesh& a, VertexPositionGeometry& geomA,
+            ManifoldSurfaceMesh& b, VertexPositionGeometry& geomB,
+            LandmarkLoadOptions options, LandmarkLoadReport& report)
+        {
+            options.requireAtlasIdentity = true;
+            auto lms = loadLandmarksPairAuto(pathA, pathB, a, geomA, b, geomB, 1.0, options, &report);
+            if (lms.empty()) throw std::runtime_error("Empty atlas landmarks in " + pathA + " or " + pathB);
+            checkNamedSites(lms, pathA, pathB);
+            return lms;
+        }
+
+        std::vector<std::vector<size_t>> guideGroups(const std::vector<Landmark>& lms)
+        {
+            std::vector<std::vector<size_t>> groups;
+            for (const auto& lm : lms)
+            {
+                auto& group = groups.emplace_back();
+                for (const auto& point : lm.pt_A)
+                {
+                    if (point == SurfacePoint()) throw std::runtime_error("Unmapped template landmark");
+                    group.push_back(point.nearestVertex().getIndex());
+                }
+                if (group.empty()) throw std::runtime_error("Empty template landmark group");
+            }
+            return groups;
+        }
+
         std::string sanitizeFilenameStem(const std::string& raw)
         {
             std::string out;
@@ -54,17 +111,179 @@ namespace minimalmatching
 
         std::string jsonEscapeLocal(const std::string& s)
         {
-            std::string out;
-            out.reserve(s.size() + 4);
-            for (char c : s)
-            {
-                if (c == '\\') out += "\\\\";
-                else if (c == '"') out += "\\\"";
-                else if (c == '\n') out += "\\n";
-                else out += c;
-            }
-            return out;
+            return landmark_detail::jsonEscape(s);
         }
+
+        // Stage all writes in an exclusively created subdirectory. Publish by
+        // no-replace links on the same filesystem, with the QA report last.
+        // Old bundles, symlinks and interrupted runs must never be inherited.
+        class PendingExport
+        {
+            using Path = std::filesystem::path;
+            Path root, pending;
+            std::string report;
+        public:
+            PendingExport(const Path& dest, const std::string& marker, std::vector<std::string> reserved)
+                : root(dest), pending(root / (".ims-" + marker + ".pending")), report(marker)
+            {
+                namespace fs = std::filesystem;
+                fs::create_directories(root);
+                reserved.push_back(marker);
+                for (const auto& name : reserved)
+                    if (fs::symlink_status(root / name).type() != fs::file_type::not_found)
+                        throw std::runtime_error("Output conflict at " + (root / name).string() +
+                                                 ". Choose a fresh output directory.");
+                if (!fs::create_directory(pending))
+                    throw std::runtime_error("Pending export exists. Choose a fresh output directory.");
+            }
+
+            PendingExport(const PendingExport&) = delete;
+            PendingExport& operator=(const PendingExport&) = delete;
+            ~PendingExport()
+            {
+                std::error_code ec;
+                std::filesystem::remove_all(pending, ec);
+            }
+            const Path& directory() const { return pending; }
+
+            void publish() const
+            {
+                namespace fs = std::filesystem;
+                std::vector<Path> paths;
+                for (const auto& item : fs::recursive_directory_iterator(pending))
+                    if (item.path() != pending / report)
+                        paths.push_back(item.path().lexically_relative(pending));
+                paths.push_back(report);
+                size_t published = 0;
+                try
+                {
+                    for (const auto& name : paths)
+                    {
+                        if (fs::is_directory(pending / name))
+                        {
+                            if (!fs::create_directory(root / name))
+                                throw std::runtime_error("Output directory appeared during publication");
+                        }
+                        else fs::create_hard_link(pending / name, root / name);
+                        ++published;
+                    }
+                }
+                catch (...)
+                {
+                    while (published)
+                    {
+                        const auto& name = paths[--published];
+                        std::error_code ec;
+                        if (fs::is_directory(pending / name, ec) || fs::equivalent(pending / name, root / name, ec))
+                            fs::remove(root / name, ec);
+                    }
+                    throw;
+                }
+            }
+        };
+
+        // One schema for seed, history, final subjects and out-of-sample registrations.
+        void writeRegistration(std::ostream& out, const SubjectRegistrationQA& q)
+        {
+            out << "\"name\": \"" << jsonEscapeLocal(q.name)
+                << "\", \"outerIter\": " << q.outerIter
+                << ", \"initialization\": \"" << q.initialization
+                << "\", \"autoAnchorCount\": " << q.autoAnchorCount
+                << ", \"usedWarmStart\": " << (q.usedWarmStart ? "true" : "false")
+                << ", \"slicesUnique\": " << q.slicesUniqueA
+                << ", \"slicesTotal\": " << q.slicesTotalA
+                << ", \"missing\": " << q.missingA
+                << ", \"invertedFaces\": " << q.invertedFacesA
+                << ", \"totalFaces\": " << q.totalFacesA
+                << ", \"reverseSlices\": " << q.slicesTotalB
+                << ", \"reverseUnique\": " << q.slicesUniqueB
+                << ", \"reverseMissing\": " << q.missingB
+                << ", \"reverseInversions\": " << q.invertedFacesB
+                << ", \"reverseFaces\": " << q.totalFacesB
+                << ", \"cappedMissingA\": " << q.cappedMissingA
+                << ", \"cappedMissingB\": " << q.cappedMissingB
+                << ", \"symDirichlet\": " << q.symDirichletA
+                << ", \"phiExact\": " << (q.phiExact ? "true" : "false")
+                << ", \"namedFiducials\": [";
+            for (size_t i = 0; i < q.namedSites.size(); ++i)
+            {
+                const auto& site = q.namedSites[i];
+                out << (i ? ", " : "") << "{\"label\":\"" << landmark_detail::jsonEscape(site.label)
+                    << "\",\"vertexA\":" << site.vertexA << ",\"vertexB\":" << site.vertexB
+                    << ",\"snapDistanceA\":" << site.snapDistanceA << ",\"snapDistanceB\":" << site.snapDistanceB << "}";
+            }
+            out << "], \"optimizerStages\": [";
+            bool first = true;
+            for (const auto& stop : q.optimizerStages)
+            {
+                if (!first) out << ", ";
+                first = false;
+                out << "{\"stage\":\"" << stop.stage << "\",\"epsilon\":" << stop.epsilon
+                    << ",\"ret\":" << stop.ret << ",\"iterations\":" << stop.iterations
+                    << ",\"reason\":\"" << stop.reason() << "\"}";
+            }
+            out << "], \"qa\": " << registrationQAToJson(evaluateSubjectQA(q));
+        }
+
+        void writeGuideMetadata(std::ostream& out, const CohortAtlasResult& atlas)
+        {
+            out << "  \"templateLandmarkLabels\": [";
+            for (size_t i = 0; i < atlas.templateLandmarkLabels.size(); ++i)
+                out << (i ? ", " : "") << '"' << landmark_detail::jsonEscape(atlas.templateLandmarkLabels[i]) << '"';
+            out << "],\n  \"templateCurveType\": \"" << atlas.templateCurveType
+                << "\",\n  \"templateLandmarkGroups\": [";
+            for (size_t i = 0; i < atlas.templateLandmarkGroups.size(); ++i)
+            {
+                const auto& group = atlas.templateLandmarkGroups[i];
+                out << (i ? ", [" : "[");
+                for (size_t j = 0; j < group.size(); ++j)
+                    out << (j ? ", " : "") << group[j];
+                out << "]";
+            }
+            out << "],\n";
+            if (atlas.seedRegistration)
+            {
+                out << "  \"seedRegistration\": {";
+                writeRegistration(out, *atlas.seedRegistration);
+                out << "},\n";
+            }
+        }
+
+        void writeTemplateGuides(const std::filesystem::path& root, const CohortAtlasResult& atlas)
+        {
+            if (atlas.templateLandmarkGroups.empty()) return;
+            const bool named = !atlas.templateLandmarkLabels.empty();
+            const bool curve = !atlas.templateCurveType.empty();
+            if (named && atlas.templateLandmarkLabels.size() != atlas.templateLandmarkGroups.size())
+                throw std::runtime_error("Incomplete template landmark labels");
+            atlas.templateGeom->requireVertexPositions();
+            std::vector<NamedFiducial> cps;
+            std::ofstream pins(root / "atlas_template.pinned");
+            for (size_t i = 0; i < atlas.templateLandmarkGroups.size(); ++i)
+            {
+                const auto& group = atlas.templateLandmarkGroups[i];
+                for (size_t j = 0; j < group.size(); ++j)
+                {
+                    const auto vi = group[j];
+                    if (vi >= atlas.templateMesh->nVertices()) throw std::runtime_error("Invalid template guide index");
+                    pins << (j ? " " : "") << vi;
+                    if (named || curve)
+                    {
+                        NamedFiducial cp;
+                        cp.label = named ? atlas.templateLandmarkLabels[i] : "C-" + std::to_string(j + 1);
+                        cp.position = atlas.templateGeom->vertexPositions[atlas.templateMesh->vertex(vi)];
+                        cps.push_back(std::move(cp));
+                    }
+                }
+                pins << "\n";
+            }
+            pins.close();
+            if (!pins) throw std::runtime_error("Could not write template pins");
+            if (!cps.empty())
+                writeSlicerMrkJson((root / "atlas_template.mrk.json").string(), cps,
+                                   curve ? atlas.templateCurveType : "Fiducial", "LPS");
+        }
+
 
         bool isSupportedMeshExtension(const std::filesystem::path& p)
         {
@@ -196,11 +415,21 @@ namespace minimalmatching
         // Quality guard on Fréchet mean template update: apply light tangential smoothing steps
         // ONLY on vertices incident to degenerate, sliver, or sharply folded triangles so the
         // averaged template never introduces Arakelov curvature spikes while preserving surface accuracy.
-        void applyTemplateQualityGuard(ManifoldSurfaceMesh& mesh, Eigen::MatrixXd& posV3)
+        void applyTemplateQualityGuard(ManifoldSurfaceMesh& mesh, Eigen::MatrixXd& posV3,
+                                       const std::vector<size_t>* pinnedVerts = nullptr)
         {
             const size_t nV = mesh.nVertices();
             const size_t nF = mesh.nFaces();
             if (nV == 0 || nF == 0) return;
+
+            std::vector<uint8_t> isPinned(nV, 0);
+            if (pinnedVerts != nullptr)
+            {
+                for (size_t vi : *pinnedVerts)
+                {
+                    if (vi < nV) isPinned[vi] = 1;
+                }
+            }
 
             for (int pass = 0; pass < 3; ++pass)
             {
@@ -257,7 +486,7 @@ namespace minimalmatching
                 for (Vertex v : mesh.vertices())
                 {
                     const size_t vi = v.getIndex();
-                    if (!badVert[vi] || v.isBoundary()) continue;
+                    if (!badVert[vi] || v.isBoundary() || isPinned[vi]) continue;
                     Eigen::Vector3d cur = posV3.row(static_cast<Eigen::Index>(vi)).transpose();
                     Eigen::Vector3d nbrMean = Eigen::Vector3d::Zero();
                     int deg = 0;
@@ -357,10 +586,12 @@ namespace minimalmatching
         int selectMedoidTemplateIndex(
             const std::vector<std::unique_ptr<ManifoldSurfaceMesh>>& meshes,
             const std::vector<std::unique_ptr<VertexPositionGeometry>>& geoms,
-            const std::vector<MeshTopologyReport>& reports)
+            const std::vector<MeshTopologyReport>& reports,
+            const std::vector<size_t>* candidateIndices = nullptr)
         {
             const size_t N = meshes.size();
-            if (N <= 2) return 0;
+            const bool restricted = (candidateIndices != nullptr && !candidateIndices->empty());
+            if (N <= 2) return restricted ? static_cast<int>(candidateIndices->front()) : 0;
 
             std::vector<std::array<double, 4>> feats(N);
             for (size_t i = 0; i < N; ++i)
@@ -386,10 +617,10 @@ namespace minimalmatching
                 scale[static_cast<size_t>(d)] = std::max(1e-6, std::sqrt(var / static_cast<double>(N)));
             }
 
-            int bestIdx = 0;
+            int bestIdx = restricted ? static_cast<int>(candidateIndices->front()) : 0;
             double bestD2 = std::numeric_limits<double>::infinity();
-            for (size_t i = 0; i < N; ++i)
-            {
+            auto evalCand = [&](size_t i) {
+                if (i >= N) return;
                 double d2 = 0.0;
                 for (int d = 0; d < 4; ++d)
                 {
@@ -401,6 +632,14 @@ namespace minimalmatching
                     bestD2 = d2;
                     bestIdx = static_cast<int>(i);
                 }
+            };
+            if (restricted)
+            {
+                for (size_t i : *candidateIndices) evalCand(i);
+            }
+            else
+            {
+                for (size_t i = 0; i < N; ++i) evalCand(i);
             }
             return bestIdx;
         }
@@ -444,6 +683,10 @@ namespace minimalmatching
 
             const bool isOpen = (meshA.nBoundaryLoops() > 0 || meshB.nBoundaryLoops() > 0);
             out.qa.nLandmarks = landmarks.size();
+            for (const auto& lm : landmarks)
+                if (!lm.atlasLabel.empty())
+                    out.qa.namedSites.push_back({lm.atlasLabel, lm.pt_A.at(0).vertex.getIndex(),
+                        lm.pt_B.at(0).vertex.getIndex(), lm.snapDistanceA, lm.snapDistanceB});
 
             // Filled by runClosedSolve for the shared quality gate.
             int solvedGenus = 0;
@@ -452,11 +695,22 @@ namespace minimalmatching
             InitDiagnostics initDiag;
             bool phiUnconfirmed = false; // the homology map rests on repaired or reused evidence
             int phiUnconfirmedCols = 0;
+            bool phiRawRevChecked = false;
+            bool phiRawRevConsistent = true;
+            bool phiPostOptRawRevChecked = false;
+            bool phiPostOptRawRevConsistent = true;
+            PhiNearbyScreenResult phiNearbyScreen;
             bool usedC2FStats = false;
             auto recordStokes = [&](const CoarseToFineStats& cs) {
+                out.qa.coarseFiducialWarnings = cs.coarseFiducialWarnings;
                 initDiag = cs.coarseInitDiagnostics;
                 phiUnconfirmed = cs.finePhiUnconfirmed;
                 phiUnconfirmedCols = cs.finePhiUnconfirmedCols;
+                phiRawRevChecked = (cs.finePhiSource != "explicit");
+                phiRawRevConsistent = cs.finePhiRawReverseConsistent;
+                phiPostOptRawRevChecked = cs.postOptPhiRawReverseChecked;
+                phiPostOptRawRevConsistent = cs.postOptPhiRawReverseConsistent;
+                phiNearbyScreen = cs.phiNearbyScreen;
                 usedC2FStats = true;
                 stokesChecked = true;
                 stokesFailedA = (cs.fineVA > cs.collarDegOkA) ? (cs.fineVA - cs.collarDegOkA) : 0;
@@ -491,6 +745,7 @@ namespace minimalmatching
                         CoarseToFineOptions c2fOpts;
                         c2fOpts.baseCurvature = opts.baseCurvature;
                         c2fOpts.doubleWellCoeff = opts.doubleWellCoeff;
+                        c2fOpts.supplementAutoAnchors = opts.supplementAutoAnchors;
                         c2fOpts.numThreads = opts.numThreads;
                         c2fOpts.verbose = false;
                         if (!opts.epsSchedule.empty()) c2fOpts.fineEpsSchedule = opts.epsSchedule;
@@ -506,11 +761,9 @@ namespace minimalmatching
                         hint.bandRings = opts.warmStartBandRings;
                         hint.singlePolishStage = false;
 
-                        // When 0 user landmarks are provided in Full-Auto mode, extract 14 well-spread
-                        // salient-curvature soft anchors from the clean prior correspondence so Iter t >= 2
-                        // refines smoothly without tangential minimal-surface drift across smooth regions.
+                        // Prior-map anchors are heuristic too. Preserve the user's opt-in on warm starts.
                         std::vector<Landmark> wsLandmarks = sLandmarks;
-                        if (wsLandmarks.empty() && opts.initMode == InitMode::AUTO)
+                        if (opts.supplementAutoAnchors && wsLandmarks.empty() && opts.initMode == InitMode::AUTO)
                         {
                             sGeomA.requireVertexPositions();
                             sGeomA.requireMeshLengthScale();
@@ -579,6 +832,8 @@ namespace minimalmatching
                         CoarseToFineResult wsRes = runWarmStartedBandedRefinement(
                             sMeshA, sGeomA, sMeshB, sGeomB, hint, wsLandmarks, c2fOpts);
 
+                        const auto& warmStages = wsRes.stats.optimizerStages;
+                        out.qa.optimizerStages.insert(out.qa.optimizerStages.end(), warmStages.begin(), warmStages.end());
                         if (!wsRes.stats.stokesAborted &&
                             wsRes.stats.extractionStats.missingA == 0 && wsRes.stats.extractionStats.missingB == 0)
                         {
@@ -589,6 +844,8 @@ namespace minimalmatching
                             outPhiSymp = wsRes.stats.finePhiSymplectic;
                             outPhiExact = wsRes.finePhiExact;
                             outUsedWS = true;
+                            out.qa.initialization = "warm";
+                            out.qa.autoAnchorCount = wsLandmarks.size() - sLandmarks.size();
                             recordStokes(wsRes.stats);
                             return;
                         }
@@ -629,6 +886,7 @@ namespace minimalmatching
                     c2fOpts.initMode = opts.initMode;
                     c2fOpts.baseCurvature = opts.baseCurvature;
                     c2fOpts.doubleWellCoeff = opts.doubleWellCoeff;
+                    c2fOpts.supplementAutoAnchors = opts.supplementAutoAnchors;
                     c2fOpts.numThreads = opts.numThreads;
                     c2fOpts.verbose = false;
                     if (!opts.epsSchedule.empty()) c2fOpts.fineEpsSchedule = opts.epsSchedule;
@@ -640,12 +898,16 @@ namespace minimalmatching
 
                     CoarseToFineResult res = runCoarseToFineMatching(
                         sMeshA, sGeomA, sMeshB, sGeomB, sLandmarks, c2fOpts);
+                    const auto& stages = res.stats.optimizerStages;
+                    out.qa.optimizerStages.insert(out.qa.optimizerStages.end(), stages.begin(), stages.end());
                     outMapA = std::move(res.extPosA);
                     outMapB = std::move(res.extPosB);
                     outPhi = std::move(res.finePhi);
                     outExtStats = res.stats.extractionStats;
                     outPhiSymp = res.stats.finePhiSymplectic;
                     outPhiExact = res.finePhiExact;
+                    out.qa.initialization = initModeName(res.stats.chosenInitMode);
+                    out.qa.autoAnchorCount = res.stats.coarseInitDiagnostics.autoAnchorCount;
                     recordStokes(res.stats);
                     return;
                 }
@@ -666,8 +928,9 @@ namespace minimalmatching
                     *intrA.intrinsicMesh, *intrB.intrinsicMesh, intrA, intrB, sGeomA, sGeomB);
                 solver.options.verbose = false;
                 solver.options.numThreads = opts.numThreads;
-                solver.options.doubleWellCoeff = (g >= 1) ? opts.doubleWellCoeff : 1.0;
+                solver.options.doubleWellCoeff = opts.doubleWellCoeff;
                 solver.options.poincareBaseCurvature = opts.baseCurvature;
+                solver.options.supplementAutoAnchors = opts.supplementAutoAnchors;
                 solver.options.maxIterations = (opts.maxIterations > 0) ? opts.maxIterations : ((g >= 1) ? 350 : 300);
 
                 if (!sLandmarks.empty())
@@ -678,6 +941,7 @@ namespace minimalmatching
                     {
                         Landmark clm;
                         clm.weight = lm.weight;
+                        clm.atlasLabel = lm.atlasLabel;
                         for (const SurfacePoint& sp : lm.pt_A)
                         {
                             if (sp.type == SurfacePointType::Vertex)
@@ -694,6 +958,7 @@ namespace minimalmatching
                 }
 
                 PhiInferenceResult phiRes;
+                InitMode selectedMode = opts.initMode;
                 if (g == 0 && wsPosA != nullptr && wsPosB != nullptr)
                 {
                     // Warm-start g=0 directly from previous target faces
@@ -715,7 +980,7 @@ namespace minimalmatching
                 }
                 else if (opts.initMode == InitMode::AUTO)
                 {
-                    solver.autoInitialization(sGeomA.vertexPositions, sGeomB.vertexPositions, true, &phiRes);
+                    selectedMode = solver.autoInitialization(sGeomA.vertexPositions, sGeomB.vertexPositions, true, &phiRes);
                 }
                 else if (opts.initMode == InitMode::SPECTRAL)
                 {
@@ -725,32 +990,42 @@ namespace minimalmatching
                 {
                     solver.procrustesInitialization(sGeomA.vertexPositions, sGeomB.vertexPositions, true, &phiRes);
                 }
-                else
+                else if (opts.initMode == InitMode::CLOSEST)
                 {
                     solver.closestPointInitialization(sGeomA.vertexPositions, sGeomB.vertexPositions, true);
                     phiRes.symplecticAtoB = true;
                     phiRes.reverseConsistent = true;
                 }
+                else
+                {
+                    throw std::invalid_argument("Unsupported atlas initialization mode");
+                }
 
                 initDiag = solver.lastInitDiagnostics;
+                out.qa.initialization = outUsedWS ? "warm" : initModeName(selectedMode);
+                out.qa.autoAnchorCount = initDiag.autoAnchorCount;
                 usedC2FStats = false; // dense solve: the initializer's own report applies
                 solver.initializationSection.resize(0);
                 releaseUnusedHeapPages();
 
+                auto denseStep = [&](double e) {
+                    solver.optimize(e);
+                    out.qa.optimizerStages.push_back({"dense", e, solver.lastLbfgsRet, solver.lastLbfgsIters});
+                };
                 if (!opts.epsSchedule.empty())
                 {
-                    for (double e : opts.epsSchedule) solver.optimize(e);
+                    for (double e : opts.epsSchedule) denseStep(e);
                 }
                 else if (g >= 1)
                 {
-                    for (double e : solver.recommendedEpsilonSchedule()) solver.optimize(e);
+                    for (double e : solver.recommendedEpsilonSchedule()) denseStep(e);
                 }
                 else
                 {
                     // Genus 0 keeps the fixed coefficient. The resolution-aware schedule removes the bias on
                     // identical meshes but loosens landmark agreement on the bundled hands example
                     // (0.39 h -> 0.57 h), so it is available through opts.epsSchedule, not the default.
-                    solver.optimize(100.0);
+                    denseStep(100.0);
                 }
 
                 auto [intrPosA, intrPosB] = solver.extractCorrespondence(&outExtStats);
@@ -771,6 +1046,8 @@ namespace minimalmatching
                 {
                     outPhi = solver.poincare().homologyMap();
                     outPhiSymp = CohomologyBasis::isSymplectic(outPhi, solver.cohomologyA().J, solver.cohomologyB().J);
+                    phiNearbyScreen = CohomologyBasis::screenNearbySymplecticCandidates(
+                        solver.cohomologyA(), solver.cohomologyB(), outPhi);
                     if (outExtStats.missingA == 0 && outExtStats.missingB == 0)
                     {
                         VertexData<Vertex> vmA = spMapToNearestVerts(*intrA.intrinsicMesh, intrPosA);
@@ -779,6 +1056,8 @@ namespace minimalmatching
                             *intrA.intrinsicMesh, intrA, solver.cohomologyA(),
                             *intrB.intrinsicMesh, intrB, solver.cohomologyB(), vmA, vmB);
                         outPhiExact = (chk.PhiAtoB == outPhi);
+                        phiPostOptRawRevChecked = true;
+                        phiPostOptRawRevConsistent = chk.rawReverseConsistent;
                     }
                 }
                 else
@@ -815,6 +1094,7 @@ namespace minimalmatching
                     {
                         Landmark clm;
                         clm.weight = lm.weight;
+                        clm.atlasLabel = lm.atlasLabel;
                         for (const SurfacePoint& sp : lm.pt_A)
                         {
                             if (sp.type == SurfacePointType::Vertex)
@@ -843,6 +1123,8 @@ namespace minimalmatching
                     out.extPosB = uncapCorrespondence(meshB, meshA, geomA, capB, capA, capMapB, &uB);
                     out.capExtPosA = std::move(capMapA);
                     out.capExtPosB = std::move(capMapB);
+                    out.qa.cappedMissingA = extStats.missingA;
+                    out.qa.cappedMissingB = extStats.missingB;
                     extStats.missingA = uA.missing;
                     extStats.missingB = uB.missing;
                 }
@@ -853,12 +1135,33 @@ namespace minimalmatching
                 out.qa.slicesUniqueA = extStats.uniquePlusOneA;
                 out.qa.slicesTotalA = extStats.nSlicesA;
                 out.qa.missingA = extStats.missingA;
+                out.qa.slicesUniqueB = extStats.uniquePlusOneB;
+                out.qa.slicesTotalB = extStats.nSlicesB;
+                out.qa.missingB = extStats.missingB;
+                out.qa.negativeOnlyB = extStats.negativeOnlyB;
+                out.qa.totalFacesB = meshB.nFaces();
+                computeMapDistortionAndInversions(meshB, geomB, meshA, geomA, out.extPosB, out.qa.invertedFacesB);
                 out.qa.genus = solvedGenus;
                 out.qa.negativeOnlyA = extStats.negativeOnlyA;
+                out.qa.nonIntegralWindingA = extStats.nonIntegralWindingA;
+                out.qa.nonIntegralWindingB = extStats.nonIntegralWindingB;
                 out.qa.poseAmbiguous = initDiag.available && initDiag.poseAmbiguous;
                 out.qa.phiRepaired = usedC2FStats ? phiUnconfirmed : (initDiag.available && initDiag.phiRepaired);
                 out.qa.phiRepairedCols =
                     usedC2FStats ? phiUnconfirmedCols : (initDiag.available ? initDiag.phiRepairedCols : 0);
+                out.qa.phiRawReverseChecked =
+                    usedC2FStats ? phiRawRevChecked : (initDiag.available && initDiag.phiRawReverseChecked);
+                out.qa.phiRawReverseConsistent =
+                    usedC2FStats ? phiRawRevConsistent : (!initDiag.available || initDiag.phiRawReverseConsistent);
+                out.qa.phiPostOptRawReverseChecked = phiPostOptRawRevChecked;
+                out.qa.phiPostOptRawReverseConsistent = phiPostOptRawRevConsistent;
+                if (phiNearbyScreen.checked)
+                {
+                    out.qa.phiNearbyChecked = true;
+                    out.qa.phiHodgeDistortion = phiNearbyScreen.activeHodgeDistortion;
+                    out.qa.phiBestNearbyHodgeDistortion = phiNearbyScreen.bestNearbyHodgeDistortion;
+                    out.qa.phiBestNearbySource = phiNearbyScreen.bestNearbySource;
+                }
                 out.qa.reflectionFitsBetter = initDiag.available && initDiag.reflectionFitsBetter;
                 out.qa.stokesChecked = stokesChecked;
                 out.qa.stokesFailedA = stokesFailedA;
@@ -1102,22 +1405,31 @@ namespace minimalmatching
             effOpts.templateIndex = tplIdx;
         }
 
-        // Load optional paired landmarks between selected template (once known) and subjects
-        // If templateIndex isn't known yet, determine it via pre-flight first if landmarks exist
+        // Load optional paired landmarks between selected template (once known) and subjects.
+        // Handles both cohort-member templates (restricting auto-medoid to landmarked subjects)
+        // and external templates (with explicit/sidecar template landmarks or 1-shot auto transfer).
         std::vector<std::vector<Landmark>> subjectLms(subjects.size());
-        bool anyLandmarks = false;
-        for (const auto& se : subjects)
+        std::vector<size_t> landmarkedIndices;
+        LandmarkLoadReport templateSites;
+        std::optional<SubjectRegistrationQA> seedRegistration;
+        // SurfacePoint handles for an external template must outlive the remapping step.
+        std::unique_ptr<ManifoldSurfaceMesh> externalLandmarkMesh;
+        for (size_t i = 0; i < subjects.size(); ++i)
         {
-            if (!se.landmarkPath.empty()) { anyLandmarks = true; break; }
+            if (!subjects[i].landmarkPath.empty()) landmarkedIndices.push_back(i);
         }
-        if (anyLandmarks)
+        const bool useExternalTemplate =
+            (tplIdx < 0 && !opts.templatePath.empty() && std::filesystem::is_regular_file(opts.templatePath));
+
+        if (!landmarkedIndices.empty() && !useExternalTemplate)
         {
             std::vector<MeshTopologyReport> preReps;
+            preReps.reserve(meshes.size());
             for (size_t i = 0; i < meshes.size(); ++i)
                 preReps.push_back(inspectMeshTopology(*meshes[i], *geoms[i], names[i], false));
             const int chosenTpl = (tplIdx >= 0 && static_cast<size_t>(tplIdx) < meshes.size())
                                       ? tplIdx
-                                      : selectMedoidTemplateIndex(meshes, geoms, preReps);
+                                      : selectMedoidTemplateIndex(meshes, geoms, preReps, &landmarkedIndices);
             effOpts.templateIndex = chosenTpl;
             const size_t tpl = static_cast<size_t>(chosenTpl);
             if (!subjects[tpl].landmarkPath.empty())
@@ -1126,7 +1438,7 @@ namespace minimalmatching
                 std::vector<std::string> withoutLandmarks;
                 for (size_t i = 0; i < subjects.size(); ++i)
                 {
-                    if (i == tpl) continue;
+                    if (i == tpl && landmarkedIndices.size() > 1) continue;
                     if (subjects[i].landmarkPath.empty())
                     {
                         withoutLandmarks.push_back(names[i]);
@@ -1140,9 +1452,10 @@ namespace minimalmatching
                     LandmarkLoadReport lmReport;
                     try
                     {
-                        subjectLms[i] = loadLandmarksPairAuto(
+                        subjectLms[i] = loadAtlasLandmarks(
                             tplLmPath, subjects[i].landmarkPath,
-                            *meshes[tpl], *geoms[tpl], *meshes[i], *geoms[i], 1.0, lmOpts, &lmReport);
+                            *meshes[tpl], *geoms[tpl], *meshes[i], *geoms[i], lmOpts, lmReport);
+                        templateSites = lmReport;
                     }
                     catch (const std::exception& e)
                     {
@@ -1164,16 +1477,136 @@ namespace minimalmatching
             }
             else
             {
-                // Landmarks are expressed as template-subject pairs, so nothing can be used without the template's.
-                size_t nWith = 0;
-                for (const auto& se : subjects) nWith += se.landmarkPath.empty() ? 0 : 1;
                 std::cerr << "[CohortAtlas] Warning: the template '" << names[tpl] << "' has no landmark file, so the "
-                          << "landmark files of " << nWith << " other subject(s) are NOT used. Give the template a "
+                          << "landmark files of " << landmarkedIndices.size() << " other subject(s) are NOT used. Give the template a "
                           << "landmark file, or choose a template that has one with --template." << std::endl;
             }
         }
+        else if (!landmarkedIndices.empty() && useExternalTemplate)
+        {
+            std::string tplLmPath = !opts.templateLandmarkPath.empty()
+                                        ? opts.templateLandmarkPath
+                                        : findSidecarLandmark(std::filesystem::path(opts.templatePath));
+            MeshFileInfo extInfo;
+            auto [extM, extG] = readManifoldSurfaceMeshAuto(opts.templatePath, &extInfo);
+            std::vector<size_t> extOldToNew;
+            if (opts.keepLargestComponent && extM->nConnectedComponents() > 1)
+            {
+                auto clean = keepLargestConnectedComponent(extM, extG);
+                if (clean.modified) extOldToNew = std::move(clean.oldToNewVertex);
+            }
 
-        return runCohortAtlasInMemory(names, meshes, geoms, subjectLms, effOpts);
+            if (!tplLmPath.empty())
+            {
+                std::vector<std::string> withoutLandmarks;
+                for (size_t i = 0; i < subjects.size(); ++i)
+                {
+                    if (subjects[i].landmarkPath.empty())
+                    {
+                        withoutLandmarks.push_back(names[i]);
+                        continue;
+                    }
+                    LandmarkLoadOptions lmOpts;
+                    lmOpts.meshCoordinateSystemA = extInfo.coordinateSystem;
+                    lmOpts.meshCoordinateSystemB = meshInfos[i].coordinateSystem;
+                    lmOpts.oldToNewVertexA = extOldToNew.empty() ? nullptr : &extOldToNew;
+                    lmOpts.oldToNewVertexB = cleanupOldToNew[i].empty() ? nullptr : &cleanupOldToNew[i];
+                    LandmarkLoadReport lmReport;
+                    try
+                    {
+                        subjectLms[i] = loadAtlasLandmarks(
+                            tplLmPath, subjects[i].landmarkPath,
+                            *extM, *extG, *meshes[i], *geoms[i], lmOpts, lmReport);
+                        templateSites = lmReport;
+                    }
+                    catch (const std::exception& e)
+                    {
+                        throw std::runtime_error("landmarks of subject '" + names[i] + "' (" + subjects[i].landmarkPath +
+                                                 ") against external template '" + opts.templatePath + "' (" + tplLmPath + "): " + e.what());
+                    }
+                    for (const std::string& w : lmReport.warnings)
+                    {
+                        std::cerr << "[CohortAtlas] Landmark warning for '" << names[i] << "': " << w << std::endl;
+                    }
+                }
+                if (!withoutLandmarks.empty())
+                {
+                    std::cerr << "[CohortAtlas] Warning: " << withoutLandmarks.size()
+                              << " subject(s) have no landmark file and are registered without landmarks:";
+                    for (const auto& n : withoutLandmarks) std::cerr << " " << n;
+                    std::cerr << std::endl;
+                }
+            }
+            else
+            {
+                // External template has no landmark file: 1-shot transfer from medoid landmarked subject.
+                std::vector<MeshTopologyReport> preReps;
+                preReps.reserve(meshes.size());
+                for (size_t i = 0; i < meshes.size(); ++i)
+                    preReps.push_back(inspectMeshTopology(*meshes[i], *geoms[i], names[i], false));
+                const size_t seedIdx = static_cast<size_t>(
+                    selectMedoidTemplateIndex(meshes, geoms, preReps, &landmarkedIndices));
+                if (opts.verbose)
+                {
+                    std::cout << "[CohortAtlas] External template has no landmark file; transferring landmarks "
+                              << "from medoid subject '" << names[seedIdx] << "' onto external template..." << std::endl;
+                }
+                // Pair each subject against the seed itself. The Slicer loader joins by
+                // verified label, and positional lines and curves keep their own order.
+                for (size_t i : landmarkedIndices)
+                {
+                    LandmarkLoadOptions lmOpts;
+                    lmOpts.meshCoordinateSystemA = meshInfos[seedIdx].coordinateSystem;
+                    lmOpts.meshCoordinateSystemB = meshInfos[i].coordinateSystem;
+                    lmOpts.oldToNewVertexA = cleanupOldToNew[seedIdx].empty() ? nullptr : &cleanupOldToNew[seedIdx];
+                    lmOpts.oldToNewVertexB = cleanupOldToNew[i].empty() ? nullptr : &cleanupOldToNew[i];
+                    subjectLms[i] = loadAtlasLandmarks(
+                        subjects[seedIdx].landmarkPath, subjects[i].landmarkPath,
+                        *meshes[seedIdx], *geoms[seedIdx], *meshes[i], *geoms[i], lmOpts, templateSites);
+                }
+                PairRegistrationOutput seedReg = registerTemplateToSubject(
+                    *extM, *extG, *meshes[seedIdx], *geoms[seedIdx], names[seedIdx], 1, {}, effOpts);
+                const auto seedVerdict = evaluateSubjectQA(seedReg.qa);
+                if (seedVerdict.passed())
+                {
+                    seedRegistration = seedReg.qa;
+                    extG->requireVertexPositions();
+                    for (size_t i : landmarkedIndices)
+                    {
+                        for (auto& lm : subjectLms[i])
+                        {
+                            for (auto& point : lm.pt_A)
+                            {
+                                const auto mapped = seedReg.extPosB[point.nearestVertex()];
+                                if (mapped == SurfacePoint())
+                                    throw std::runtime_error("Unmapped seed landmark for subject " + names[i]);
+                                const Vertex snapped = mapped.nearestVertex();
+                                if (!lm.atlasLabel.empty())
+                                    lm.snapDistanceA = (mapped.interpolate(extG->vertexPositions) -
+                                                       extG->vertexPositions[snapped]).norm();
+                                point = SurfacePoint(snapped);
+                            }
+                        }
+                        checkNamedSites(subjectLms[i], "external seed transfer to " + opts.templatePath,
+                                        subjects[i].landmarkPath);
+                    }
+                }
+                else
+                {
+                    CohortAtlasResult rejected;
+                    rejected.qaRejected = true;
+                    rejected.errorMessage = formatRegistrationQA(seedVerdict, "external landmark transfer");
+                    return rejected;
+                }
+            }
+            externalLandmarkMesh = std::move(extM);
+        }
+
+        auto result = runCohortAtlasInMemory(names, meshes, geoms, subjectLms, effOpts);
+        result.templateLandmarkLabels = std::move(templateSites.pairedLabels);
+        result.templateCurveType = std::move(templateSites.curveType);
+        result.seedRegistration = std::move(seedRegistration);
+        return result;
     }
 
     CohortAtlasResult runCohortAtlasInMemory(
@@ -1227,18 +1660,51 @@ namespace minimalmatching
             return res;
         }
 
-        // Step 1: Initial template selection (user-specified or automatic medoid)
+        // Step 1: Initial template selection (external file, user-specified cohort member, or automatic medoid)
         int tplIdx = opts.templateIndex;
-        if (tplIdx < 0 || static_cast<size_t>(tplIdx) >= N)
-        {
-            tplIdx = selectMedoidTemplateIndex(meshes, geoms, reports);
-        }
-        res.initialTemplateIndex = tplIdx;
-
-        // Build clean copy of initial template connectivity & positions
-        // Keep exact templateFaces so any worker-local template clone has identical element ordering.
+        bool useExternalTemplate = false;
+        std::string templateLabel;
         std::vector<std::vector<size_t>> templateFaces;
+
+        if (tplIdx < 0 && !opts.templatePath.empty() && std::filesystem::is_regular_file(opts.templatePath))
         {
+            useExternalTemplate = true;
+            templateLabel = std::filesystem::path(opts.templatePath).stem().string();
+            auto [extM, extG] = readManifoldSurfaceMeshAuto(opts.templatePath);
+            if (opts.keepLargestComponent && extM->nConnectedComponents() > 1)
+            {
+                keepLargestConnectedComponent(extM, extG);
+            }
+            MeshTopologyReport extRep = inspectMeshTopology(*extM, *extG, templateLabel, false);
+            if (extRep.genus != res.topologyCheck.expectedGenus ||
+                extRep.nBoundaryLoops != res.topologyCheck.expectedBoundaryLoops)
+            {
+                res.success = false;
+                res.errorMessage = "External template '" + opts.templatePath + "' topology (g=" +
+                                   std::to_string(extRep.genus) + ", b=" + std::to_string(extRep.nBoundaryLoops) +
+                                   ") does not match cohort topology (g=" +
+                                   std::to_string(res.topologyCheck.expectedGenus) + ", b=" +
+                                   std::to_string(res.topologyCheck.expectedBoundaryLoops) + ").";
+                return res;
+            }
+            extG->requireVertexPositions();
+            std::vector<Vector3> tVerts(extM->nVertices());
+            for (Vertex v : extM->vertices()) tVerts[v.getIndex()] = extG->vertexPositions[v];
+            templateFaces = extM->getFaceVertexList();
+            std::tie(res.templateMesh, res.templateGeom) = makeManifoldSurfaceMeshAndGeometry(templateFaces, tVerts);
+            res.initialTemplateIndex = -1;
+        }
+        else
+        {
+            if (tplIdx < 0 || static_cast<size_t>(tplIdx) >= N)
+            {
+                tplIdx = selectMedoidTemplateIndex(meshes, geoms, reports);
+            }
+            res.initialTemplateIndex = tplIdx;
+            templateLabel = res.subjectNames[static_cast<size_t>(tplIdx)];
+
+            // Build clean copy of initial template connectivity & positions
+            // Keep exact templateFaces so any worker-local template clone has identical element ordering.
             auto& srcM = *meshes[static_cast<size_t>(tplIdx)];
             auto& srcG = *geoms[static_cast<size_t>(tplIdx)];
             srcG.requireVertexPositions();
@@ -1251,13 +1717,41 @@ namespace minimalmatching
         res.templateGeom->requireMeshLengthScale();
         const double templateMeanEdge = res.templateGeom->meshLengthScale;
 
+        // Record ordered unique template landmark vertex indices so the Fréchet mean
+        // quality guard preserves them and exportCohortAtlasBundle emits atlas_template.mrk.json/.pinned.
+        {
+            std::set<size_t> seenTplLmVerts;
+            for (const auto& lms : subjectLandmarks)
+            {
+                if (lms.empty()) continue;
+                const auto groups = guideGroups(lms);
+                if (res.templateLandmarkGroups.empty()) res.templateLandmarkGroups = groups;
+                else if (res.templateLandmarkGroups != groups)
+                    throw std::runtime_error("Subjects disagree on ordered template landmark groups");
+                for (const Landmark& lm : lms)
+                {
+                    for (const SurfacePoint& sp : lm.pt_A)
+                    {
+                        if (sp == SurfacePoint()) continue;
+                        const size_t vi = sp.nearestVertex().getIndex();
+                        if (vi < nVT && seenTplLmVerts.insert(vi).second)
+                        {
+                            res.templateLandmarkVertices.push_back(vi);
+                        }
+                    }
+                }
+            }
+        }
+
         if (opts.verbose)
         {
-            std::cout << "[CohortAtlas] Starting " << opts.outerIterations << "-iter Deterministic Fréchet Mean Atlas on N="
-                      << N << " subjects (g=" << res.topologyCheck.expectedGenus
+            std::cout << "[CohortAtlas] Starting "
+                      << (opts.fixedTemplate ? "Fixed-Template" : (std::to_string(opts.outerIterations) + "-iter Deterministic Fréchet Mean"))
+                      << " Atlas on N=" << N << " subjects (g=" << res.topologyCheck.expectedGenus
                       << ", b=" << res.topologyCheck.expectedBoundaryLoops
-                      << ", initial template='" << res.subjectNames[static_cast<size_t>(tplIdx)]
-                      << "', V_T=" << nVT << ", mode=" << (opts.shapeSpace ? "ShapeSpace" : "FormSpace") << ")"
+                      << ", " << (useExternalTemplate ? "external template='" : "initial template='")
+                      << templateLabel << "', V_T=" << nVT
+                      << ", mode=" << (opts.shapeSpace ? "ShapeSpace" : "FormSpace") << ")"
                       << std::endl;
         }
 
@@ -1281,12 +1775,13 @@ namespace minimalmatching
         // confirmation then has none now. These carry that caveat forward until a full solve replaces it.
         std::vector<char> prevPhiUnconfirmed(N, 0);
         std::vector<int> prevPhiUnconfirmedCols(N, 0);
+        std::vector<char> prevPhiRawRevFailed(N, 0);
         std::vector<uint8_t> hasPrevMap(N, 0);
         std::vector<uint8_t> prevIsSyntheticIdentity(N, 0);
         double lastTemplateShiftMM = 0.0;
         Eigen::MatrixXd prevTemplatePosV3 = positionsToMatrix(*res.templateMesh, res.templateGeom->vertexPositions);
 
-        const int maxOuter = std::max(1, opts.outerIterations);
+        const int maxOuter = opts.fixedTemplate ? 1 : std::max(1, opts.outerIterations);
         std::vector<Eigen::MatrixXd> resampledRaw(N, Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(nVT), 3));
         GPAResult lastGPA;
 
@@ -1340,6 +1835,7 @@ namespace minimalmatching
                             const int twoG = 2 * res.topologyCheck.expectedGenus;
                             prevPhi[i] = Eigen::MatrixXi::Identity(twoG, twoG);
                             prevPhiUnconfirmed[i] = 1;
+                            prevPhiRawRevFailed[i] = 1;
                         }
                     }
                     hasPrevMap[i] = 1;
@@ -1349,11 +1845,14 @@ namespace minimalmatching
                     qa.name = res.subjectNames[i];
                     qa.outerIter = iter;
                     qa.usedWarmStart = false;
+                    qa.initialization = "identity";
                     qa.succeeded = true;
                     qa.phiExact = true;
                     qa.phiSymplectic = true;
                     qa.slicesUniqueA = nVT;
                     qa.slicesTotalA = nVT;
+                    qa.slicesTotalB = qa.slicesUniqueB = nVT;
+                    qa.totalFacesB = meshes[i]->nFaces();
                     qa.missingA = 0;
                     qa.invertedFacesA = 0;
                     qa.totalFacesA = res.templateMesh->nFaces();
@@ -1412,7 +1911,16 @@ namespace minimalmatching
                 for (size_t i : regTasks)
                 {
                     const std::vector<Landmark> emptyLms;
-                    const std::vector<Landmark>& lms = (i < subjectLandmarks.size()) ? subjectLandmarks[i] : emptyLms;
+                    const std::vector<Landmark>& srcLms = (i < subjectLandmarks.size()) ? subjectLandmarks[i] : emptyLms;
+                    std::vector<Landmark> lms;
+                    lms.reserve(srcLms.size());
+                    for (const Landmark& lm : srcLms)
+                    {
+                        Landmark r = lm;
+                        r.pt_A.clear();
+                        for (const SurfacePoint& sp : lm.pt_A) r.pt_A.push_back(remapSP(sp, *res.templateMesh));
+                        lms.push_back(std::move(r));
+                    }
 
                     const bool skipSyntheticWs =
                         (prevIsSyntheticIdentity[i] != 0) &&
@@ -1469,8 +1977,14 @@ namespace minimalmatching
                         reg.qa.phiRepaired = true;
                         reg.qa.phiRepairedCols = prevPhiUnconfirmedCols[i];
                     }
+                    if (reg.qa.usedWarmStart && prevPhiRawRevFailed[i])
+                    {
+                        reg.qa.phiRawReverseChecked = true;
+                        reg.qa.phiRawReverseConsistent = false;
+                    }
                     prevPhiUnconfirmed[i] = reg.qa.phiRepaired ? 1 : 0;
                     prevPhiUnconfirmedCols[i] = reg.qa.phiRepairedCols;
+                    prevPhiRawRevFailed[i] = (reg.qa.phiRawReverseChecked && !reg.qa.phiRawReverseConsistent) ? 1 : 0;
                     iterQA[i] = reg.qa;
                     if (!reg.qa.succeeded)
                     {
@@ -1569,10 +2083,8 @@ namespace minimalmatching
                                 wLms.reserve(srcLms.size());
                                 for (const Landmark& lm : srcLms)
                                 {
-                                    Landmark r;
-                                    r.weight = lm.weight;
-                                    r.pt_B = lm.pt_B;
-                                    r.pt_A.reserve(lm.pt_A.size());
+                                    Landmark r = lm;
+                                    r.pt_A.clear();
                                     for (const SurfacePoint& sp : lm.pt_A) r.pt_A.push_back(remapSP(sp, *wTplMesh));
                                     wLms.push_back(std::move(r));
                                 }
@@ -1719,8 +2231,14 @@ namespace minimalmatching
                         wr.qa.phiRepaired = true;
                         wr.qa.phiRepairedCols = prevPhiUnconfirmedCols[i];
                     }
+                    if (wr.qa.usedWarmStart && prevPhiRawRevFailed[i])
+                    {
+                        wr.qa.phiRawReverseChecked = true;
+                        wr.qa.phiRawReverseConsistent = false;
+                    }
                     prevPhiUnconfirmed[i] = wr.qa.phiRepaired ? 1 : 0;
                     prevPhiUnconfirmedCols[i] = wr.qa.phiRepairedCols;
+                    prevPhiRawRevFailed[i] = (wr.qa.phiRawReverseChecked && !wr.qa.phiRawReverseConsistent) ? 1 : 0;
                     iterQA[i] = wr.qa;
                     if (!wr.qa.succeeded)
                     {
@@ -1764,12 +2282,31 @@ namespace minimalmatching
                 }
             }
 
+            // Both execution paths have collected all maps and carried forward any
+            // unconfirmed warm-start evidence. Gate the whole cohort before GPA.
+            for (const auto& q : iterQA)
+            {
+                const auto verdict = evaluateSubjectQA(q);
+                if (verdict.passed()) continue;
+                res.diagnosticOnly = true;
+                const auto message = formatRegistrationQA(verdict, q.name + ", iteration " + std::to_string(iter));
+                if (!opts.allowIncomplete)
+                {
+                    res.qaRejected = true;
+                    res.errorMessage = message;
+                    res.allIterQA.push_back(std::move(iterQA));
+                    return res;
+                }
+                std::cerr << message << "\n[CohortAtlas] Diagnostic output only.\n";
+            }
+
             // Step 3: GPA & Fréchet Mean Template update
             prevTemplatePosV3 = positionsToMatrix(*res.templateMesh, res.templateGeom->vertexPositions);
             const Eigen::MatrixXd& prevMeanPos = prevTemplatePosV3;
             lastGPA = runGeneralizedProcrustes(resampledRaw, opts.shapeSpace);
             Eigen::MatrixXd newMeanPos = lastGPA.meanShape;
-            applyTemplateQualityGuard(*res.templateMesh, newMeanPos);
+            applyTemplateQualityGuard(*res.templateMesh, newMeanPos,
+                                      res.templateLandmarkVertices.empty() ? nullptr : &res.templateLandmarkVertices);
 
             // Compute Procrustes-invariant template RMS shift between T^(t-1) and T^(t)
             Eigen::MatrixXd prevAligned;
@@ -1778,13 +2315,16 @@ namespace minimalmatching
                                              static_cast<double>(std::max<size_t>(1, nVT)));
             lastTemplateShiftMM = shiftMM;
 
-            // Update template geometry in place (preserving exact connectivity!)
-            for (Vertex v : res.templateMesh->vertices())
+            // Update template geometry in place (preserving exact connectivity!) unless fixedTemplate is requested
+            if (!opts.fixedTemplate)
             {
-                const Eigen::Index vi = static_cast<Eigen::Index>(v.getIndex());
-                res.templateGeom->vertexPositions[v] = Vector3{newMeanPos(vi, 0), newMeanPos(vi, 1), newMeanPos(vi, 2)};
+                for (Vertex v : res.templateMesh->vertices())
+                {
+                    const Eigen::Index vi = static_cast<Eigen::Index>(v.getIndex());
+                    res.templateGeom->vertexPositions[v] = Vector3{newMeanPos(vi, 0), newMeanPos(vi, 1), newMeanPos(vi, 2)};
+                }
+                res.templateGeom->refreshQuantities();
             }
-            res.templateGeom->refreshQuantities();
 
             const auto tIter1 = std::chrono::high_resolution_clock::now();
             const double iterMs = std::chrono::duration<double, std::milli>(tIter1 - tIter0).count();
@@ -1823,17 +2363,22 @@ namespace minimalmatching
             res.resampledAlignedShapes, res.subjectNames,
             opts.shapeSpace, lastGPA.referenceScale, opts.computeLOO);
 
-        // Keep template geometry exactly synchronized with ShapeModel.meanShape
-        for (Vertex v : res.templateMesh->vertices())
+        res.shapeModel.diagnosticOnly = res.diagnosticOnly;
+
+        // Keep template geometry synchronized with ShapeModel.meanShape unless fixedTemplate is enabled
+        if (!opts.fixedTemplate)
         {
-            const Eigen::Index vi = static_cast<Eigen::Index>(v.getIndex());
-            res.templateGeom->vertexPositions[v] = Vector3{
-                res.shapeModel.meanShape(vi, 0),
-                res.shapeModel.meanShape(vi, 1),
-                res.shapeModel.meanShape(vi, 2)
-            };
+            for (Vertex v : res.templateMesh->vertices())
+            {
+                const Eigen::Index vi = static_cast<Eigen::Index>(v.getIndex());
+                res.templateGeom->vertexPositions[v] = Vector3{
+                    res.shapeModel.meanShape(vi, 0),
+                    res.shapeModel.meanShape(vi, 1),
+                    res.shapeModel.meanShape(vi, 2)
+                };
+            }
+            res.templateGeom->refreshQuantities();
         }
-        res.templateGeom->refreshQuantities();
 
         const auto tTotal1 = std::chrono::high_resolution_clock::now();
         res.totalMs = std::chrono::duration<double, std::milli>(tTotal1 - tTotal0).count();
@@ -1847,13 +2392,30 @@ namespace minimalmatching
                                  const CohortAtlasOptions& opts)
     {
         if (!atlas.success || !atlas.templateMesh || !atlas.templateGeom) return false;
+        if (atlas.allIterQA.empty() || atlas.allIterQA.size() != static_cast<size_t>(atlas.completedOuterIterations)
+            || atlas.finalSubjectQA.size() != atlas.subjectNames.size()) return false;
+        bool diagnostic = atlas.diagnosticOnly || atlas.shapeModel.diagnosticOnly;
+        for (const auto& iteration : atlas.allIterQA)
+        {
+            if (iteration.size() != atlas.subjectNames.size()) return false;
+            for (const auto& q : iteration)
+                if (!evaluateSubjectQA(q).passed()) diagnostic = true;
+        }
+        for (const auto& q : atlas.finalSubjectQA)
+            if (!evaluateSubjectQA(q).passed()) diagnostic = true;
+        if (diagnostic && !opts.allowIncomplete) return false;
         namespace fs = std::filesystem;
-        const fs::path outRoot(outputDir);
+        PendingExport bundle(outputDir, "atlas_report.json", {
+            "atlas_template.vtk", "atlas_template.mrk.json", "atlas_template.fcsv", "atlas_template.pinned",
+            "ssm_model.json", "ssm_modes.bin", "pc_scores.csv", "subjects", "pca_modes"});
+        const auto& outRoot = bundle.directory();
         const fs::path subjDir = outRoot / "subjects";
         const fs::path modesDir = outRoot / "pca_modes";
         fs::create_directories(subjDir);
         fs::create_directories(modesDir);
-        std::set<std::string> writtenSubjectFiles, writtenModeFiles; // to spot files left by an earlier run
+        std::ofstream report(outRoot / "atlas_report.json", std::ios::trunc);
+        if (!report) return false;
+        std::set<std::string> writtenSubjectFiles;
 
         ManifoldSurfaceMesh& tMesh = *atlas.templateMesh;
         const size_t nVT = tMesh.nVertices();
@@ -1866,6 +2428,8 @@ namespace minimalmatching
             writeVTKSurfaceMesh(tMesh, *atlas.templateGeom, (outRoot / "atlas_template.vtk").string(),
                                 true, false, "implicit-minimal-surfaces Fréchet mean atlas template", &pd);
         }
+
+        writeTemplateGuides(outRoot, atlas);
 
         // Precompute shared binary VTK topology buffer once (read-only across parallel writers,
         // avoiding repeated SurfaceMesh callback registrations and polygon serialization).
@@ -1935,6 +2499,7 @@ namespace minimalmatching
             out.write(reinterpret_cast<const char*>(vecBuf.data()),
                       static_cast<std::streamsize>(vecBuf.size() * sizeof(float)));
             out << "\n";
+            out.close();
             if (!out)
             {
                 throw std::runtime_error("exportCohortAtlasBundle: write error on " + filename);
@@ -1976,7 +2541,6 @@ namespace minimalmatching
                 std::ostringstream fn;
                 fn << "mode_" << std::setw(2) << std::setfill('0') << (k + 1)
                    << (sign < 0 ? "_minus" : "_plus") << static_cast<int>(std::llround(sig)) << "sd.vtk";
-                writtenModeFiles.insert(fn.str());
                 modeTasks.push_back(ModeExportTask{k, sign, fn.str()});
             }
         }
@@ -1994,22 +2558,31 @@ namespace minimalmatching
         });
 
         // 4. Save SSM model JSON, binary basis, and PC scores CSV
-        saveShapeModel(atlas.shapeModel, outputDir);
+        saveShapeModel(atlas.shapeModel, outRoot.string());
 
         // 5. Write comprehensive atlas_report.json
         {
-            const std::string repPath = (outRoot / "atlas_report.json").string();
-            std::ofstream out(repPath);
-            if (!out) return false;
-            out << std::setprecision(8);
+            auto& out = report;
+            out << std::setprecision(17);
             out << "{\n";
+            out << "  \"registrationGate\": 2,\n";
+            writeGuideMetadata(out, atlas);
+            out << "  \"diagnosticOnly\": " << (diagnostic ? "true" : "false") << ",\n";
             out << "  \"nSubjects\": " << atlas.subjectNames.size() << ",\n";
             out << "  \"genus\": " << atlas.topologyCheck.expectedGenus << ",\n";
             out << "  \"nBoundaryLoops\": " << atlas.topologyCheck.expectedBoundaryLoops << ",\n";
             out << "  \"templateVertices\": " << nVT << ",\n";
             out << "  \"templateFaces\": " << tMesh.nFaces() << ",\n";
+            const std::string initTplName =
+                (atlas.initialTemplateIndex >= 0 &&
+                 static_cast<size_t>(atlas.initialTemplateIndex) < atlas.subjectNames.size())
+                    ? atlas.subjectNames[static_cast<size_t>(atlas.initialTemplateIndex)]
+                    : (!opts.templatePath.empty()
+                           ? std::filesystem::path(opts.templatePath).stem().string()
+                           : std::string("external_template"));
             out << "  \"initialTemplateIndex\": " << atlas.initialTemplateIndex << ",\n";
-            out << "  \"initialTemplateName\": \"" << jsonEscapeLocal(atlas.subjectNames[static_cast<size_t>(atlas.initialTemplateIndex)]) << "\",\n";
+            out << "  \"initialTemplateName\": \"" << jsonEscapeLocal(initTplName) << "\",\n";
+            out << "  \"nTemplateLandmarks\": " << atlas.templateLandmarkVertices.size() << ",\n";
             out << "  \"shapeSpace\": " << (atlas.shapeModel.shapeSpace ? "true" : "false") << ",\n";
             out << "  \"completedOuterIterations\": " << atlas.completedOuterIterations << ",\n";
             out << "  \"iterTemplateShiftMM\": [";
@@ -2026,21 +2599,24 @@ namespace minimalmatching
                 out << atlas.iterWallMs[i];
             }
             out << "],\n";
+            out << "  \"initializationHistory\": [";
+            bool firstInit = true;
+            for (const auto& iteration : atlas.allIterQA)
+                for (const auto& q : iteration)
+                {
+                    if (!firstInit) out << ",";
+                    firstInit = false;
+                    out << "\n    {";
+                    writeRegistration(out, q);
+                    out << "}";
+                }
+            out << "\n  ],\n";
             out << "  \"subjects\": [\n";
             for (size_t i = 0; i < atlas.finalSubjectQA.size(); ++i)
             {
                 const auto& q = atlas.finalSubjectQA[i];
-                out << "    {\"name\": \"" << jsonEscapeLocal(q.name)
-                    << "\", \"outerIter\": " << q.outerIter
-                    << ", \"usedWarmStart\": " << (q.usedWarmStart ? "true" : "false")
-                    << ", \"slicesUnique\": " << q.slicesUniqueA
-                    << ", \"slicesTotal\": " << q.slicesTotalA
-                    << ", \"missing\": " << q.missingA
-                    << ", \"invertedFaces\": " << q.invertedFacesA
-                    << ", \"totalFaces\": " << q.totalFacesA
-                    << ", \"symDirichlet\": " << q.symDirichletA
-                    << ", \"phiExact\": " << (q.phiExact ? "true" : "false")
-                    << ", \"qa\": " << registrationQAToJson(evaluateSubjectQA(q));
+                out << "    {";
+                writeRegistration(out, q);
                 if (i < atlas.subjectTransforms.size())
                 {
                     const auto& xf = atlas.subjectTransforms[i];
@@ -2062,32 +2638,13 @@ namespace minimalmatching
             out << "}\n";
         }
 
-        // Files from an earlier run with more subjects or modes are not overwritten and would be mistaken for
-        // part of this bundle. They are reported, not deleted.
-        {
-            std::vector<std::string> stale;
-            std::error_code ec;
-            for (const auto& item : fs::directory_iterator(subjDir, ec))
-            {
-                const std::string fn = item.path().filename().string();
-                if (item.is_regular_file(ec) && fn.rfind(".", 0) != 0 && !writtenSubjectFiles.count(fn))
-                    stale.push_back("subjects/" + fn);
-            }
-            for (const auto& item : fs::directory_iterator(modesDir, ec))
-            {
-                const std::string fn = item.path().filename().string();
-                if (item.is_regular_file(ec) && fn.rfind(".", 0) != 0 && !writtenModeFiles.count(fn))
-                    stale.push_back("pca_modes/" + fn);
-            }
-            if (!stale.empty())
-            {
-                std::sort(stale.begin(), stale.end());
-                std::cerr << "[CohortAtlas] Warning: " << stale.size() << " file(s) in " << outputDir
-                          << " were not written by this run and belong to an earlier one:";
-                for (const auto& f : stale) std::cerr << " " << f;
-                std::cerr << std::endl;
-            }
-        }
+        report.close();
+        if (!report) return false;
+
+        if (diagnosticAtlas(outRoot.string(), atlas.subjectNames, nVT) != diagnostic)
+            throw std::runtime_error("Exported registration evidence disagrees with atlas eligibility");
+        readAtlasGuides(outRoot.string());
+        bundle.publish();
         return true;
     }
 
@@ -2129,6 +2686,14 @@ namespace minimalmatching
             return out;
         }
 
+        const auto verdict = evaluateSubjectQA(reg.qa);
+        out.diagnosticOnly = model.diagnosticOnly || !verdict.passed();
+        if (out.diagnosticOnly && !opts.allowIncomplete)
+        {
+            out.qaRejected = true;
+            out.errorMessage = model.diagnosticOnly ? "Diagnostic atlas" : formatRegistrationQA(verdict, subjectName);
+            return out;
+        }
         const size_t nVT = templateMesh.nVertices();
         subjectGeom.requireVertexPositions();
         out.resampledRawShape.resize(static_cast<Eigen::Index>(nVT), 3);
@@ -2166,7 +2731,7 @@ namespace minimalmatching
             const std::string tplPath = (fs::path(atlasDir) / "atlas_template.vtk").string();
             MeshFileInfo tplInfo, subjInfo;
             auto [tplMesh, tplGeom] = readManifoldSurfaceMeshAuto(tplPath, &tplInfo);
-            ShapeModel model = loadShapeModel(atlasDir);
+            ShapeModel model = loadShapeModel(atlasDir, opts.allowIncomplete);
             auto [subjMesh, subjGeom] = readManifoldSurfaceMeshAuto(subjectMeshPath, &subjInfo);
 
             std::vector<size_t> subjOldToNew;
@@ -2176,12 +2741,32 @@ namespace minimalmatching
                 if (clean.modified) subjOldToNew = clean.oldToNewVertex;
             }
 
+            std::string effTplLmPath = templateLandmarkPath;
+            std::optional<AtlasTemplateGuides> autoGuides;
+            if (effTplLmPath.empty() && !subjectLandmarkPath.empty())
+            {
+                std::error_code ec;
+                const fs::path mrkCand = fs::path(atlasDir) / "atlas_template.mrk.json";
+                const fs::path pinCand = fs::path(atlasDir) / "atlas_template.pinned";
+                // Never silently substitute positional pins for named sites or an ordered markup.
+                const bool slicer = landmark_detail::endsWithLower(subjectLandmarkPath, ".json") ||
+                                    landmark_detail::endsWithLower(subjectLandmarkPath, ".fcsv");
+                autoGuides = readAtlasGuides(atlasDir);
+                const bool namedOrCurve = !autoGuides->labels.empty() || !autoGuides->curveType.empty();
+                if (autoGuides->groups.empty() || slicer != namedOrCurve)
+                    throw std::runtime_error("Atlas has no matching template landmark representation");
+                const fs::path& candidate = slicer ? mrkCand : pinCand;
+                if (!fs::is_regular_file(candidate, ec))
+                    throw std::runtime_error("Missing matching template landmarks: " + candidate.string());
+                effTplLmPath = candidate.string();
+            }
+
             std::vector<Landmark> lms;
-            if (templateLandmarkPath.empty() != subjectLandmarkPath.empty())
+            if (effTplLmPath.empty() != subjectLandmarkPath.empty())
             {
                 throw std::runtime_error("template and subject landmark files must be given together");
             }
-            if (!templateLandmarkPath.empty() && !subjectLandmarkPath.empty())
+            if (!effTplLmPath.empty() && !subjectLandmarkPath.empty())
             {
                 // The template lives in the atlas frame (centred, and rescaled in shape space). Fiducials placed
                 // on an original scan do not lie on it; the loader's distance check reports that instead of
@@ -2191,9 +2776,13 @@ namespace minimalmatching
                 lmOpts.meshCoordinateSystemB = subjInfo.coordinateSystem;
                 lmOpts.oldToNewVertexB = subjOldToNew.empty() ? nullptr : &subjOldToNew;
                 LandmarkLoadReport lmReport;
-                lms = loadLandmarksPairAuto(
-                    templateLandmarkPath, subjectLandmarkPath,
-                    *tplMesh, *tplGeom, *subjMesh, *subjGeom, 1.0, lmOpts, &lmReport);
+                lms = loadAtlasLandmarks(
+                    effTplLmPath, subjectLandmarkPath,
+                    *tplMesh, *tplGeom, *subjMesh, *subjGeom, lmOpts, lmReport);
+                if (autoGuides && (guideGroups(lms) != autoGuides->groups ||
+                                   lmReport.pairedLabels != autoGuides->labels ||
+                                   lmReport.curveType != autoGuides->curveType))
+                    throw std::runtime_error("Template guides disagree with the atlas report");
                 for (const std::string& w : lmReport.warnings)
                 {
                     std::cerr << "[Projection] Landmark warning: " << w << std::endl;
@@ -2205,8 +2794,16 @@ namespace minimalmatching
 
             if (out.success && !outputDir.empty())
             {
-                fs::create_directories(outputDir);
+                const auto& scores = out.projection;
+                if (!scores.scores.allFinite() || !scores.scoresInStdDevs.allFinite() ||
+                    !scores.alignedShape.allFinite() || !scores.reconstructedShape.allFinite() ||
+                    !std::isfinite(scores.alignment.scale) || !std::isfinite(scores.alignment.rmsError) ||
+                    !std::isfinite(scores.mahalanobisDist) || !std::isfinite(scores.meanResidualMM) ||
+                    !std::isfinite(scores.medianResidualMM) || !std::isfinite(scores.p95ResidualMM) ||
+                    !std::isfinite(scores.maxResidualMM) || !std::isfinite(out.registrationQA.symDirichletA))
+                    throw std::runtime_error("Cannot export a nonfinite projection");
                 const std::string stem = sanitizeFilenameStem(subjName);
+                PendingExport projection(outputDir, stem + "_projection.json", {stem + "_projected.vtk"});
                 const size_t nVT = tplMesh->nVertices();
 
                 // Export <subject>_projected.vtk (aligned subject with residual_mm & displacement_from_mean_mm POINT_DATA)
@@ -2226,47 +2823,50 @@ namespace minimalmatching
                 pd.vectors.push_back(VTKVectorField{"residual_vec", out.projection.residualVec});
 
                 writeVTKSurfaceMesh(*tplMesh, geomAligned,
-                                    (fs::path(outputDir) / (stem + "_projected.vtk")).string(),
+                                    (projection.directory() / (stem + "_projected.vtk")).string(),
                                     true, false, "implicit-minimal-surfaces out-of-sample projection", &pd);
 
                 // Export <subject>_projection.json
-                const std::string jsonPath = (fs::path(outputDir) / (stem + "_projection.json")).string();
+                const std::string jsonPath = (projection.directory() / (stem + "_projection.json")).string();
                 std::ofstream jout(jsonPath);
-                if (jout)
+                if (!jout) throw std::runtime_error("Cannot open projection report " + jsonPath);
+                jout << std::setprecision(17);
+                jout << "{\n";
+                jout << "  \"subjectName\": \"" << jsonEscapeLocal(subjName) << "\",\n";
+                jout << "  \"modelIdentity\": {\"schema\":\"ims-ssm1-sha256-v1\",\"sha256\":\""
+                     << model.ssmSha256 << "\",\"coordinates\":\""
+                     << (model.shapeSpace ? "gpa-shape-xyz" : "gpa-form-xyz")
+                     << "\",\"scores\":\"pcScoresMM-raw\",\"nModes\":" << model.nModes << "},\n";
+                jout << "  \"registrationGate\": 2,\n  ";
+                writeRegistration(jout, out.registrationQA);
+                jout << ",\n";
+                jout << "  \"procrustesScale\": " << out.projection.alignment.scale << ",\n";
+                jout << "  \"procrustesRmsMM\": " << out.projection.alignment.rmsError << ",\n";
+                jout << "  \"mahalanobisDist\": " << out.projection.mahalanobisDist << ",\n";
+                jout << "  \"meanResidualMM\": " << out.projection.meanResidualMM << ",\n";
+                jout << "  \"medianResidualMM\": " << out.projection.medianResidualMM << ",\n";
+                jout << "  \"p95ResidualMM\": " << out.projection.p95ResidualMM << ",\n";
+                jout << "  \"maxResidualMM\": " << out.projection.maxResidualMM << ",\n";
+                jout << "  \"diagnosticOnly\": " << (out.diagnosticOnly ? "true" : "false") << ",\n";
+                jout << "  \"pcScoresMM\": [";
+                for (Eigen::Index k = 0; k < out.projection.scores.size(); ++k)
                 {
-                    jout << std::setprecision(8);
-                    jout << "{\n";
-                    jout << "  \"subjectName\": \"" << jsonEscapeLocal(subjName) << "\",\n";
-                    jout << "  \"procrustesScale\": " << out.projection.alignment.scale << ",\n";
-                    jout << "  \"procrustesRmsMM\": " << out.projection.alignment.rmsError << ",\n";
-                    jout << "  \"mahalanobisDist\": " << out.projection.mahalanobisDist << ",\n";
-                    jout << "  \"meanResidualMM\": " << out.projection.meanResidualMM << ",\n";
-                    jout << "  \"medianResidualMM\": " << out.projection.medianResidualMM << ",\n";
-                    jout << "  \"p95ResidualMM\": " << out.projection.p95ResidualMM << ",\n";
-                    jout << "  \"maxResidualMM\": " << out.projection.maxResidualMM << ",\n";
-                    jout << "  \"pcScoresMM\": [";
-                    for (Eigen::Index k = 0; k < out.projection.scores.size(); ++k)
-                    {
-                        if (k > 0) jout << ", ";
-                        jout << out.projection.scores(k);
-                    }
-                    jout << "],\n";
-                    jout << "  \"pcScoresSD\": [";
-                    for (Eigen::Index k = 0; k < out.projection.scoresInStdDevs.size(); ++k)
-                    {
-                        if (k > 0) jout << ", ";
-                        jout << out.projection.scoresInStdDevs(k);
-                    }
-                    jout << "],\n";
-                    jout << "  \"slicesUnique\": " << out.registrationQA.slicesUniqueA << ",\n";
-                    jout << "  \"slicesTotal\": " << out.registrationQA.slicesTotalA << ",\n";
-                    jout << "  \"invertedFaces\": " << out.registrationQA.invertedFacesA << ",\n";
-                    jout << "  \"symDirichlet\": " << out.registrationQA.symDirichletA << ",\n";
-                    jout << "  \"phiExact\": " << (out.registrationQA.phiExact ? "true" : "false") << ",\n";
-                    jout << "  \"qa\": " << registrationQAToJson(evaluateSubjectQA(out.registrationQA)) << ",\n";
-                    jout << "  \"totalMs\": " << out.totalMs << "\n";
-                    jout << "}\n";
+                    if (k > 0) jout << ", ";
+                    jout << out.projection.scores(k);
                 }
+                jout << "],\n";
+                jout << "  \"pcScoresSD\": [";
+                for (Eigen::Index k = 0; k < out.projection.scoresInStdDevs.size(); ++k)
+                {
+                    if (k > 0) jout << ", ";
+                    jout << out.projection.scoresInStdDevs(k);
+                }
+                jout << "],\n";
+                jout << "  \"totalMs\": " << out.totalMs << "\n";
+                jout << "}\n";
+                jout.close();
+                if (!jout) throw std::runtime_error("Could not write projection report " + jsonPath);
+                projection.publish();
             }
         }
         catch (const std::exception& e)

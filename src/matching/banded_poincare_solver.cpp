@@ -1,3 +1,4 @@
+#include "matching/penalty_modes.h"
 #include "matching/banded_poincare_solver.h"
 
 #include "linebundle/singularity_locator.h"
@@ -186,8 +187,7 @@ namespace minimalmatching
         SparseMatrix<std::complex<double>> MA = geomA.vertexLumpedMassMatrix.cast<std::complex<double>>();
         SparseMatrix<std::complex<double>> MB = geomB.vertexLumpedMassMatrix.cast<std::complex<double>>();
 
-        Vector<std::complex<double>> psiA = geometrycentral::smallestEigenvectorPositiveDefinite(LA0, MA);
-        Vector<std::complex<double>> psiB = geometrycentral::smallestEigenvectorPositiveDefinite(LB0, MB);
+        auto [psiA, psiB] = penaltyScaleModes(LA0, MA, LB0, MB);
         const double denomA = (psiA.adjoint() * (MA * psiA))(0).real();
         const double denomB = (psiB.adjoint() * (MB * psiB))(0).real();
         const double lambdaA = (psiA.adjoint() * (LA0 * psiA))(0).real() / std::max(denomA, 1e-15);
@@ -1770,6 +1770,7 @@ namespace minimalmatching
                     for (uint32_t k = e0; k < e1; ++k) edgeToRIdx[bandedEdgesB[k].meshEdgeIdx] = k;
 
                     int netDeg = 0;
+                    bool sliceIntegral = true;
                     for (uint32_t fK = facePtrB[iA]; fK < facePtrB[iA + 1]; ++fK)
                     {
                         const FlatFace& ff = flatFacesB[bandedFacesB[fK]];
@@ -1783,9 +1784,11 @@ namespace minimalmatching
                             const std::complex<double> rho = (ff.s[c] > 0) ? rBase : std::conj(rBase);
                             indexTwoform += std::arg(zPtr[idV] * std::conj(rho * zPtr[idU]));
                         }
-                        netDeg += static_cast<int>(std::rint(indexTwoform / (2.0 * M_PI)));
+                        const CheckedWinding cw = roundCheckedWinding(indexTwoform / (2.0 * M_PI));
+                        if (!cw.integral) sliceIntegral = false;
+                        netDeg += cw.degree;
                     }
-                    if (netDeg == 1) ++localOk;
+                    if (sliceIntegral && netDeg == 1) ++localOk;
 
                     for (uint32_t k = r0; k < r1; ++k) vertToId[sliceColB[k]] = UINT32_MAX;
                     for (uint32_t k = e0; k < e1; ++k) edgeToRIdx[bandedEdgesB[k].meshEdgeIdx] = UINT32_MAX;
@@ -1818,6 +1821,7 @@ namespace minimalmatching
                     for (uint32_t k = e0; k < e1; ++k) edgeToRIdx[bandedEdgesA[k].meshEdgeIdx] = k;
 
                     int netDeg = 0;
+                    bool sliceIntegral = true;
                     for (uint32_t fK = facePtrA[iB]; fK < facePtrA[iB + 1]; ++fK)
                     {
                         const FlatFace& ff = flatFacesA[bandedFacesA[fK]];
@@ -1831,9 +1835,11 @@ namespace minimalmatching
                             const std::complex<double> rho = (ff.s[c] > 0) ? rBase : std::conj(rBase);
                             indexTwoform += std::arg(zPtr[idV] * std::conj(rho * zPtr[idU]));
                         }
-                        netDeg += static_cast<int>(std::rint(indexTwoform / (2.0 * M_PI)));
+                        const CheckedWinding cw = roundCheckedWinding(indexTwoform / (2.0 * M_PI));
+                        if (!cw.integral) sliceIntegral = false;
+                        netDeg += cw.degree;
                     }
-                    if (netDeg == 1) ++localOk;
+                    if (sliceIntegral && netDeg == 1) ++localOk;
 
                     for (uint32_t k = c0; k < c1; ++k) vertToId[sliceRowA[k]] = UINT32_MAX;
                     for (uint32_t k = e0; k < e1; ++k) edgeToRIdx[bandedEdgesA[k].meshEdgeIdx] = UINT32_MAX;
@@ -2268,7 +2274,10 @@ namespace minimalmatching
                             xi[c] = std::arg(zPtr[idV] * std::conj(rho * zPtr[idU]));
                             indexTwoform += xi[c];
                         }
-                        const int deg = static_cast<int>(std::rint(indexTwoform / (2.0 * M_PI)));
+                        const CheckedWinding cw = roundCheckedWinding(indexTwoform / (2.0 * M_PI));
+                        if (cw.residual > st.maxWindingResidual) st.maxWindingResidual = cw.residual;
+                        if (!cw.integral) st.nonIntegralWindingA++;
+                        const int deg = cw.degree;
                         if (deg != 0)
                         {
                             totalNonZero++;
@@ -2343,6 +2352,9 @@ namespace minimalmatching
             localStats.uniquePlusOneA += cs.uniquePlusOneA;
             localStats.negativeOnlyA += cs.negativeOnlyA;
             localStats.extraVortexSlicesA += cs.extraVortexSlicesA;
+            localStats.nonIntegralWindingA += cs.nonIntegralWindingA;
+            if (cs.maxWindingResidual > localStats.maxWindingResidual)
+                localStats.maxWindingResidual = cs.maxWindingResidual;
         }
 
         // B -> A banded extraction
@@ -2395,7 +2407,10 @@ namespace minimalmatching
                             xi[c] = std::arg(zPtr[idV] * std::conj(rho * zPtr[idU]));
                             indexTwoform += xi[c];
                         }
-                        const int deg = static_cast<int>(std::rint(indexTwoform / (2.0 * M_PI)));
+                        const CheckedWinding cw = roundCheckedWinding(indexTwoform / (2.0 * M_PI));
+                        if (cw.residual > st.maxWindingResidual) st.maxWindingResidual = cw.residual;
+                        if (!cw.integral) st.nonIntegralWindingB++;
+                        const int deg = cw.degree;
                         if (deg != 0)
                         {
                             totalNonZero++;
@@ -2470,6 +2485,9 @@ namespace minimalmatching
             localStats.uniquePlusOneB += cs.uniquePlusOneB;
             localStats.negativeOnlyB += cs.negativeOnlyB;
             localStats.extraVortexSlicesB += cs.extraVortexSlicesB;
+            localStats.nonIntegralWindingB += cs.nonIntegralWindingB;
+            if (cs.maxWindingResidual > localStats.maxWindingResidual)
+                localStats.maxWindingResidual = cs.maxWindingResidual;
         }
 
         const auto t1 = std::chrono::high_resolution_clock::now();

@@ -16,6 +16,7 @@ Subcommands:
 """
 
 import argparse
+import importlib.util
 import csv
 import json
 import os
@@ -24,22 +25,22 @@ import sys
 import numpy as np
 
 # Allow importing ims_stats_core directly from sibling houdini_hda/src
-_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-_CANDIDATE_SRC_DIRS = [
-    os.path.normpath(os.path.join(_THIS_DIR, "..", "houdini_hda", "src")),
-    os.path.normpath(os.path.join(_THIS_DIR, "..", "..", "houdini_hda", "src")),
-]
-for _d in _CANDIDATE_SRC_DIRS:
-    if os.path.isdir(_d) and _d not in sys.path:
-        sys.path.insert(0, _d)
-        break
-
-import ims_stats_core as core  # noqa: E402
+# Resolve exactly the statistics implementation shipped with this checkout.
+# An unrelated parent module or sys.modules cache must never decide eligibility.
+_CORE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                          "houdini_hda", "src", "ims_stats_core.py")
+_spec = importlib.util.spec_from_file_location("_ims_local_stats_core", _CORE_PATH)
+if _spec is None or _spec.loader is None or not os.path.isfile(_CORE_PATH):
+    raise ImportError(f"Missing checkout statistics module: {_CORE_PATH}")
+core = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(core)
 
 
 def _align_rows_to_bundle(bundle, raw_rows, covariate_names=None):
     """Match CSV design rows to bundle entries, returning (rows_inc, X_inc, inc_indices, cov_dict)."""
     by_name = {r["name"]: r for r in raw_rows}
+    if len(by_name) != len(raw_rows):
+        raise ValueError("Duplicate scan name in design CSV")
     rows_inc = []
     inc_indices = []
     for idx, ent in enumerate(bundle["entries"]):
@@ -135,14 +136,22 @@ def _cmd_group_stats(args):
 
 def _cmd_validate_ssm(args):
     bundle = core.load_atlas_bundle_from_disk(args.atlas_dir)
+    subjects = bundle["X_all"]
     subject_ids = None
     if args.csv:
         raw_rows = core.load_design_rows_from_csv_core(args.csv)
-        id_map = {r["name"]: r.get("subject_id", "") for r in raw_rows}
-        subject_ids = [id_map.get(ent["name"], "") for ent in bundle["entries"]]
+        names = {r["name"] for r in raw_rows}
+        if len(names) != len(raw_rows):
+            raise ValueError("Duplicate scan name in design CSV")
+        if any(e["name"] not in names for e in bundle["entries"]):
+            raise ValueError("Design CSV must cover the atlas. Mark exclusions explicitly.")
+        rows, subjects, _, _ = _align_rows_to_bundle(bundle, raw_rows)
+        subject_ids = [r["subject_id"] for r in rows]
+        if not all(subject_ids):
+            raise ValueError("validate-ssm requires a subject_id for each included scan when using --csv")
 
     triad = core.compute_ssm_validation_triad(
-        bundle["X_all"],
+        subjects,
         subject_ids=subject_ids,
         n_specificity_samples=args.samples,
         seed=args.seed,
@@ -215,18 +224,18 @@ def _cmd_classify_subject(args):
     if args.subject.lower().endswith(".json"):
         with open(args.subject, "r", encoding="utf-8") as f:
             data = json.load(f)
-        for key in ("pc_scores", "pcScores", "scores", "coefficients"):
-            if key in data and isinstance(data[key], list):
-                pc_scores = np.asarray(data[key], dtype=np.float64)
-                break
-        if pc_scores is None:
-            raise ValueError(f"Could not find pc_scores array in {args.subject}")
+        pc_scores = np.asarray(core.checked_projection_scores(data), dtype=np.float64)
+        identity = data["modelIdentity"]
     else:
         if not args.atlas_dir:
             raise ValueError("--atlas-dir is required when classifying a .vtk mesh directly.")
         mesh = core.read_vtk_polydata_standalone(args.subject)
         pts = mesh["points"]
         ssm = core.load_ssm_model_standalone(args.atlas_dir)
+        identity = ssm["modelIdentity"]
+        if os.path.realpath(args.subject) not in {
+                os.path.realpath(e["path"]) for e in core.checked_subject_entries(args.atlas_dir, ssm)}:
+            raise ValueError("For unseen subjects use the QA-checked projection JSON")
         mean_pts = ssm["meanShape"]
         if pts.shape != mean_pts.shape:
             raise ValueError(
@@ -236,7 +245,7 @@ def _cmd_classify_subject(args):
         modes_flat = ssm["modes"].reshape(ssm["nModes"], -1)
         pc_scores = modes_flat @ diff
 
-    res = core.score_projected_subject(pc_scores, clf)
+    res = core.score_projected_subject(pc_scores, clf, model_identity=identity)
     print(core.format_classification_report(res))
 
     if args.out:
@@ -278,7 +287,7 @@ def build_parser():
 
     p_val = sub.add_parser("validate-ssm", help="Compute 3-metric SSM Validation Triad (Compactness, Generalization, Specificity).")
     p_val.add_argument("--atlas-dir", required=True)
-    p_val.add_argument("--csv", default="", help="Optional design CSV with subject_id column for LOSO Generalization.")
+    p_val.add_argument("--csv", default="", help="Optional complete design CSV. Include a subject_id for every included scan, and mark exclusions with include=0.")
     p_val.add_argument("--samples", type=int, default=200, help="Monte Carlo samples for Specificity.")
     p_val.add_argument("--seed", type=int, default=42)
     p_val.add_argument("--out", default="", help="Output CSV path (default: <atlas_dir>/ssm_validation_triad.csv).")
@@ -292,7 +301,7 @@ def build_parser():
 
     p_cl = sub.add_parser("classify-subject", help="Score an out-of-sample projected subject against group_classifier.json.")
     p_cl.add_argument("--classifier", required=True, help="Path to group_classifier.json.")
-    p_cl.add_argument("--subject", required=True, help="Path to projection report JSON (with pc_scores) or resampled .vtk mesh.")
+    p_cl.add_argument("--subject", required=True, help="Projection JSON with model identity and raw pcScoresMM, or an atlas training VTK.")
     p_cl.add_argument("--atlas-dir", default="", help="Atlas directory (required only when --subject is a .vtk mesh).")
     p_cl.add_argument("--out", default="", help="Optional output JSON path.")
     p_cl.set_defaults(func=_cmd_classify_subject)

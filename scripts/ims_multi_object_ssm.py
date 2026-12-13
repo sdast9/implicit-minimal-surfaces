@@ -8,6 +8,7 @@ inter-object relative pose / coupling.
 """
 
 import argparse
+import importlib.util
 import csv
 import json
 import os
@@ -16,17 +17,15 @@ import sys
 
 import numpy as np
 
-_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-_CANDIDATE_SRC_DIRS = [
-    os.path.normpath(os.path.join(_THIS_DIR, "..", "houdini_hda", "src")),
-    os.path.normpath(os.path.join(_THIS_DIR, "..", "..", "houdini_hda", "src")),
-]
-for _d in _CANDIDATE_SRC_DIRS:
-    if os.path.isdir(_d) and _d not in sys.path:
-        sys.path.insert(0, _d)
-        break
-
-import ims_stats_core as core  # noqa: E402
+# Resolve exactly the statistics implementation shipped with this checkout.
+# An unrelated parent module or sys.modules cache must never decide eligibility.
+_CORE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                          "houdini_hda", "src", "ims_stats_core.py")
+_spec = importlib.util.spec_from_file_location("_ims_local_stats_core", _CORE_PATH)
+if _spec is None or _spec.loader is None or not os.path.isfile(_CORE_PATH):
+    raise ImportError(f"Missing checkout statistics module: {_CORE_PATH}")
+core = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(core)
 
 
 def _umeyama_align(src, dst, allow_scale=True):
@@ -53,105 +52,70 @@ def _umeyama_align(src, dst, allow_scale=True):
 
 def _run_shared_gpa(X_raw, allow_scale=True, max_iters=15, tol=1e-6):
     """Run Generalized Procrustes Analysis across (N, V, 3) assemblies."""
-    N, V, _ = X_raw.shape
-    X = X_raw.astype(np.float64).copy()
-    for i in range(N):
-        X[i] -= np.mean(X[i], axis=0)
-        if allow_scale:
-            cs = float(np.sqrt(np.sum(X[i] * X[i])))
-            if cs > 1e-12:
-                X[i] /= cs
-
-    mean_shape = np.mean(X, axis=0)
-    if allow_scale:
-        cs_m = float(np.sqrt(np.sum(mean_shape * mean_shape)))
-        if cs_m > 1e-12:
-            mean_shape /= cs_m
-
-    mean_raw_cs = float(np.mean([
-        np.sqrt(np.sum((X_raw[i] - np.mean(X_raw[i], axis=0)) ** 2))
-        for i in range(N)
-    ]))
-
-    transforms = []
+    raw = np.asarray(X_raw, dtype=np.float64)
+    if raw.ndim != 3 or raw.shape[2] != 3 or not len(raw) or not np.isfinite(raw).all():
+        raise ValueError("Expected finite (N, V, 3) joint coordinates")
+    centered = raw - raw.mean(axis=1, keepdims=True)
+    sizes = np.linalg.norm(centered, axis=(1, 2))
+    if np.any(sizes <= 1e-12) or not np.isfinite(sizes).all():
+        raise ValueError("Degenerate assembly")
+    ref_scale = float(sizes.mean())
+    # A real assembly is a stable initial frame even if raw poses cancel.
+    ref = centered[0] * (ref_scale / sizes[0] if allow_scale else 1.0)
     for _ in range(max_iters):
-        new_X = np.empty_like(X)
-        cur_tf = []
-        for i in range(N):
-            al, s, R, t = _umeyama_align(X[i], mean_shape, allow_scale=allow_scale)
-            new_X[i] = al
-            cur_tf.append({"scale": float(s), "rotation": R.reshape(-1).tolist(), "translation": t.tolist()})
-        new_mean = np.mean(new_X, axis=0)
+        next_ref = np.mean([_umeyama_align(x, ref, allow_scale)[0] for x in raw], axis=0)
+        next_ref -= next_ref.mean(axis=0)
+        size = np.linalg.norm(next_ref)
+        if not np.isfinite(size) or size <= 1e-12:
+            raise ValueError("Degenerate joint reference")
         if allow_scale:
-            cs_m = float(np.sqrt(np.sum(new_mean * new_mean)))
-            if cs_m > 1e-12:
-                new_mean /= cs_m
-        shift = float(np.linalg.norm(new_mean - mean_shape))
-        X = new_X
-        mean_shape = new_mean
-        transforms = cur_tf
-        if shift < tol:
+            next_ref *= ref_scale / size
+        change = np.linalg.norm(next_ref - ref) / np.linalg.norm(ref)
+        ref = next_ref
+        if change < tol:
             break
+    else:
+        raise ValueError("Joint Procrustes alignment did not converge")
 
-    if allow_scale and mean_raw_cs > 1e-12:
-        X = X * mean_raw_cs
-        mean_shape = mean_shape * mean_raw_cs
-
-    return X, mean_shape, transforms, mean_raw_cs
+    # Each exported transform maps the original points directly to the final
+    # frame. The normalized reference is generally not the sample PCA mean.
+    aligned = np.empty_like(raw)
+    transforms = []
+    for i, shape in enumerate(raw):
+        aligned[i], s, R, t = _umeyama_align(shape, ref, allow_scale)
+        if not np.isfinite(s) or s <= 1e-12:
+            raise ValueError("Noninvertible Procrustes scale")
+        transforms.append({"scale": s, "rotation": R.ravel().tolist(), "translation": t.tolist()})
+    return aligned, aligned.mean(axis=0), transforms, ref_scale
 
 
 def _invert_procrustes(pts, tf):
     """Invert forward Procrustes transform y = s R x + t -> x = (1/s) R^T (y - t)."""
-    if not isinstance(tf, dict):
-        return pts
-    s = float(tf.get("scale", 1.0))
-    if abs(s) < 1e-12:
-        s = 1.0
-    R_raw = tf.get("rotation")
-    t_raw = tf.get("translation", [0.0, 0.0, 0.0])
-    if R_raw is None or len(R_raw) != 9:
-        return pts
-    R = np.asarray(R_raw, dtype=np.float64).reshape(3, 3)
-    t = np.asarray(t_raw, dtype=np.float64).reshape(3)
+    if not isinstance(tf, dict) or not {"scale", "rotation", "translation"} <= tf.keys():
+        raise ValueError("Missing complete Procrustes transform")
+    s = float(tf["scale"])
+    R = np.asarray(tf["rotation"], dtype=np.float64).reshape(3, 3)
+    t = np.asarray(tf["translation"], dtype=np.float64)
+    if (not np.isfinite(s) or s <= 1e-12 or t.shape != (3,) or not np.isfinite(t).all()
+            or not np.allclose(R.T @ R, np.eye(3), atol=1e-6, rtol=0)
+            or np.linalg.det(R) <= 0):
+        raise ValueError("Invalid Procrustes transform")
     return ((pts - t) @ R) / s
 
 
 def _load_part_atlas(part_name, part_dir, invert_procrustes=True):
     """Load per-subject resampled meshes and transforms for one anatomical part."""
-    tpl_path = os.path.join(part_dir, "atlas_template.vtk")
-    if not os.path.isfile(tpl_path):
-        raise FileNotFoundError(f"Missing atlas_template.vtk in part '{part_name}': {part_dir}")
-    tpl_mesh = core.read_vtk_polydata_standalone(tpl_path)
-    faces = tpl_mesh["faces"]
-
-    tf_by_subj = {}
-    rep_path = os.path.join(part_dir, "atlas_report.json")
-    if os.path.isfile(rep_path):
-        with open(rep_path, "r", encoding="utf-8") as f:
-            rep = json.load(f)
-        for rec in rep.get("subjects", []):
-            name = rec.get("name") or rec.get("subject") or ""
-            if name and isinstance(rec.get("procrustesTransform"), dict):
-                tf_by_subj[name] = rec["procrustesTransform"]
-
-    subj_dir = os.path.join(part_dir, "subjects")
-    if not os.path.isdir(subj_dir):
-        raise FileNotFoundError(f"Missing subjects/ folder in part '{part_name}': {part_dir}")
-
-    meshes = {}
-    for fname in sorted(os.listdir(subj_dir)):
-        if not fname.endswith("_resampled.vtk"):
-            continue
-        sname = fname[:-len("_resampled.vtk")]
-        pts = core.read_vtk_polydata_standalone(os.path.join(subj_dir, fname))["points"]
-        if invert_procrustes and sname in tf_by_subj:
-            pts = _invert_procrustes(pts, tf_by_subj[sname])
-        meshes[sname] = pts
-
-    if not meshes:
-        raise ValueError(f"No *_resampled.vtk meshes found in {subj_dir}")
-
-    return {"name": part_name, "dir": part_dir, "faces": faces, "meshes": meshes}
+    bundle = core.load_atlas_bundle_from_disk(part_dir)
+    meshes, qa = {}, {}
+    for entry, pts in zip(bundle["entries"], bundle["X_all"]):
+        name = entry["name"]
+        transform = entry["report"].get("procrustesTransform")
+        if invert_procrustes:
+            pts = _invert_procrustes(pts, transform)
+        meshes[name] = pts
+        qa[name] = entry["report"]["qa"]
+    return {"name": part_name, "dir": part_dir, "faces": bundle["tmpl"]["faces"],
+            "meshes": meshes, "qa": qa}
 
 
 def _write_ssm_modes_bin(
@@ -244,11 +208,16 @@ def build_multi_object_ssm(
     pw_var = np.sum(disp_sq, axis=0) / max(N - 1, 1)
     pw_rms = np.sqrt(np.mean(disp_sq, axis=0))
 
+    if any(os.path.lexists(os.path.join(out_dir, filename)) for filename in
+           ("atlas_report.json", "ssm_modes.bin", "atlas_template.vtk", "subjects",
+            "pca_modes", "joint_mean.vtk", "joint_pc_scores.csv", "joint_ssm_model.json",
+            "ssm_model.json")):
+        raise FileExistsError("Use a fresh output directory for the joint atlas")
     os.makedirs(out_dir, exist_ok=True)
     subj_out_dir = os.path.join(out_dir, "subjects")
-    os.makedirs(subj_out_dir, exist_ok=True)
+    os.makedirs(subj_out_dir)
     modes_dir = os.path.join(out_dir, "pca_modes")
-    os.makedirs(modes_dir, exist_ok=True)
+    os.makedirs(modes_dir)
 
     mean_scalars = {"part_id": part_id_arr, "rms_displacement_mm": pw_rms}
     core.write_vtk_polydata_standalone(os.path.join(out_dir, "joint_mean.vtk"), mean_pts, faces_all, scalars=mean_scalars)
@@ -294,22 +263,26 @@ def build_multi_object_ssm(
     with open(os.path.join(out_dir, "ssm_model.json"), "w", encoding="utf-8") as f:
         json.dump(model_json, f, indent=2)
 
-    atlas_report = {
-        "subjects": [
-            {"name": shared[i], "procrustesTransform": gpa_transforms[i]}
-            for i in range(N)
-        ]
-    }
-    with open(os.path.join(out_dir, "atlas_report.json"), "w", encoding="utf-8") as f:
-        json.dump(atlas_report, f, indent=2)
-
+    atlas_report = {"multiPart": True, "partsChecked": True, "jointGate": 2,
+                    "parts": part_offsets, "subjects": []}
+    for i, name in enumerate(shared):
+        warnings = [f"{p['name']}: {msg}" for p in parts
+                    for msg in p["qa"][name].get("warnings", [])]
+        warn = any(p["qa"][name]["status"] == "WARN" for p in parts)
+        atlas_report["subjects"].append({
+            "name": name, "procrustesTransform": gpa_transforms[i],
+            "qa": {"status": "WARN" if warn else "PASS", "failures": [], "warnings": warnings}
+        })
     scores_csv = os.path.join(out_dir, "joint_pc_scores.csv")
-    with open(scores_csv, "w", newline="", encoding="utf-8") as f:
+    with open(scores_csv, "x", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["subject"] + [f"PC{k + 1}" for k in range(K_max)])
         for i, sname in enumerate(shared):
             w.writerow([sname] + [f"{float(scores[i, k]):.6f}" for k in range(K_max)])
 
+    # Readers require the report. Write it only after all model files have closed.
+    with open(os.path.join(out_dir, "atlas_report.json"), "x", encoding="utf-8") as f:
+        json.dump(atlas_report, f, indent=2)
     return model_json
 
 

@@ -41,6 +41,7 @@ namespace minimalmatching
 
     struct ShapeModel
     {
+        bool diagnosticOnly = false;
         bool shapeSpace = true; // true = rigid + isotropic scale; false = Form Space (rigid only)
         size_t nVertices = 0;
         size_t nSubjects = 0;
@@ -60,6 +61,7 @@ namespace minimalmatching
         std::vector<double> pointwiseVariance; // (V) trace of 3x3 sample covariance at each vertex
         std::vector<double> pointwiseRmsDisp;  // (V) sqrt(mean_i ||x_i[v] - mean[v]||^2)
         std::vector<LOOGeneralizationEntry> looGeneralization; // populated when N >= 3
+        std::string ssmSha256; // present only for models loaded from an exact SSM1 binary
     };
 
     struct ShapeProjectionResult
@@ -127,7 +129,7 @@ namespace minimalmatching
 
     // Save/load ShapeModel metadata (ssm_model.json), binary basis (ssm_modes.bin), and pc_scores.csv.
     void saveShapeModel(const ShapeModel& model, const std::string& outputDir);
-    ShapeModel loadShapeModel(const std::string& atlasDir);
+    ShapeModel loadShapeModel(const std::string& atlasDir, bool allowIncomplete = false);
 
     // Continuous surface morphing between two shapes sharing template connectivity (Linear or ARAP).
     // ARAP interpolates per-triangle polar rotations via SO(3) SLERP + linear stretch and solves

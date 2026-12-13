@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "tests/synthetic_meshes.h"
 #include "tests/validation_metrics.h"
 
@@ -2570,7 +2571,13 @@ static bool runPhase2A()
 
     bool allPass = true;
 
-    const std::string bonesDir = "/Users/stevenabramowitch/Downloads/deformetrica_alt/bones";
+    const char* external = std::getenv("IMS_BONES_DIR");
+    if (!external || !*external)
+    {
+        std::cerr << "This stage needs the optional fitted-mesh fixtures. Set IMS_BONES_DIR." << std::endl;
+        return false;
+    }
+    const std::string bonesDir = external;
     const std::string bonePathA = bonesDir + "/BONE model (fitted).vtk";
     const std::string bonePathB = bonesDir + "/BONE model (fitted) 2.vtk";
 
@@ -3533,7 +3540,13 @@ static bool runPhase2B()
 
     bool allPass = true;
 
-    const std::string bonesDir = "/Users/stevenabramowitch/Downloads/deformetrica_alt/bones";
+    const char* external = std::getenv("IMS_BONES_DIR");
+    if (!external || !*external)
+    {
+        std::cerr << "This stage needs the optional fitted-mesh fixtures. Set IMS_BONES_DIR." << std::endl;
+        return false;
+    }
+    const std::string bonesDir = external;
     const std::string bonePathA = bonesDir + "/BONE model (fitted).vtk";
     const std::string bonePathB = bonesDir + "/BONE model (fitted) 2.vtk";
 
@@ -4332,7 +4345,13 @@ static bool runPhase3(const std::string& argv0)
     std::cout << "============================================================" << std::endl;
 
     bool allPass = true;
-    const std::string bonesDir = "/Users/stevenabramowitch/Downloads/deformetrica_alt/bones";
+    const char* external = std::getenv("IMS_BONES_DIR");
+    if (!external || !*external)
+    {
+        std::cerr << "This stage needs the optional fitted-mesh fixtures. Set IMS_BONES_DIR." << std::endl;
+        return false;
+    }
+    const std::string bonesDir = external;
     const std::string bonePathA = bonesDir + "/BONE model (fitted).vtk";
     const std::string bonePathB = bonesDir + "/BONE model (fitted) 2.vtk";
 

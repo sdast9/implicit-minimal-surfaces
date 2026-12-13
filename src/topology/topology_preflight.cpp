@@ -455,8 +455,10 @@ namespace minimalmatching
             }
             if (anyMultiComp)
             {
-                oss << "Hint: pass --keep-largest-component to strip detached island components automatically.\n";
+                oss << "Review separate shells first. --keep-largest-component keeps only the component "
+                       "with the most faces and may discard anatomy. It cannot repair extra tunnels.\n";
             }
+            oss << "Review the segmentations and confirm the same anatomical openings before solving.\n";
         }
         chk.diagnosticSummary = oss.str();
         return chk;

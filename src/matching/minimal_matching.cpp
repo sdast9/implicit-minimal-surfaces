@@ -1,3 +1,4 @@
+#include "matching/penalty_modes.h"
 #include "minimal_matching.h"
 #include "matching/spectral_initializer.h"
 
@@ -105,6 +106,8 @@ namespace minimalmatching
             diag.phiRepaired = (phiRes.repairedColsAtoB > 0 || phiRes.repairedColsBtoA > 0) &&
                                !phiRes.rawReverseConsistent;
             diag.phiRepairedCols = phiRes.repairedColsAtoB + phiRes.repairedColsBtoA;
+            diag.phiRawReverseChecked = true;
+            diag.phiRawReverseConsistent = phiRes.rawReverseConsistent;
         }
 
         // Records the rigid pose search of PROCRUSTES mode.
@@ -137,6 +140,8 @@ namespace minimalmatching
                 // The inferred map is not the one used, so how it was obtained is not a caveat on the result.
                 diag.phiRepaired = false;
                 diag.phiRepairedCols = 0;
+                diag.phiRawReverseChecked = false;
+                diag.phiRawReverseConsistent = true;
             }
             if (!explicitPhiActive || phiRes.PhiAtoB.size() == 0 || phiRes.PhiAtoB == activePhi) return;
             diag.explicitPhiDisagrees = true;
@@ -1044,8 +1049,7 @@ namespace minimalmatching
         SparseMatrix<std::complex<double>> MA = massMatrixReal_A.cast<std::complex<double>>();
         SparseMatrix<std::complex<double>> MB = massMatrixReal_B.cast<std::complex<double>>();
 
-        Vector<std::complex<double>> psi_A = geometrycentral::smallestEigenvectorPositiveDefinite(LA0, MA);
-        Vector<std::complex<double>> psi_B = geometrycentral::smallestEigenvectorPositiveDefinite(LB0, MB);
+        auto [psi_A, psi_B] = penaltyScaleModes(LA0, MA, LB0, MB);
         double denomA = (psi_A.adjoint() * (MA * psi_A))(0).real();
         double denomB = (psi_B.adjoint() * (MB * psi_B))(0).real();
         double lambda_A = (psi_A.adjoint() * (LA0 * psi_A))(0).real() / std::max(denomA, 1e-15);
@@ -1394,8 +1398,8 @@ namespace minimalmatching
         massMatrixReal_A = geometry_A.vertexLumpedMassMatrix;
         massMatrixReal_B = geometry_B.vertexLumpedMassMatrix;
 
-        geometrycentral::Vector<std::complex<double>> psi_A = geometrycentral::smallestEigenvectorPositiveDefinite(connectionLaplacian_A, massMatrix_A);
-        geometrycentral::Vector<std::complex<double>> psi_B = geometrycentral::smallestEigenvectorPositiveDefinite(connectionLaplacian_B, massMatrix_B);
+        auto [psi_A, psi_B] = penaltyScaleModes(connectionLaplacian_A, massMatrix_A,
+                                                  connectionLaplacian_B, massMatrix_B);
 
         double lambda_A = (psi_A.adjoint() * (connectionLaplacian_A * psi_A))(0).real();
         double lambda_B = (psi_B.adjoint() * (connectionLaplacian_B * psi_B))(0).real();
@@ -2123,6 +2127,8 @@ namespace minimalmatching
                 (chosen.phiRes.repairedColsAtoB > 0 || chosen.phiRes.repairedColsBtoA > 0) &&
                 !chosen.phiRes.rawReverseConsistent;
             lastInitDiagnostics.phiRepairedCols = chosen.phiRes.repairedColsAtoB + chosen.phiRes.repairedColsBtoA;
+            lastInitDiagnostics.phiRawReverseChecked = true;
+            lastInitDiagnostics.phiRawReverseConsistent = chosen.phiRes.rawReverseConsistent;
             noteExplicitPhiDisagreementImpl("autoInitialization", chosen.phiRes,
                                             poincareBundle.isBuilt() && homologyMapExplicitlySet,
                                             poincareBundle.isBuilt() ? poincareBundle.homologyMap() : Eigen::MatrixXi(),
@@ -2178,11 +2184,13 @@ namespace minimalmatching
             *outPhiResult = chosen.phiRes;
         }
 
-        // In 0-landmark Full-Auto mode on g >= 1 anatomy, extract up to 14 well-spread,
-        // mutually-bijective, salient-curvature soft auto-anchors (weight 0.90) from the winning
-        // correspondence to anchor extrinsic ridges/crests (preventing tangential minimal-surface
-        // drift across broad smooth genus-0 regions like iliac wings).
-        if (solverLandmarks.empty() && surfaceGenus >= 1 && canLocalRefine &&
+        // In 0-landmark Full-Auto mode (or opt-in --supplement-auto-anchors with sparse user landmarks)
+        // on g >= 1 anatomy, extract up to 14 total well-spread, mutually-bijective, salient-curvature
+        // soft auto-anchors (weight 0.82) from the winning correspondence to anchor extrinsic ridges/crests
+        // (preventing tangential minimal-surface drift across broad smooth genus-0 regions like iliac wings).
+        const bool wantAutoAnchors =
+            solverLandmarks.empty() || (options.supplementAutoAnchors && solverLandmarks.size() < 14);
+        if (wantAutoAnchors && surfaceGenus >= 1 && canLocalRefine &&
             chosen.topoTier >= 2 && chosen.geomMetrics.flipFraction < 0.20)
         {
             SurfaceMesh& extMeshA = extrinsic_geometry_A.mesh;
@@ -2195,6 +2203,41 @@ namespace minimalmatching
             const double hA = std::max(1e-12, extrinsic_geometry_A.meshLengthScale);
             const double hB = std::max(1e-12, extrinsic_geometry_B.meshLengthScale);
             const size_t nVA = extMeshA.nVertices();
+
+            std::vector<Vector3> userLmPosA;
+            double userExclRad2 = 0.0;
+            if (!solverLandmarks.empty())
+            {
+                Vector3 bbMin{std::numeric_limits<double>::infinity(),
+                              std::numeric_limits<double>::infinity(),
+                              std::numeric_limits<double>::infinity()};
+                Vector3 bbMax{-std::numeric_limits<double>::infinity(),
+                              -std::numeric_limits<double>::infinity(),
+                              -std::numeric_limits<double>::infinity()};
+                for (Vertex v : extMeshA.vertices())
+                {
+                    const Vector3 p = extrinsic_geometry_A.vertexPositions[v];
+                    bbMin.x = std::min(bbMin.x, p.x); bbMax.x = std::max(bbMax.x, p.x);
+                    bbMin.y = std::min(bbMin.y, p.y); bbMax.y = std::max(bbMax.y, p.y);
+                    bbMin.z = std::min(bbMin.z, p.z); bbMax.z = std::max(bbMax.z, p.z);
+                }
+                const double diagA = (bbMax - bbMin).norm();
+                const double exclRad = std::max(4.0 * hA, 0.12 * diagA);
+                userExclRad2 = exclRad * exclRad;
+
+                userLmPosA.reserve(solverLandmarks.size());
+                for (const Landmark& lm : solverLandmarks)
+                {
+                    for (const SurfacePoint& sp : lm.pt_A)
+                    {
+                        if (sp.type == SurfacePointType::Vertex)
+                        {
+                            userLmPosA.push_back(
+                                extrinsic_geometry_A.vertexPositions[extMeshA.vertex(sp.vertex.getIndex())]);
+                        }
+                    }
+                }
+            }
 
             std::vector<size_t> mapAB(nVA, 0), mapBA(extMeshB.nVertices(), 0);
             for (Vertex v : mesh_A.vertices()) mapAB[v.getIndex()] = chosen.vMapAtoB[v].getIndex();
@@ -2214,6 +2257,15 @@ namespace minimalmatching
                 const size_t j = mapAB[i];
                 const size_t iBack = mapBA[j];
                 const Vector3 pA = extrinsic_geometry_A.vertexPositions[extMeshA.vertex(i)];
+                if (!userLmPosA.empty())
+                {
+                    bool tooCloseToUser = false;
+                    for (const Vector3& up : userLmPosA)
+                    {
+                        if ((pA - up).norm2() < userExclRad2) { tooCloseToUser = true; break; }
+                    }
+                    if (tooCloseToUser) continue;
+                }
                 const Vector3 pBack = extrinsic_geometry_A.vertexPositions[extMeshA.vertex(iBack)];
                 if ((pBack - pA).norm() > 1.15 * hA) continue;
 
@@ -2276,30 +2328,63 @@ namespace minimalmatching
                 std::vector<AnchorCand> pool(cands.begin() + static_cast<std::ptrdiff_t>(skipTop),
                                              cands.begin() + static_cast<std::ptrdiff_t>(poolEnd));
 
-                const size_t kTarget = std::min<size_t>(14, pool.size());
+                const size_t maxAdd = solverLandmarks.empty()
+                    ? size_t{14}
+                    : ((solverLandmarks.size() < 14) ? (14 - solverLandmarks.size()) : size_t{0});
+                const size_t kTarget = std::min(maxAdd, pool.size());
                 std::vector<size_t> pickedIdx;
                 pickedIdx.reserve(kTarget);
-                pickedIdx.push_back(0);
 
                 std::vector<double> minD2(pool.size(), std::numeric_limits<double>::infinity());
-                for (size_t k = 1; k < kTarget; ++k)
+                if (kTarget > 0)
                 {
-                    const Vector3 lastP = extrinsic_geometry_A.vertexPositions[extMeshA.vertex(pool[pickedIdx.back()].vA)];
-                    size_t bestC = 0;
-                    double bestD2 = -1.0;
-                    for (size_t c = 0; c < pool.size(); ++c)
+                    if (userLmPosA.empty())
                     {
-                        const Vector3 pc = extrinsic_geometry_A.vertexPositions[extMeshA.vertex(pool[c].vA)];
-                        const double d2 = (pc - lastP).norm2();
-                        if (d2 < minD2[c]) minD2[c] = d2;
-                        if (minD2[c] > bestD2)
+                        pickedIdx.push_back(0);
+                    }
+                    else
+                    {
+                        size_t firstBestC = 0;
+                        double firstBestD2 = -1.0;
+                        for (size_t c = 0; c < pool.size(); ++c)
                         {
-                            bestD2 = minD2[c];
-                            bestC = c;
+                            const Vector3 pc = extrinsic_geometry_A.vertexPositions[extMeshA.vertex(pool[c].vA)];
+                            for (const Vector3& up : userLmPosA)
+                            {
+                                const double d2 = (pc - up).norm2();
+                                if (d2 < minD2[c]) minD2[c] = d2;
+                            }
+                            if (minD2[c] > firstBestD2)
+                            {
+                                firstBestD2 = minD2[c];
+                                firstBestC = c;
+                            }
+                        }
+                        if (firstBestD2 > (9.0 * hA * hA))
+                        {
+                            pickedIdx.push_back(firstBestC);
                         }
                     }
-                    if (bestD2 <= (9.0 * hA * hA)) break; // enforce >= 3h separation between auto-anchors
-                    pickedIdx.push_back(bestC);
+
+                    for (size_t k = pickedIdx.size(); k < kTarget && !pickedIdx.empty(); ++k)
+                    {
+                        const Vector3 lastP = extrinsic_geometry_A.vertexPositions[extMeshA.vertex(pool[pickedIdx.back()].vA)];
+                        size_t bestC = 0;
+                        double bestD2 = -1.0;
+                        for (size_t c = 0; c < pool.size(); ++c)
+                        {
+                            const Vector3 pc = extrinsic_geometry_A.vertexPositions[extMeshA.vertex(pool[c].vA)];
+                            const double d2 = (pc - lastP).norm2();
+                            if (d2 < minD2[c]) minD2[c] = d2;
+                            if (minD2[c] > bestD2)
+                            {
+                                bestD2 = minD2[c];
+                                bestC = c;
+                            }
+                        }
+                        if (bestD2 <= (9.0 * hA * hA)) break; // enforce >= 3h separation between auto-anchors
+                        pickedIdx.push_back(bestC);
+                    }
                 }
 
                 std::vector<Landmark> autoLms;
@@ -2314,11 +2399,22 @@ namespace minimalmatching
                 }
                 if (!autoLms.empty())
                 {
-                    setLandmarks(autoLms);
+                    if (solverLandmarks.empty())
+                    {
+                        setLandmarks(autoLms);
+                    }
+                    else
+                    {
+                        std::vector<Landmark> combinedLms = landmarks;
+                        combinedLms.insert(combinedLms.end(), autoLms.begin(), autoLms.end());
+                        setLandmarks(combinedLms);
+                    }
+                    lastInitDiagnostics.autoAnchorCount = autoLms.size();
                     if (outAutoAnchors != nullptr) *outAutoAnchors = autoLms;
                     if (options.verbose)
                     {
                         std::cout << "[AutoInit] Extracted " << autoLms.size()
+                                  << (solverLandmarks.empty() ? "" : " supplementary")
                                   << " soft salient auto-anchors (pool=" << pool.size()
                                   << ", flip=" << chosen.geomMetrics.flipFraction << ")" << std::endl;
                     }
@@ -2891,7 +2987,10 @@ namespace minimalmatching
                                 xi[c] = std::arg(slicePsi[v] / (rho * slicePsi[u]));
                                 indexTwoform += xi[c];
                             }
-                            const int degree = static_cast<int>(std::rint(indexTwoform / (2.0 * M_PI)));
+                            const CheckedWinding cw = roundCheckedWinding(indexTwoform / (2.0 * M_PI));
+                            if (cw.residual > st.maxWindingResidual) st.maxWindingResidual = cw.residual;
+                            if (!cw.integral) st.nonIntegralWindingA++;
+                            const int degree = cw.degree;
                             if (degree != 0)
                             {
                                 totalNonZeroFaces++;
@@ -2954,6 +3053,9 @@ namespace minimalmatching
                 localStats.uniquePlusOneA += cs.uniquePlusOneA;
                 localStats.extraVortexSlicesA += cs.extraVortexSlicesA;
                 localStats.negativeOnlyA += cs.negativeOnlyA;
+                localStats.nonIntegralWindingA += cs.nonIntegralWindingA;
+                if (cs.maxWindingResidual > localStats.maxWindingResidual)
+                    localStats.maxWindingResidual = cs.maxWindingResidual;
             }
 
             // B -> A slices (Pass 1: parallel extraction; Pass 2: neighbor-coherence tie-breaking)
@@ -3003,7 +3105,10 @@ namespace minimalmatching
                                 xi[c] = std::arg(zCol[v] / (rho * zCol[u]));
                                 indexTwoform += xi[c];
                             }
-                            const int degree = static_cast<int>(std::rint(indexTwoform / (2.0 * M_PI)));
+                            const CheckedWinding cw = roundCheckedWinding(indexTwoform / (2.0 * M_PI));
+                            if (cw.residual > st.maxWindingResidual) st.maxWindingResidual = cw.residual;
+                            if (!cw.integral) st.nonIntegralWindingB++;
+                            const int degree = cw.degree;
                             if (degree != 0)
                             {
                                 totalNonZeroFaces++;
@@ -3066,6 +3171,9 @@ namespace minimalmatching
                 localStats.uniquePlusOneB += cs.uniquePlusOneB;
                 localStats.extraVortexSlicesB += cs.extraVortexSlicesB;
                 localStats.negativeOnlyB += cs.negativeOnlyB;
+                localStats.nonIntegralWindingB += cs.nonIntegralWindingB;
+                if (cs.maxWindingResidual > localStats.maxWindingResidual)
+                    localStats.maxWindingResidual = cs.maxWindingResidual;
             }
 
             if (stats != nullptr) *stats = localStats;
@@ -3114,7 +3222,10 @@ namespace minimalmatching
                 index_twoform += faceCurv;
                 index_twoform /= 2. * M_PI;
 
-                int degree = static_cast<int>(std::rint(index_twoform));
+                const CheckedWinding cw = roundCheckedWinding(index_twoform);
+                if (cw.residual > localStats.maxWindingResidual) localStats.maxWindingResidual = cw.residual;
+                if (!cw.integral) localStats.nonIntegralWindingA++;
+                int degree = cw.degree;
                 if (degree != 0 && degree != +1 && options.verbose)
                     std::cerr << "Found a singularity on face " << v_A << " x " << f_B << " with degree = " << degree << std::endl;
 
@@ -3196,7 +3307,10 @@ namespace minimalmatching
                 index_twoform += faceCurv;
                 index_twoform /= 2. * M_PI;
 
-                int degree = static_cast<int>(std::rint(index_twoform));
+                const CheckedWinding cw = roundCheckedWinding(index_twoform);
+                if (cw.residual > localStats.maxWindingResidual) localStats.maxWindingResidual = cw.residual;
+                if (!cw.integral) localStats.nonIntegralWindingB++;
+                int degree = cw.degree;
                 if (degree != 0 && degree != +1 && options.verbose)
                     std::cerr << "Found a singularity on face " << f_A << " x " << v_B << " with degree = " << degree << std::endl;
 
@@ -3311,7 +3425,12 @@ namespace minimalmatching
             index_twoform += quadCurv;
             index_twoform /= 2. * M_PI;
 
-            int degree = static_cast<int>(std::rint(index_twoform));
+            const CheckedWinding cw = roundCheckedWinding(index_twoform);
+            if (!cw.integral)
+            {
+                throw std::runtime_error("extractEdgeCorrespondence: non-integral or non-finite quad winding");
+            }
+            int degree = cw.degree;
             if (degree != 0 && options.verbose)
                 std::cerr << "Found a singularity on edge-edge face " << e_A << " x " << e_B << " with degree = " << degree << std::endl;
 

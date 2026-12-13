@@ -18,9 +18,12 @@ namespace minimalmatching
 
     struct RegistrationQAThresholds
     {
-        double minUniqueSliceFraction = 0.99;  // slices (one per source vertex) with exactly one +1 vortex
-        double maxInvertedFaceFraction = 0.01; // source faces whose image is flipped or collapsed
-        bool requirePhiExact = true;           // genus >= 1: the map must induce the homology map it was solved with
+        double minUniqueSliceFraction = 0.99;      // slices (one per source vertex) with exactly one +1 vortex
+        double maxInvertedFaceFraction = 0.01;     // source faces whose image is flipped or collapsed
+        bool requirePhiExact = true;                // genus >= 1: the map must induce the homology map it was solved with
+        bool requirePhiRawReverseConsistent = true; // genus >= 1: raw reverse consistency required for PASS (and post-opt raw reverse consistency required to pass)
+        double maxPhiRepairedColFraction = 0.25;    // genus >= 1: max fraction of 2g columns repaired before pre-opt failure becomes hard FAIL even with post-opt confirmation
+        double phiNearbyBetterRelMargin = 0.05;     // genus >= 1: warn if a nearby symplectic Phi lowers Hodge distortion by > 5%
     };
 
     // Counts describing one registration. Fields that do not apply to a code path keep their defaults.
@@ -32,9 +35,11 @@ namespace minimalmatching
         // Slices of A x B, one per source vertex.
         size_t nSlicesA = 0, uniqueA = 0, missingA = 0;
         size_t nSlicesB = 0, uniqueB = 0, missingB = 0;
-        bool haveSideB = true; // the atlas evaluates template -> subject only
+        bool haveSideB = true;
         // Slices holding only a -1 vortex: the position reported for them is not a correspondence.
         size_t negativeOnlyA = 0, negativeOnlyB = 0;
+        // Faces whose discrete winding number (index_twoform / (2*pi)) was non-integral or non-finite.
+        size_t nonIntegralWindingA = 0, nonIntegralWindingB = 0;
 
         // Mapped triangles.
         size_t facesA = 0, invertedA = 0;
@@ -43,6 +48,14 @@ namespace minimalmatching
         // Homology map, genus >= 1.
         bool phiChecked = false;
         bool phiExact = false;
+        bool phiRawReverseChecked = false;
+        bool phiRawReverseConsistent = true;
+        bool phiPostOptRawReverseChecked = false;
+        bool phiPostOptRawReverseConsistent = true;
+        bool phiNearbyChecked = false;
+        double phiHodgeDistortion = 0.0;
+        double phiBestNearbyHodgeDistortion = 0.0;
+        std::string phiBestNearbySource;
 
         // Coarse-to-fine winding gate: slices whose band did not enclose net winding +1 before the fine solve.
         bool stokesChecked = false;
@@ -79,9 +92,17 @@ namespace minimalmatching
 
         inline void checkSide(const char* side, size_t nSlices, size_t unique, size_t missing, size_t faces,
                               size_t inverted, size_t stokesFailed, bool stokesChecked, size_t uncapMissing,
-                              size_t negativeOnly, const RegistrationQAThresholds& th, RegistrationQAVerdict& v)
+                              size_t negativeOnly, size_t nonIntegralWinding, const RegistrationQAThresholds& th,
+                              RegistrationQAVerdict& v)
         {
             std::ostringstream os;
+            if (nonIntegralWinding > 0)
+            {
+                os << nonIntegralWinding << " face winding calculation" << (nonIntegralWinding == 1 ? "" : "s")
+                   << " on side " << side << " were non-integral or non-finite";
+                v.failures.push_back(os.str());
+                os.str("");
+            }
             if (negativeOnly > 0)
             {
                 os << negativeOnly << " of " << nSlices << " slices of " << side
@@ -132,11 +153,11 @@ namespace minimalmatching
     {
         RegistrationQAVerdict v;
         qa_detail::checkSide("A", in.nSlicesA, in.uniqueA, in.missingA, in.facesA, in.invertedA, in.stokesFailedA,
-                             in.stokesChecked, in.uncapMissingA, in.negativeOnlyA, th, v);
+                             in.stokesChecked, in.uncapMissingA, in.negativeOnlyA, in.nonIntegralWindingA, th, v);
         if (in.haveSideB)
         {
             qa_detail::checkSide("B", in.nSlicesB, in.uniqueB, in.missingB, in.facesB, in.invertedB, in.stokesFailedB,
-                                 in.stokesChecked, in.uncapMissingB, in.negativeOnlyB, th, v);
+                                 in.stokesChecked, in.uncapMissingB, in.negativeOnlyB, in.nonIntegralWindingB, th, v);
         }
 
         if (in.genus >= 1 && in.phiChecked && !in.phiExact)
@@ -145,6 +166,46 @@ namespace minimalmatching
                 "the computed map does not induce the homology map it was solved with (phiExact = false); "
                 "at least one handle may be matched in the wrong class";
             (th.requirePhiExact ? v.failures : v.warnings).push_back(msg);
+        }
+        if (in.genus >= 1 && in.phiPostOptRawReverseChecked && !in.phiPostOptRawReverseConsistent)
+        {
+            const std::string msg =
+                "the final optimized correspondence failed the raw reverse-consistency check (Phi_BA * Phi_AB != I before repair); "
+                "at least one handle may be mismatched";
+            (th.requirePhiRawReverseConsistent ? v.failures : v.warnings).push_back(msg);
+        }
+        if (in.genus >= 1 && in.phiRawReverseChecked && !in.phiRawReverseConsistent)
+        {
+            const int maxAllowedRepaired =
+                std::max(2, static_cast<int>(std::ceil(th.maxPhiRepairedColFraction * 2.0 * static_cast<double>(in.genus))));
+            const bool confirmedPostOpt =
+                in.phiPostOptRawReverseChecked && in.phiPostOptRawReverseConsistent &&
+                (!in.phiChecked || in.phiExact) &&
+                (in.phiRepairedCols <= maxAllowedRepaired);
+            if (confirmedPostOpt)
+            {
+                v.warnings.push_back(
+                    "the initial homology map failed pre-repair reverse consistency (Phi_BA * Phi_AB != I), "
+                    "but symplectic repair and post-optimization reverse consistency succeeded; inspect repaired handles");
+            }
+            else
+            {
+                const std::string msg =
+                    "the inferred homology map failed the raw reverse-consistency check (Phi_BA * Phi_AB != I before repair); "
+                    "at least one handle may be mismatched";
+                (th.requirePhiRawReverseConsistent ? v.failures : v.warnings).push_back(msg);
+            }
+        }
+        if (in.genus >= 1 && in.phiNearbyChecked && in.phiHodgeDistortion > 0.0 &&
+            in.phiBestNearbyHodgeDistortion > 0.0 &&
+            in.phiBestNearbyHodgeDistortion < (1.0 - th.phiNearbyBetterRelMargin) * in.phiHodgeDistortion)
+        {
+            std::ostringstream os;
+            os << std::fixed << std::setprecision(4)
+               << "a nearby symplectic homology map (" << (in.phiBestNearbySource.empty() ? "candidate" : in.phiBestNearbySource)
+               << ") has strictly lower harmonic distortion (" << in.phiBestNearbyHodgeDistortion
+               << " vs " << in.phiHodgeDistortion << "); the active Phi may contain a Dehn twist or handle mismatch";
+            v.warnings.push_back(os.str());
         }
         if (in.phiRepaired)
         {

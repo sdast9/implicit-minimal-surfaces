@@ -11,6 +11,7 @@
 
 #include <Eigen/Dense>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,7 +36,10 @@ namespace minimalmatching
         int warmStartBandRings = 5;          // tighter band for warm-started iter >= 2
         size_t denseThresholdVertices = 2500;// use CoarseToFine when g >= 1 && maxV > threshold
         int templateIndex = -1;              // -1 = auto medoid selection
-        std::string templatePath = "";       // optional explicit template mesh path
+        std::string templatePath = "";       // optional explicit template mesh path (cohort member or external file)
+        std::string templateLandmarkPath = ""; // optional landmark file for external template mesh
+        bool fixedTemplate = false;          // if true, keep template fixed (1 registration pass, no Frechet mean template update)
+        bool supplementAutoAnchors = false;  // opt-in soft auto-anchors outside user landmarks
         int exportPcaModes = 5;
         double pcaExportSigma = 2.0;
         double doubleWellCoeff = 20.0;
@@ -46,6 +50,9 @@ namespace minimalmatching
         double earlyStopShiftInEdges = 0.05;
         bool allowEarlyStopAfterIter1 = false; // true = allow stopping after iter 1 if shift < threshold
         bool computeLOO = true;
+        // Explicit diagnostic runs may retain complete maps that fail QA. Their output
+        // cannot be used as a normal atlas, even if a later iteration passes.
+        bool allowIncomplete = false;
 
         // Explicit unit-norm penalty schedule (--eps / --eps-schedule). Empty = automatic: the
         // resolution-aware schedule for genus >= 1 and the fixed coefficient 100 for genus 0.
@@ -58,28 +65,52 @@ namespace minimalmatching
         std::string name;
         int outerIter = 1;
         bool usedWarmStart = false;
+        std::string initialization = "none"; // actual initializer, identity or warm
+        size_t autoAnchorCount = 0;
         bool succeeded = false;
         bool phiExact = false;
         bool phiSymplectic = false;
         size_t slicesUniqueA = 0;
         size_t slicesTotalA = 0;
         size_t missingA = 0;
+        size_t cappedMissingA = 0, cappedMissingB = 0;
+        std::vector<OptimizerStage> optimizerStages;
         size_t invertedFacesA = 0;
         size_t totalFacesA = 0;
         double symDirichletA = 0.0;
+        size_t slicesUniqueB = 0, slicesTotalB = 0, missingB = 0;
+        size_t invertedFacesB = 0, totalFacesB = 0, negativeOnlyB = 0;
         double runtimeMs = 0.0;
         std::string errorMessage;
 
         // Inputs to the shared quality gate (utilities/registration_qa.h).
         int genus = 0;              // genus of the closed (capped) surface that was solved
         size_t nLandmarks = 0;      // landmark pairs supplied by the user for this subject
+        struct NamedSite
+        {
+            std::string label;
+            size_t vertexA, vertexB;
+            double snapDistanceA, snapDistanceB;
+        };
+        std::vector<NamedSite> namedSites;
+        std::vector<std::string> coarseFiducialWarnings;
         bool stokesChecked = false; // true when the coarse-to-fine winding check ran
         size_t stokesFailedA = 0;   // template-side slices that failed it
         size_t stokesFailedB = 0;   // subject-side slices that failed it
         size_t negativeOnlyA = 0;   // template-side slices holding only a -1 vortex
+        size_t nonIntegralWindingA = 0;
+        size_t nonIntegralWindingB = 0;
         bool poseAmbiguous = false; // the initializer found several equally good poses (symmetric shape)
         bool phiRepaired = false;   // the homology map needed repair and has no independent confirmation
         int phiRepairedCols = 0;
+        bool phiRawReverseChecked = false;
+        bool phiRawReverseConsistent = true;
+        bool phiPostOptRawReverseChecked = false;
+        bool phiPostOptRawReverseConsistent = true;
+        bool phiNearbyChecked = false;
+        double phiHodgeDistortion = 0.0;
+        double phiBestNearbyHodgeDistortion = 0.0;
+        std::string phiBestNearbySource;
         bool reflectionFitsBetter = false; // a mirrored pose fits better than every rotation
     };
 
@@ -92,7 +123,15 @@ namespace minimalmatching
         RegistrationQAInput in;
         in.genus = q.genus;
         in.nLandmarks = q.nLandmarks;
-        in.haveSideB = false;
+        in.haveSideB = true;
+        in.nSlicesB = q.slicesTotalB;
+        in.uniqueB = q.slicesUniqueB;
+        in.missingB = q.missingB;
+        in.facesB = q.totalFacesB;
+        in.invertedB = q.invertedFacesB;
+        in.negativeOnlyB = q.negativeOnlyB;
+        in.nonIntegralWindingB = q.nonIntegralWindingB;
+        in.stokesFailedB = q.stokesFailedB;
         in.nSlicesA = q.slicesTotalA;
         in.uniqueA = q.slicesUniqueA;
         in.missingA = q.missingA;
@@ -100,7 +139,16 @@ namespace minimalmatching
         in.invertedA = q.invertedFacesA;
         in.phiChecked = (q.genus >= 1) && q.succeeded;
         in.phiExact = q.phiExact;
+        in.phiRawReverseChecked = q.phiRawReverseChecked;
+        in.phiRawReverseConsistent = q.phiRawReverseConsistent;
+        in.phiPostOptRawReverseChecked = q.phiPostOptRawReverseChecked;
+        in.phiPostOptRawReverseConsistent = q.phiPostOptRawReverseConsistent;
+        in.phiNearbyChecked = q.phiNearbyChecked;
+        in.phiHodgeDistortion = q.phiHodgeDistortion;
+        in.phiBestNearbyHodgeDistortion = q.phiBestNearbyHodgeDistortion;
+        in.phiBestNearbySource = q.phiBestNearbySource;
         in.negativeOnlyA = q.negativeOnlyA;
+        in.nonIntegralWindingA = q.nonIntegralWindingA;
         in.poseAmbiguous = q.poseAmbiguous;
         in.phiRepaired = q.phiRepaired;
         in.phiRepairedCols = q.phiRepairedCols;
@@ -108,13 +156,18 @@ namespace minimalmatching
         in.stokesChecked = q.stokesChecked;
         in.stokesFailedA = q.stokesFailedA;
         RegistrationQAVerdict v = evaluateRegistrationQA(in, th);
-        if (q.stokesChecked && q.stokesFailedB > 0)
-        {
-            // Only the template -> subject direction is resampled, but a failed check in the reverse
-            // direction means the two directions disagree somewhere.
-            v.failures.push_back("the winding check failed on " + std::to_string(q.stokesFailedB) +
-                                 " slices in the subject -> template direction");
-        }
+        v.warnings.insert(v.warnings.end(), q.coarseFiducialWarnings.begin(), q.coarseFiducialWarnings.end());
+        if (q.succeeded && (!q.slicesTotalA || !q.slicesTotalB || !q.totalFacesA || !q.totalFacesB))
+            v.failures.push_back("missing bidirectional registration diagnostics");
+        if (q.cappedMissingA || q.cappedMissingB)
+            v.failures.push_back("missing capped correspondences (A=" + std::to_string(q.cappedMissingA) +
+                                 ", B=" + std::to_string(q.cappedMissingB) + ")");
+        if (q.succeeded && q.initialization != "identity" && q.optimizerStages.empty())
+            v.failures.push_back("no optimizer completion record");
+        for (const auto& step : q.optimizerStages)
+            if (!step.completed())
+                v.failures.push_back(step.stage + " optimizer " + step.reason() + " (ret=" +
+                                     std::to_string(step.ret) + ", epsilon=" + std::to_string(step.epsilon) + ")");
         if (!q.succeeded && v.failures.empty())
         {
             v.failures.push_back(q.errorMessage.empty() ? std::string("registration did not complete") : q.errorMessage);
@@ -126,6 +179,8 @@ namespace minimalmatching
     {
         bool success = false;
         std::string errorMessage;
+        bool qaRejected = false;
+        bool diagnosticOnly = false;
         CohortTopologyCheck topologyCheck;
 
         int initialTemplateIndex = 0;
@@ -135,7 +190,12 @@ namespace minimalmatching
 
         std::unique_ptr<geometrycentral::surface::ManifoldSurfaceMesh> templateMesh;
         std::unique_ptr<geometrycentral::surface::VertexPositionGeometry> templateGeom;
+        std::vector<size_t> templateLandmarkVertices; // 0-based vertex indices on templateMesh (exported as atlas_template.mrk.json/.pinned)
 
+        std::vector<std::vector<size_t>> templateLandmarkGroups; // one ordered group per point or curve
+        std::vector<std::string> templateLandmarkLabels; // in group order for named fiducials only
+        std::string templateCurveType; // for a Slicer Curve or ClosedCurve
+        std::optional<SubjectRegistrationQA> seedRegistration;
         std::vector<std::string> subjectNames;
         std::vector<Eigen::MatrixXd> resampledRawShapes;     // (V_T x 3) in each subject's native space
         std::vector<Eigen::MatrixXd> resampledAlignedShapes; // (V_T x 3) in GPA atlas space
@@ -153,6 +213,8 @@ namespace minimalmatching
         bool success = false;
         std::string errorMessage;
         std::string subjectName;
+        bool qaRejected = false;
+        bool diagnosticOnly = false;
         SubjectRegistrationQA registrationQA;
         Eigen::MatrixXd resampledRawShape; // (V_T x 3) in subject's native space
         ShapeProjectionResult projection;
