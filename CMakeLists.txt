@@ -131,3 +131,9 @@ install(
         ARCHIVE DESTINATION lib
         RUNTIME DESTINATION bin
         LIBRARY DESTINATION lib)
+
+option(IMS_ENABLE_CHECKS "Register synthetic IMS checks with CTest" OFF)
+if(IMS_ENABLE_CHECKS)
+    enable_testing()
+    add_subdirectory(tests/repro)
+endif()
