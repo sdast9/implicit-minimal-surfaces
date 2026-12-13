@@ -439,76 +439,9 @@ def populate_geo_from_mesh(geo, points, faces, scalars=None, vectors=None, color
 # ---------------------------------------------------------------------------
 
 def load_ssm_model(atlas_dir):
-    """Load ssm_modes.bin (SSM1 format) + optional ssm_model.json from atlas_dir."""
-    bin_path = os.path.join(atlas_dir, "ssm_modes.bin")
-    if not os.path.isfile(bin_path):
-        raise FileNotFoundError(f"ssm_modes.bin not found in {atlas_dir}")
+    """Use the shared SSM1 reader so HDA and CLI derive identical model identities."""
+    return load_ssm_model_standalone(atlas_dir)
 
-    with open(bin_path, "rb") as f:
-        magic = f.read(4)
-        if magic != b"SSM1":
-            raise ValueError(f"Invalid ssm_modes.bin magic header: {magic!r}")
-        nV, nSub, nM = struct.unpack("<III", f.read(12))
-        ss_flag = struct.unpack("<B", f.read(1))[0]
-        ref_scale = struct.unpack("<d", f.read(8))[0]
-
-        subject_names = []
-        for _ in range(nSub):
-            slen = struct.unpack("<I", f.read(4))[0]
-            subject_names.append(f.read(slen).decode("utf-8", errors="replace") if slen else "")
-
-        mean_shape = np.frombuffer(f.read(3 * nV * 8), dtype="<f8").reshape(nV, 3).copy()
-        pw_var = np.frombuffer(f.read(nV * 8), dtype="<f8").copy()
-        pw_rms = np.frombuffer(f.read(nV * 8), dtype="<f8").copy()
-
-        if nM > 0:
-            # Eigen column-major (3V x nM) -> C-order (nM, nV, 3)
-            modes = np.frombuffer(f.read(3 * nV * nM * 8), dtype="<f8").reshape(nM, nV, 3).copy()
-            eigenvalues = np.frombuffer(f.read(nM * 8), dtype="<f8").copy()
-            explained = np.frombuffer(f.read(nM * 8), dtype="<f8").copy()
-            cumulative = np.frombuffer(f.read(nM * 8), dtype="<f8").copy()
-            pc_scores = np.frombuffer(f.read(nSub * nM * 8), dtype="<f8").reshape(nM, nSub).T.copy()
-            std_devs = np.sqrt(np.maximum(0.0, eigenvalues))
-        else:
-            modes = np.zeros((0, nV, 3), dtype=np.float64)
-            eigenvalues = np.zeros((0,), dtype=np.float64)
-            explained = np.zeros((0,), dtype=np.float64)
-            cumulative = np.zeros((0,), dtype=np.float64)
-            pc_scores = np.zeros((nSub, 0), dtype=np.float64)
-            std_devs = np.zeros((0,), dtype=np.float64)
-
-    json_meta = {}
-    json_path = os.path.join(atlas_dir, "ssm_model.json")
-    if os.path.isfile(json_path):
-        try:
-            with open(json_path, "r", encoding="utf-8") as jf:
-                json_meta = json.load(jf)
-        except Exception:
-            pass
-
-    return {
-        "nVertices": int(nV),
-        "nSubjects": int(nSub),
-        "nModes": int(nM),
-        "shapeSpace": bool(ss_flag),
-        "referenceScale": float(ref_scale),
-        "subjectNames": subject_names,
-        "meanShape": mean_shape,
-        "pointwiseVariance": pw_var,
-        "pointwiseRmsDisp": pw_rms,
-        "modes": modes,             # (nM, nV, 3)
-        "eigenvalues": eigenvalues, # (nM,)
-        "stdDevs": std_devs,        # (nM,)
-        "explained": explained,
-        "cumulative": cumulative,
-        "pcScores": pc_scores,      # (nSub, nM)
-        "meta": json_meta,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Landmark (.pinned, .mrk.json, .fcsv) helpers
-# ---------------------------------------------------------------------------
 
 def parse_point_selection_string(pattern, max_points):
     """Parse Houdini point selection string (e.g. '12 45 90-92') preserving order."""

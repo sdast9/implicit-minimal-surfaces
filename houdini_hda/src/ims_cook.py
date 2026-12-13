@@ -45,7 +45,7 @@ def _cached_ssm(node, atlas_dir):
     bin_path = os.path.join(atlas_dir, "ssm_modes.bin")
     if not os.path.isfile(bin_path):
         return None
-    mtime = os.path.getmtime(bin_path)
+    mtime = (os.stat(bin_path).st_mtime_ns, os.stat(os.path.join(atlas_dir, "atlas_report.json")).st_mtime_ns)
     full_key = f"{node.path()}::ssm"
     c = _cache()
     entry = c.get(full_key)
@@ -77,6 +77,64 @@ def _procrustes_align_np(src, ref, allow_scale=False):
         scale = 1.0
     t = mu_r - scale * (R @ mu_s)
     return scale * (src @ R.T) + t
+
+
+_SCALAR_LEGEND_META = {
+    "displacement_mm": ("Displacement", "mm", "sequential"),
+    "mapped_valid": ("Mapped Valid", "0/1", "sequential"),
+    "rms_displacement_mm": ("RMS Displacement", "mm", "sequential"),
+    "pointwise_variance": ("Pointwise Variance", "mm^2", "sequential"),
+    "mode_displacement_mm": ("Mode Displacement", "mm", "sequential"),
+    "residual_mm": ("Projection Residual", "mm", "sequential"),
+}
+
+
+def _show_filenames(node):
+    p = node.parm("label_show_filenames")
+    return bool(p.eval()) if p is not None else True
+
+
+def _short_label(name, show_fn=True, max_len=28):
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    if not show_fn:
+        s = os.path.splitext(os.path.basename(s))[0]
+    if len(s) > max_len:
+        return s[: max_len - 3] + "..."
+    return s
+
+
+def _geo_top_anchor(src_geo, lift=0.08):
+    if src_geo is None or len(src_geo.points()) == 0:
+        return None
+    bb = src_geo.boundingBox()
+    lo = bb.minvec()
+    hi = bb.maxvec()
+    corners = np.array([[lo[0], lo[1], lo[2]], [hi[0], hi[1], hi[2]]], dtype=np.float64)
+    return bbox_top_anchor(corners, lift=lift)
+
+
+def _stamp_scalar_legend(geo, scalars, color_key, title=None, units=None, palette=None):
+    if not color_key or color_key == "none" or not scalars or color_key not in scalars:
+        stamp_legend_meta(geo, active=False)
+        return
+    arr = np.asarray(scalars[color_key], dtype=np.float64)
+    if arr.size == 0:
+        stamp_legend_meta(geo, active=False)
+        return
+    vmin = float(np.min(arr))
+    vmax = float(np.max(arr))
+    meta_t, meta_u, meta_p = _SCALAR_LEGEND_META.get(color_key, (color_key, "", "sequential"))
+    stamp_legend_meta(
+        geo,
+        active=True,
+        title=title if title is not None else meta_t,
+        units=units if units is not None else meta_u,
+        vmin=vmin,
+        vmax=vmax,
+        palette=palette if palette is not None else meta_p,
+    )
 
 
 def _append_landmark_overlay(geo, node, src_geo_a, src_geo_b, include_a=True, include_b=False):
@@ -128,6 +186,106 @@ def _append_landmark_overlay(geo, node, src_geo_a, src_geo_b, include_a=True, in
             poly.addVertex(p1)
 
 
+def _append_atlas_landmark_overlay(geo, node, atlas_dir=None, pts_override=None, view="inputs"):
+    """Draw cohort picked landmarks (inputs view) or exported atlas landmarks (template/pca views)."""
+    if not node.evalParm("show_landmarks"):
+        return
+    if geo.findPointAttrib("Cd") is None:
+        geo.addAttrib(hou.attribType.Point, "Cd", (0.75, 0.75, 0.75))
+
+    palette = [
+        (1.0, 0.85, 0.10), (0.15, 0.88, 1.0), (1.0, 0.35, 0.55),
+        (0.35, 1.0, 0.45), (0.95, 0.55, 0.15), (0.75, 0.45, 1.0),
+    ]
+
+    if view == "inputs":
+        _per_idx, _per_name, groups = _collect_atlas_multiparm_landmarks(node)
+        if not groups:
+            return
+        inputs = [inp for inp in node.inputs() if inp is not None]
+        for gi, grp in enumerate(groups):
+            col = palette[gi % len(palette)]
+            anchors = []
+            for s_idx, _s_name, idxs in grp["picks"]:
+                if not (0 <= s_idx < len(inputs)):
+                    continue
+                src_geo = inputs[s_idx].geometry()
+                if src_geo is None or len(src_geo.points()) == 0:
+                    continue
+                valid_idxs = [vi for vi in idxs if 0 <= vi < len(src_geo.points())]
+                if not valid_idxs:
+                    continue
+                if len(valid_idxs) >= 2:
+                    poly = geo.createPolygon(is_closed=False)
+                    for vi in valid_idxs:
+                        pt = geo.createPoint()
+                        pt.setPosition(src_geo.point(vi).position())
+                        pt.setAttribValue("Cd", col)
+                        poly.addVertex(pt)
+                else:
+                    pt = geo.createPoint()
+                    pt.setPosition(src_geo.point(valid_idxs[0]).position())
+                    pt.setAttribValue("Cd", col)
+                anchors.append(src_geo.point(valid_idxs[0]).position())
+            if len(anchors) >= 2:
+                poly = geo.createPolygon(is_closed=False)
+                for pos in anchors:
+                    pt = geo.createPoint()
+                    pt.setPosition(pos)
+                    pt.setAttribValue("Cd", (0.2, 1.0, 0.3))
+                    poly.addVertex(pt)
+        return
+
+    if not atlas_dir:
+        return
+    pin_path = os.path.join(atlas_dir, "atlas_template.pinned")
+    mrk_path = os.path.join(atlas_dir, "atlas_template.mrk.json")
+    lm_coords = []
+    if os.path.isfile(pin_path) and pts_override is not None and len(pts_override) > 0:
+        try:
+            with open(pin_path, "r", encoding="utf-8") as f:
+                for ln in f:
+                    ln = ln.strip()
+                    if not ln or ln.startswith("#"):
+                        continue
+                    toks = [int(t) for t in ln.replace(",", " ").split() if t.lstrip("-").isdigit()]
+                    if toks and 0 <= toks[0] < len(pts_override):
+                        lm_coords.append(pts_override[toks[0]])
+        except Exception:
+            lm_coords = []
+    elif os.path.isfile(mrk_path):
+        try:
+            with open(mrk_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for m in data.get("markups", []):
+                for cp in m.get("controlPoints", []):
+                    pos = cp.get("position")
+                    if pos and len(pos) == 3:
+                        lm_coords.append(np.asarray(pos, dtype=np.float64))
+        except Exception:
+            lm_coords = []
+
+    if not lm_coords:
+        return
+    span = float(np.max(np.ptp(pts_override, axis=0))) if (pts_override is not None and len(pts_override) > 0) else 10.0
+    rad = max(1e-4, 0.012 * span)
+    for li, pos in enumerate(lm_coords):
+        col = palette[li % len(palette)]
+        p = np.asarray(pos, dtype=np.float64)
+        for axis in range(3):
+            d = np.zeros(3, dtype=np.float64)
+            d[axis] = rad
+            poly = geo.createPolygon(is_closed=False)
+            p0 = geo.createPoint()
+            p0.setPosition((p - d).tolist())
+            p0.setAttribValue("Cd", col)
+            p1 = geo.createPoint()
+            p1.setPosition((p + d).tolist())
+            p1.setAttribValue("Cd", col)
+            poly.addVertex(p0)
+            poly.addVertex(p1)
+
+
 # ---------------------------------------------------------------------------
 # Pairwise Cook
 # ---------------------------------------------------------------------------
@@ -140,6 +298,189 @@ def _find_mapped_file(out_dir, stem):
     return None
 
 
+def _pairwise_qa_bundle(node, out_dir, orig_a, map_a, orig_b):
+    """Compute & cache bidirectional surface error + local distortion for Pairwise QA."""
+    ckey = (node.sessionId(), "pw_qa", out_dir, len(map_a["points"]), len(orig_b["points"]) if orig_b else 0)
+    cache = _cache()
+    if ckey in cache:
+        return cache[ckey]
+    pts_a = orig_a["points"] if orig_a is not None else map_a["points"]
+    def_pts = map_a["points"]
+    faces_a = map_a["faces"]
+    disp = np.linalg.norm(def_pts - pts_a, axis=1) if len(pts_a) == len(def_pts) else np.zeros(len(def_pts), dtype=np.float64)
+    dist = _compute_local_distortion(pts_a, def_pts, faces_a) if len(pts_a) == len(def_pts) else {
+        "log_area_ratio_v": np.zeros(len(def_pts), dtype=np.float64),
+        "sym_dir_v": np.full(len(def_pts), 2.0, dtype=np.float64),
+        "is_inverted_v": np.zeros(len(def_pts), dtype=np.float64),
+        "n_inverted_f": 0,
+    }
+    has_b = orig_b is not None and len(orig_b["points"]) > 0
+    if has_b:
+        fwd_err = _point_to_triangles_dist_mm(def_pts, orig_b["points"], orig_b["faces"])
+        rev_err = _point_to_triangles_dist_mm(orig_b["points"], def_pts, faces_a)
+    else:
+        fwd_err = disp
+        rev_err = np.zeros(0, dtype=np.float64)
+    bundle = {
+        "orig_a_pts": pts_a,
+        "def_pts": def_pts,
+        "faces_a": faces_a,
+        "has_orig": has_b,
+        "orig_pts": orig_b["points"] if has_b else np.zeros((0, 3), dtype=np.float64),
+        "orig_faces": orig_b["faces"] if has_b else [],
+        "fwd_err": fwd_err,
+        "rev_err": rev_err,
+        "disp_from_mean": disp,
+        "distortion": dist,
+    }
+    cache[ckey] = bundle
+    return bundle
+
+
+def _compute_pairwise_qa_colors(node, bundle, color_mode):
+    """Compute (a_col, map_col, b_col, vmin_u, vmax_u) matching SSM Correspondence QA."""
+    sm = node.parm("pairwise_qa_color_scale").evalAsString() if node.parm("pairwise_qa_color_scale") else "auto"
+    fmax = max(1e-4, float(node.evalParm("pairwise_qa_color_max"))) if node.parm("pairwise_qa_color_max") else 5.0
+    use_fixed = (sm == "fixed")
+    freq = float(node.evalParm("pairwise_qa_pattern_freq")) if node.parm("pairwise_qa_pattern_freq") else 8.0
+    tmpl_pts = bundle["orig_a_pts"]
+    def_pts = bundle["def_pts"]
+    has_orig = bundle["has_orig"]
+    fwd_err = bundle["fwd_err"]
+    rev_err = bundle["rev_err"]
+    disp = bundle["disp_from_mean"]
+    dist = bundle["distortion"]
+    inv_v = dist["is_inverted_v"] > 0.5
+    magenta = np.array([1.0, 0.0, 0.85], dtype=np.float32)
+
+    vmin_u, vmax_u = 0.0, 0.0
+    if color_mode == "distinct":
+        def_col = np.array([0.12, 0.78, 0.95], dtype=np.float32)
+        orig_col = np.array([0.98, 0.48, 0.14], dtype=np.float32)
+        tmpl_col = np.array([0.65, 0.72, 0.80], dtype=np.float32)
+    elif color_mode == "corr_rgb":
+        corr = _template_corr_rgb(tmpl_pts)
+        tmpl_col = corr
+        def_col = corr if len(corr) == len(def_pts) else np.array([0.12, 0.78, 0.95], dtype=np.float32)
+        orig_col = np.array([0.82, 0.82, 0.82], dtype=np.float32)
+    elif color_mode in ("checkerboard", "stripes"):
+        pat = _template_pattern_rgb(tmpl_pts, mode=color_mode, freq=freq)
+        tmpl_col = pat
+        def_col = pat if len(pat) == len(def_pts) else np.array([0.12, 0.78, 0.95], dtype=np.float32)
+        orig_col = np.array([0.82, 0.82, 0.82], dtype=np.float32)
+    elif color_mode == "displacement_mm":
+        vmin_u = 0.0
+        vmax_u = fmax if use_fixed else (float(np.max(disp)) if len(disp) else 1.0)
+        def_col = scalar_to_rgb(disp, vmin=vmin_u, vmax=vmax_u)
+        orig_col = np.array([0.82, 0.82, 0.82], dtype=np.float32)
+        tmpl_col = np.array([0.65, 0.72, 0.80], dtype=np.float32)
+    elif color_mode == "distortion_area":
+        lar = dist["log_area_ratio_v"]
+        vabs = fmax if use_fixed else None
+        def_col = diverging_scalar_to_rgb(lar, vabs=vabs)
+        if np.any(inv_v):
+            def_col = def_col.copy()
+            def_col[inv_v] = magenta
+        vmax_u = float(vabs) if vabs is not None else (float(np.percentile(np.abs(lar), 98.0)) if len(lar) else 1.0)
+        vmin_u = -vmax_u
+        orig_col = np.array([0.82, 0.82, 0.82], dtype=np.float32)
+        tmpl_col = np.array([0.92, 0.92, 0.92], dtype=np.float32)
+    elif color_mode == "distortion_sd":
+        sd_excess = np.maximum(0.0, dist["sym_dir_v"] - 2.0)
+        vmin_u = 0.0
+        vmax_u = fmax if use_fixed else (float(np.percentile(sd_excess, 98.0)) if len(sd_excess) else 1.0)
+        if vmax_u < 1e-6:
+            vmax_u = float(np.max(sd_excess)) if len(sd_excess) else 1.0
+        def_col = scalar_to_rgb(sd_excess, vmin=vmin_u, vmax=vmax_u)
+        if np.any(inv_v):
+            def_col = def_col.copy()
+            def_col[inv_v] = magenta
+        orig_col = np.array([0.82, 0.82, 0.82], dtype=np.float32)
+        tmpl_col = np.array([0.65, 0.72, 0.80], dtype=np.float32)
+    else:  # surface_error_mm
+        vals = fwd_err if has_orig else disp
+        vmin_u = 0.0
+        if use_fixed:
+            vmax_u = fmax
+        else:
+            vmax_u = float(np.max(vals)) if len(vals) else 1.0
+            if has_orig and len(rev_err):
+                vmax_u = max(vmax_u, float(np.max(rev_err)))
+        def_col = scalar_to_rgb(vals, vmin=vmin_u, vmax=vmax_u)
+        orig_col = (
+            scalar_to_rgb(rev_err, vmin=vmin_u, vmax=vmax_u)
+            if (has_orig and len(rev_err) == len(bundle["orig_pts"]))
+            else np.array([0.82, 0.82, 0.82], dtype=np.float32)
+        )
+        tmpl_col = _template_corr_rgb(tmpl_pts)
+    return tmpl_col, def_col, orig_col, vmin_u, vmax_u
+
+
+def _cook_pairwise_correspondence_qa(node, geo, out_dir, meta, orig_a, map_a, orig_b, lbl_a, lbl_b):
+    """Build SSM-parity Correspondence QA view for Pairwise matching."""
+    display = node.parm("pairwise_qa_display").evalAsString() if node.parm("pairwise_qa_display") else "overlay"
+    qcolor = node.parm("pairwise_qa_color").evalAsString() if node.parm("pairwise_qa_color") else "surface_error_mm"
+    subj_alpha = float(node.evalParm("pairwise_qa_target_alpha")) if node.parm("pairwise_qa_target_alpha") else 0.35
+
+    bundle = _pairwise_qa_bundle(node, out_dir, orig_a, map_a, orig_b)
+    tmpl_col, def_col, orig_col, vmin_u, vmax_u = _compute_pairwise_qa_colors(node, bundle, qcolor)
+
+    geo.clear()
+    anchors = []
+    def_pts = bundle["def_pts"]
+    a_pts = bundle["orig_a_pts"]
+    b_pts = bundle["orig_pts"]
+    has_b = bundle["has_orig"]
+
+    def_scalars = {
+        "surface_error_mm": bundle["fwd_err"],
+        "displacement_mm": bundle["disp_from_mean"],
+        "log_area_ratio": bundle["distortion"]["log_area_ratio_v"],
+        "sym_dirichlet": bundle["distortion"]["sym_dir_v"],
+    }
+    b_scalars = {"surface_error_mm": bundle["rev_err"]} if has_b else None
+
+    if display == "mapped_only":
+        _append_mesh_part(geo, def_pts, bundle["faces_a"], "mapped_a", def_col, 1.0, def_scalars)
+        anchors.append({"text": f"Mapped {lbl_a} -> {lbl_b}", "pos": bbox_top_anchor(def_pts), "color": [0.95, 0.95, 0.95]})
+    elif display == "side_by_side":
+        span_x = float(np.ptp(def_pts[:, 0])) if len(def_pts) else 10.0
+        step = np.array([max(span_x * 1.25, 1.0), 0.0, 0.0], dtype=np.float64)
+        _append_mesh_part(geo, a_pts - step, bundle["faces_a"], "input_a", tmpl_col, 1.0)
+        anchors.append({"text": f"Input A: {lbl_a}", "pos": bbox_top_anchor(a_pts - step), "color": [0.75, 0.85, 0.95]})
+        _append_mesh_part(geo, def_pts, bundle["faces_a"], "mapped_a", def_col, 1.0, def_scalars)
+        anchors.append({"text": f"Mapped {lbl_a} -> {lbl_b}", "pos": bbox_top_anchor(def_pts), "color": [0.25, 0.92, 1.0]})
+        if has_b:
+            _append_mesh_part(geo, b_pts + step, bundle["orig_faces"], "input_b", orig_col, 1.0, b_scalars)
+            anchors.append({"text": f"Target B: {lbl_b}", "pos": bbox_top_anchor(b_pts + step), "color": [1.0, 0.65, 0.3]})
+    else:  # overlay
+        _append_mesh_part(geo, def_pts, bundle["faces_a"], "mapped_a", def_col, 1.0, def_scalars)
+        if has_b:
+            _append_mesh_part(geo, b_pts, bundle["orig_faces"], "input_b", orig_col, subj_alpha, b_scalars)
+        anchors.append({"text": f"Mapped {lbl_a} vs {lbl_b} (Overlay)", "pos": bbox_top_anchor(def_pts), "color": [0.95, 0.95, 0.95]})
+
+    mean_err = float(np.mean(bundle["fwd_err"])) if len(bundle["fwd_err"]) else 0.0
+    p95_err = float(np.percentile(bundle["fwd_err"], 95.0)) if len(bundle["fwd_err"]) else 0.0
+    _set_detail(geo, "qa_fwd_mean_mm", mean_err)
+    _set_detail(geo, "qa_fwd_p95_mm", p95_err)
+    if qcolor == "distinct":
+        sw = [
+            {"label": f"Mapped {lbl_a}", "color": [0.12, 0.78, 0.95]},
+            {"label": f"Target {lbl_b}", "color": [0.98, 0.48, 0.14]},
+        ]
+        if display == "side_by_side":
+            sw.insert(0, {"label": f"Input {lbl_a}", "color": [0.65, 0.72, 0.80]})
+        stamp_legend_meta(geo, active=True, title="Pairwise QA", palette="categorical", swatches=sw)
+    else:
+        _stamp_qa_legend(geo, qcolor, vmin_u, vmax_u, has_template=(display == "side_by_side"))
+    stamp_labels_meta(
+        geo,
+        banner=f"Pairwise QA | {lbl_a} -> {lbl_b} | Mean P2T: {mean_err:.3f} mm (p95: {p95_err:.3f} mm)",
+        anchors=anchors,
+    )
+    return True
+
+
 def _cook_pairwise(node, geo):
     view = node.parm("pairwise_view").evalAsString()
     color_mode = node.parm("pairwise_color").evalAsString()
@@ -147,6 +488,7 @@ def _cook_pairwise(node, geo):
     geo_a = inputs[0].geometry() if len(inputs) > 0 and inputs[0] is not None else None
     geo_b = inputs[1].geometry() if len(inputs) > 1 and inputs[1] is not None else None
 
+    show_fn = _show_filenames(node)
     if view == "input_a":
         if geo_a is not None:
             geo.clear()
@@ -155,6 +497,10 @@ def _cook_pairwise(node, geo):
                 stats = analyze_geometry_topology(geo_a)
                 add_boundary_loops_overlay(geo, geo_a, stats["loop_vertex_lists"])
             _append_landmark_overlay(geo, node, geo_a, geo_b, include_a=True, include_b=False)
+            stamp_legend_meta(geo, active=False)
+            pos_a = _geo_top_anchor(geo_a)
+            anchors = [{"text": "Input 0 (Mesh A)", "pos": pos_a, "color": [0.95, 0.95, 0.95]}] if pos_a else []
+            stamp_labels_meta(geo, banner="Pairwise | Input 0 (Mesh A)", anchors=anchors)
         return True
 
     if view == "input_b":
@@ -165,15 +511,28 @@ def _cook_pairwise(node, geo):
                 stats = analyze_geometry_topology(geo_b)
                 add_boundary_loops_overlay(geo, geo_b, stats["loop_vertex_lists"])
             _append_landmark_overlay(geo, node, geo_a, geo_b, include_a=False, include_b=True)
+            stamp_legend_meta(geo, active=False)
+            pos_b = _geo_top_anchor(geo_b)
+            anchors = [{"text": "Input 1 (Mesh B)", "pos": pos_b, "color": [0.95, 0.95, 0.95]}] if pos_b else []
+            stamp_labels_meta(geo, banner="Pairwise | Input 1 (Mesh B)", anchors=anchors)
         return True
 
     if view == "both_inputs":
         geo.clear()
+        anchors = []
         if geo_a is not None:
             geo.merge(geo_a)
+            pa = _geo_top_anchor(geo_a)
+            if pa:
+                anchors.append({"text": "Mesh A (Input 0)", "pos": pa, "color": [1.0, 0.85, 0.2]})
         if geo_b is not None:
             geo.merge(geo_b)
+            pb = _geo_top_anchor(geo_b)
+            if pb:
+                anchors.append({"text": "Mesh B (Input 1)", "pos": pb, "color": [0.2, 0.85, 1.0]})
         _append_landmark_overlay(geo, node, geo_a, geo_b, include_a=True, include_b=True)
+        stamp_legend_meta(geo, active=False)
+        stamp_labels_meta(geo, banner="Pairwise | Both Inputs + Landmarks", anchors=anchors)
         return True
 
     out_dir = _mode_output_dir(node, "pairwise")
@@ -183,15 +542,49 @@ def _cook_pairwise(node, geo):
     with open(meta_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
 
+    if meta.get("geom_type") == "curve":
+        return _cook_curve_pairwise(node, geo, out_dir, view, color_mode)
+
     mapped_a_path = _find_mapped_file(out_dir, meta.get("stem_a", "mesh_a"))
     mapped_b_path = _find_mapped_file(out_dir, meta.get("stem_b", "mesh_b"))
+
+    lbl_a = _short_label(meta.get("stem_a", "Mesh A"), show_fn)
+    lbl_b = _short_label(meta.get("stem_b", "Mesh B"), show_fn)
+
+    if view == "correspondence_qa":
+        orig_a = _cached_mesh(node, "orig_a", meta.get("path_a", ""))
+        map_a = _cached_mesh(node, "mapped_a", mapped_a_path)
+        orig_b = _cached_mesh(node, "orig_b", meta.get("path_b", ""))
+        if map_a is None:
+            return False
+        return _cook_pairwise_correspondence_qa(node, geo, out_dir, meta, orig_a, map_a, orig_b, lbl_a, lbl_b)
 
     if view == "mapped_a":
         m = _cached_mesh(node, "mapped_a", mapped_a_path)
         if m is None:
             return False
-        cb = color_mode if color_mode != "none" else None
-        populate_geo_from_mesh(geo, m["points"], m["faces"], m["scalars"], m["vectors"], color_by=cb)
+        if color_mode in ("surface_error_mm", "distortion_area", "distortion_sd", "corr_rgb", "checkerboard", "stripes"):
+            orig_a = _cached_mesh(node, "orig_a", meta.get("path_a", ""))
+            orig_b = _cached_mesh(node, "orig_b", meta.get("path_b", ""))
+            bundle = _pairwise_qa_bundle(node, out_dir, orig_a, m, orig_b)
+            _, def_col, _, vmin_u, vmax_u = _compute_pairwise_qa_colors(node, bundle, color_mode)
+            geo.clear()
+            _append_mesh_part(geo, m["points"], m["faces"], "mapped_a", def_col, 1.0, {
+                "surface_error_mm": bundle["fwd_err"],
+                "displacement_mm": bundle["disp_from_mean"],
+                "log_area_ratio": bundle["distortion"]["log_area_ratio_v"],
+                "sym_dirichlet": bundle["distortion"]["sym_dir_v"],
+            })
+            _stamp_qa_legend(geo, color_mode, vmin_u, vmax_u, has_template=False)
+        else:
+            cb = color_mode if color_mode != "none" else None
+            populate_geo_from_mesh(geo, m["points"], m["faces"], m["scalars"], m["vectors"], color_by=cb)
+            _stamp_scalar_legend(geo, m["scalars"], cb)
+        stamp_labels_meta(
+            geo,
+            banner=f"Pairwise Mapped A -> B | {lbl_a} -> {lbl_b}",
+            anchors=[{"text": f"Mapped {lbl_a}", "pos": bbox_top_anchor(m["points"]), "color": [0.95, 0.95, 0.95]}],
+        )
         return True
 
     if view == "mapped_b":
@@ -200,6 +593,12 @@ def _cook_pairwise(node, geo):
             return False
         cb = color_mode if color_mode != "none" else None
         populate_geo_from_mesh(geo, m["points"], m["faces"], m["scalars"], m["vectors"], color_by=cb)
+        _stamp_scalar_legend(geo, m["scalars"], cb)
+        stamp_labels_meta(
+            geo,
+            banner=f"Pairwise Mapped B -> A | {lbl_b} -> {lbl_a}",
+            anchors=[{"text": f"Mapped {lbl_b}", "pos": bbox_top_anchor(m["points"]), "color": [0.95, 0.95, 0.95]}],
+        )
         return True
 
     # Live Morph (view == "morph")
@@ -242,6 +641,12 @@ def _cook_pairwise(node, geo):
                     vectors[k] = (1.0 - frac) * m0["vectors"][k] + frac * m1["vectors"][k]
         cb = color_mode if color_mode != "none" else None
         populate_geo_from_mesh(geo, pts, m0["faces"], scalars, vectors, color_by=cb)
+        _stamp_scalar_legend(geo, scalars, cb)
+        stamp_labels_meta(
+            geo,
+            banner=f"Pairwise ARAP Morph | {lbl_a} -> {lbl_b} | t = {t:.2f}",
+            anchors=[{"text": f"{lbl_a} -> {lbl_b} (t={t:.2f})", "pos": bbox_top_anchor(pts), "color": [0.95, 0.95, 0.95]}],
+        )
         return True
 
     # Instant Linear Morph between original Mesh A and Mapped A (-> B)
@@ -250,6 +655,8 @@ def _cook_pairwise(node, geo):
     if orig_a is None or map_a is None or len(orig_a["points"]) != len(map_a["points"]):
         if map_a is not None:
             populate_geo_from_mesh(geo, map_a["points"], map_a["faces"], map_a["scalars"], map_a["vectors"])
+            stamp_legend_meta(geo, active=False)
+            stamp_labels_meta(geo, banner=f"Pairwise Mapped | {lbl_a}")
             return True
         return False
 
@@ -269,6 +676,134 @@ def _cook_pairwise(node, geo):
 
     cb = color_mode if color_mode != "none" else None
     populate_geo_from_mesh(geo, Xt, map_a["faces"], scalars, vectors, color_by=cb)
+    if meta.get("parts"):
+        stamp_multipart_prim_groups(geo, meta["parts"])
+    _stamp_scalar_legend(geo, scalars, cb)
+    stamp_labels_meta(
+        geo,
+        banner=f"Pairwise Linear Morph | {lbl_a} -> {lbl_b} | t = {t:.2f}",
+        anchors=[{"text": f"{lbl_a} -> {lbl_b} (t={t:.2f})", "pos": bbox_top_anchor(Xt), "color": [0.95, 0.95, 0.95]}],
+    )
+    return True
+
+
+def _cook_curve_pairwise(node, geo, out_dir, view, color_mode):
+    """Viewport cook for Pairwise 2D/3D Elastic SRVF Curve Matching."""
+    ca = _cached_json(node, "curve_a", os.path.join(out_dir, "curve_a.json"))
+    cm = _cached_json(node, "curve_a_mapped", os.path.join(out_dir, "curve_a_mapped.json"))
+    cb_data = _cached_json(node, "curve_b", os.path.join(out_dir, "curve_b.json"))
+    if ca is None or cm is None:
+        return False
+
+    curves = cm.get("curves", ca.get("curves", []))
+    col_key = color_mode if color_mode != "none" else None
+
+    if view == "mapped_a":
+        pts = np.asarray(cm["points"], dtype=np.float64)
+        sc = {k: np.asarray(v, dtype=np.float64) for k, v in cm.get("scalars", {}).items()}
+        populate_geo_from_curves(geo, pts, curves, scalars=sc, color_by=col_key)
+        _stamp_scalar_legend(geo, sc, col_key)
+        stamp_labels_meta(geo, banner="Curve Pairwise | Mapped Curve A")
+        return True
+
+    if view == "mapped_b" and cb_data is not None:
+        pts = np.asarray(cb_data["points"], dtype=np.float64)
+        sc = {k: np.asarray(v, dtype=np.float64) for k, v in cb_data.get("scalars", {}).items()}
+        populate_geo_from_curves(geo, pts, cb_data.get("curves", curves), scalars=sc, color_by=None)
+        stamp_legend_meta(geo, active=False)
+        stamp_labels_meta(geo, banner="Curve Pairwise | Curve B")
+        return True
+
+    morph_frames = sorted(glob.glob(os.path.join(out_dir, "morph", "morph_*.json")))
+    n_frames = len(morph_frames) if len(morph_frames) >= 2 else max(2, int(node.evalParm("morph_frames")))
+    driver_parm = node.parm("morph_driver")
+    use_timeline = (driver_parm is not None and driver_parm.evalAsString() == "timeline")
+    if use_timeline:
+        start_f = float(node.evalParm("morph_start_frame")) if node.parm("morph_start_frame") else 1.0
+        t = float(np.clip((float(hou.frame()) - start_f) / max(1.0, float(n_frames - 1)), 0.0, 1.0))
+    else:
+        t = float(np.clip(node.evalParm("morph_t"), 0.0, 1.0))
+
+    X0 = np.asarray(ca["points"], dtype=np.float64)
+    X1 = np.asarray(cm["points"], dtype=np.float64)
+    if node.evalParm("morph_procrustes"):
+        X1 = _procrustes_align_np(X1, X0, allow_scale=bool(node.evalParm("morph_align_scale")))
+    Xt = (1.0 - t) * X0 + t * X1
+    disp_vec = Xt - X0
+    disp_mag = np.linalg.norm(disp_vec, axis=1)
+    sc = {k: np.asarray(v, dtype=np.float64) for k, v in cm.get("scalars", {}).items()}
+    sc["displacement_mm"] = disp_mag
+    populate_geo_from_curves(geo, Xt, curves, scalars=sc, vectors={"displacement_vec": disp_vec}, color_by=col_key)
+    _stamp_scalar_legend(geo, sc, col_key)
+    stamp_labels_meta(geo, banner=f"Curve Pairwise Morph | t = {t:.2f}")
+    return True
+
+
+def _cook_curve_atlas(node, geo, atlas_dir, view, color_mode):
+    """Viewport cook for 2D/3D Elastic SRVF Curve Atlas & PCA SSM."""
+    tmpl = _cached_json(node, "curve_atlas_template", os.path.join(atlas_dir, "atlas_template.json"))
+    if tmpl is None:
+        return False
+    curves = tmpl.get("curves", [])
+    tmpl_pts = np.asarray(tmpl["points"], dtype=np.float64)
+    scalars = {k: np.asarray(v, dtype=np.float64) for k, v in tmpl.get("scalars", {}).items()}
+    col_key = color_mode if color_mode != "none" else None
+    ssm = _cached_ssm(node, atlas_dir)
+
+    if view == "template" or ssm is None:
+        populate_geo_from_curves(geo, tmpl_pts, curves, scalars=scalars, color_by=col_key)
+        _stamp_scalar_legend(geo, scalars, col_key)
+        stamp_labels_meta(geo, banner="Curve Atlas | Fréchet Mean Template")
+        return True
+
+    if view == "subject_morph":
+        subj_files = sorted(glob.glob(os.path.join(atlas_dir, "subjects", "*_resampled.json")))
+        if not subj_files:
+            populate_geo_from_curves(geo, tmpl_pts, curves, scalars=scalars, color_by=col_key)
+            _stamp_scalar_legend(geo, scalars, col_key)
+            stamp_labels_meta(geo, banner="Curve Atlas | Fréchet Mean Template")
+            return True
+        idx = _resolve_atlas_subject_idx(node, len(subj_files))
+        sdata = _cached_json(node, f"curve_subj_{idx}", subj_files[idx])
+        if sdata is None:
+            populate_geo_from_curves(geo, tmpl_pts, curves, scalars=scalars, color_by=col_key)
+            _stamp_scalar_legend(geo, scalars, col_key)
+            stamp_labels_meta(geo, banner="Curve Atlas | Fréchet Mean Template")
+            return True
+        t = float(np.clip(node.evalParm("atlas_morph_t"), 0.0, 1.0))
+        X1 = np.asarray(sdata["points"], dtype=np.float64)
+        Xt = (1.0 - t) * tmpl_pts + t * X1 if len(X1) == len(tmpl_pts) else X1
+        dvec = Xt - tmpl_pts
+        scalars["mode_displacement_mm"] = np.linalg.norm(dvec, axis=1)
+        populate_geo_from_curves(geo, Xt, curves, scalars=scalars, vectors={"mode_displacement_vec": dvec}, color_by=col_key)
+        _set_detail(geo, "atlas_subject_idx", int(idx))
+        sname = _short_label(os.path.basename(subj_files[idx]).replace("_resampled.json", ""), _show_filenames(node))
+        _stamp_scalar_legend(geo, scalars, col_key)
+        stamp_labels_meta(geo, banner=f"Curve Atlas | Mean <-> [{idx}] {sname} | t = {t:.2f}")
+        return True
+
+    # Live PCA Mode Explorer (view == "pca" or fallback)
+    mean_pts = ssm["meanShape"]
+    n_modes = int(ssm["nModes"])
+    pts = mean_pts.copy()
+    active_pcs = []
+    for k in range(1, 7):
+        if k > n_modes:
+            break
+        sd_val = float(node.evalParm(f"pca_mode_{k}"))
+        if abs(sd_val) > 1e-9:
+            pts += (sd_val * float(ssm["stdDevs"][k - 1])) * ssm["modes"][k - 1]
+            active_pcs.append(f"PC{k}={sd_val:+.1f}SD")
+    dvec = pts - mean_pts
+    scalars["pointwise_variance"] = ssm["pointwiseVariance"]
+    scalars["rms_displacement_mm"] = ssm["pointwiseRmsDisp"]
+    scalars["mode_displacement_mm"] = np.linalg.norm(dvec, axis=1)
+    populate_geo_from_curves(geo, pts, curves, scalars=scalars, vectors={"mode_displacement_vec": dvec}, color_by=col_key)
+    _set_detail(geo, "ssm_n_subjects", int(ssm["nSubjects"]))
+    _set_detail(geo, "ssm_n_modes", n_modes)
+    _stamp_scalar_legend(geo, scalars, col_key)
+    pc_txt = ", ".join(active_pcs) if active_pcs else "Mean Shape (0 SD)"
+    stamp_labels_meta(geo, banner=f"Curve PCA Explorer | {pc_txt}")
     return True
 
 
@@ -662,22 +1197,8 @@ def _find_original_subject_mesh(node, atlas_dir, subj_name, subj_idx):
 
 def _get_subject_entries(node, atlas_dir):
     """Return ordered list of cohort subject entries {name, path, report}."""
-    report = _cached_json(node, "atlas_report", os.path.join(atlas_dir, "atlas_report.json"))
-    subj_dir = os.path.join(atlas_dir, "subjects")
-    entries = []
-    if isinstance(report, dict) and isinstance(report.get("subjects"), list) and report["subjects"]:
-        for sq in report["subjects"]:
-            sname = str(sq.get("name", ""))
-            safe = "".join(c if (c.isalnum() or c in "_-.") else ("_" if c.isspace() else "") for c in sname) or "subject"
-            fpath = os.path.join(subj_dir, f"{safe}_resampled.vtk")
-            if not os.path.isfile(fpath):
-                fpath = os.path.join(subj_dir, f"{sname}_resampled.vtk")
-            entries.append({"name": sname, "path": fpath, "report": sq})
-    else:
-        for fpath in sorted(glob.glob(os.path.join(subj_dir, "*_resampled.vtk"))):
-            sname = os.path.basename(fpath)[:-len("_resampled.vtk")]
-            entries.append({"name": sname, "path": fpath, "report": {}})
-    return entries
+    ssm = _cached_ssm(node, atlas_dir)
+    return checked_subject_entries(atlas_dir, ssm) if ssm else []
 
 
 def _resolve_atlas_subject_idx(node, n_subjects):
@@ -1040,16 +1561,40 @@ def _stamp_subject_qa_details(geo, bundle, n_subjects, vmin_u=0.0, vmax_u=0.0):
         _set_detail(geo, "qa_verdict", str(qa_obj.get("verdict", "OK")))
 
 
+def _stamp_qa_legend(geo, color_mode, vmin_u, vmax_u, has_template=False):
+    if color_mode == "distinct":
+        sw = [
+            {"label": "Deformed Atlas", "color": [0.12, 0.78, 0.95]},
+            {"label": "Original Subject", "color": [0.98, 0.48, 0.14]},
+        ]
+        if has_template:
+            sw.insert(0, {"label": "Atlas Template", "color": [0.65, 0.72, 0.80]})
+        stamp_legend_meta(geo, active=True, title="Correspondence QA", palette="categorical", swatches=sw)
+    elif color_mode == "displacement_mm":
+        stamp_legend_meta(geo, active=True, title="Deformation from Mean", units="mm", vmin=vmin_u, vmax=vmax_u, palette="sequential")
+    elif color_mode == "distortion_area":
+        stamp_legend_meta(geo, active=True, title="Area Distortion", units="log2 ratio", vmin=vmin_u, vmax=vmax_u, palette="diverging")
+    elif color_mode == "distortion_sd":
+        stamp_legend_meta(geo, active=True, title="Shear / Fold-Over (SD-2)", units="", vmin=vmin_u, vmax=vmax_u, palette="sequential")
+    elif color_mode == "surface_error_mm":
+        stamp_legend_meta(geo, active=True, title="Surface Error (P2T)", units="mm", vmin=vmin_u, vmax=vmax_u, palette="sequential")
+    else:
+        stamp_legend_meta(geo, active=False)
+
+
 def _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl, ssm):
     """Build Correspondence QA view comparing Atlas Template, Deformed Atlas, and Original Subject."""
     subj_entries = _get_subject_entries(node, atlas_dir)
     if not subj_entries:
         populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
+        stamp_legend_meta(geo, active=False)
+        stamp_labels_meta(geo, banner="Atlas Template")
         return True
 
     display_mode = node.parm("atlas_qa_display").evalAsString() if node.parm("atlas_qa_display") else "overlay"
     color_mode = node.parm("atlas_qa_color").evalAsString() if node.parm("atlas_qa_color") else "surface_error_mm"
     subj_alpha = float(node.evalParm("atlas_qa_subject_alpha")) if node.parm("atlas_qa_subject_alpha") else 0.45
+    show_fn = _show_filenames(node)
     tmpl_pts = tmpl["points"]
     tmpl_faces = _faces_as_tri_array(tmpl["faces"])
 
@@ -1064,6 +1609,7 @@ def _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl, ssm):
         dy = 1.25 * span_y
         all_means = []
         last_vmin, last_vmax = 0.0, 0.0
+        anchors = []
         for i, ent in enumerate(subj_entries):
             b = _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, ent, i)
             if b is None:
@@ -1099,6 +1645,8 @@ def _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl, ssm):
                 )
             if b["has_orig"] and len(b["fwd_err"]):
                 all_means.append(float(np.mean(b["fwd_err"])))
+            slbl = _short_label(b["name"], show_fn, max_len=20)
+            anchors.append({"text": f"[{i}] {slbl}", "pos": bbox_top_anchor(b["def_pts"] + offset), "color": [0.95, 0.95, 0.95]})
 
         _set_detail(geo, "qa_n_subjects", n)
         _set_detail(geo, "qa_contact_sheet_cols", ncols)
@@ -1107,12 +1655,17 @@ def _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl, ssm):
         if all_means:
             _set_detail(geo, "qa_cohort_mean_err_mm", float(np.mean(all_means)))
             _set_detail(geo, "qa_cohort_worst_subject_idx", int(np.argmax(all_means)))
+        _stamp_qa_legend(geo, color_mode, last_vmin, last_vmax, has_template=False)
+        mean_txt = f" | Cohort Mean Err: {np.mean(all_means):.2f} mm" if all_means else ""
+        stamp_labels_meta(geo, banner=f"Cohort Contact Sheet | {n} subjects{mean_txt}", anchors=anchors)
         return True
 
     idx = _resolve_atlas_subject_idx(node, len(subj_entries))
     bundle = _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, subj_entries[idx], idx)
     if bundle is None:
         populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
+        stamp_legend_meta(geo, active=False)
+        stamp_labels_meta(geo, banner="Atlas Template")
         return True
 
     tmpl_col, def_col, orig_col, vmin_u, vmax_u = _compute_qa_colors(node, bundle, tmpl_pts, color_mode)
@@ -1126,6 +1679,8 @@ def _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl, ssm):
         "pca_residual_mm": bundle["pca_residual_mm"],
     }
     orig_scalars = {"reverse_error_mm": bundle["rev_err"]} if bundle["has_orig"] else None
+    subj_lbl = _short_label(bundle["name"], show_fn)
+    anchors = []
 
     geo.clear()
     if display_mode == "deformed_only":
@@ -1134,32 +1689,38 @@ def _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl, ssm):
             colors=def_col, alpha=1.0, scalars=def_scalars,
             extra_prim_groups={"inverted_faces": dist["inv_face_mask"]},
         )
+        anchors.append({"text": f"Deformed Atlas: {subj_lbl}", "pos": bbox_top_anchor(bundle["def_pts"]), "color": [0.95, 0.95, 0.95]})
     elif display_mode == "subject_only":
         if bundle["has_orig"]:
             _append_mesh_part(
                 geo, bundle["orig_pts"], bundle["orig_faces"], "original_subject",
                 colors=orig_col, alpha=1.0, scalars=orig_scalars,
             )
+            anchors.append({"text": f"Original Subject: {subj_lbl}", "pos": bbox_top_anchor(bundle["orig_pts"]), "color": [0.98, 0.72, 0.35]})
         else:
             _append_mesh_part(
                 geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
                 colors=def_col, alpha=1.0, scalars=def_scalars,
                 extra_prim_groups={"inverted_faces": dist["inv_face_mask"]},
             )
+            anchors.append({"text": f"Deformed Atlas: {subj_lbl}", "pos": bbox_top_anchor(bundle["def_pts"]), "color": [0.95, 0.95, 0.95]})
     elif display_mode == "side_by_side":
         span_x = float(max(1e-3, tmpl_pts[:, 0].max() - tmpl_pts[:, 0].min()))
         step = np.array([1.2 * span_x, 0.0, 0.0], dtype=np.float64)
         _append_mesh_part(geo, tmpl_pts - step, tmpl_faces, "atlas_template", colors=tmpl_col, alpha=1.0)
+        anchors.append({"text": "Atlas Template", "pos": bbox_top_anchor(tmpl_pts - step), "color": [0.80, 0.86, 0.94]})
         _append_mesh_part(
             geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
             colors=def_col, alpha=1.0, scalars=def_scalars,
             extra_prim_groups={"inverted_faces": dist["inv_face_mask"]},
         )
+        anchors.append({"text": f"Deformed Atlas ({subj_lbl})", "pos": bbox_top_anchor(bundle["def_pts"]), "color": [0.40, 0.90, 1.0]})
         if bundle["has_orig"]:
             _append_mesh_part(
                 geo, bundle["orig_pts"] + step, bundle["orig_faces"], "original_subject",
                 colors=orig_col, alpha=1.0, scalars=orig_scalars,
             )
+            anchors.append({"text": f"Original Subject ({subj_lbl})", "pos": bbox_top_anchor(bundle["orig_pts"] + step), "color": [1.0, 0.72, 0.35]})
     else:  # overlay
         _append_mesh_part(
             geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
@@ -1172,8 +1733,12 @@ def _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl, ssm):
                 geo, bundle["orig_pts"], bundle["orig_faces"], "original_subject",
                 colors=o_col, alpha=subj_alpha, scalars=orig_scalars,
             )
+        anchors.append({"text": f"[{idx}] {subj_lbl} (Overlay)", "pos": bbox_top_anchor(bundle["def_pts"]), "color": [0.95, 0.95, 0.95]})
 
     _stamp_subject_qa_details(geo, bundle, len(subj_entries), vmin_u=vmin_u, vmax_u=vmax_u)
+    _stamp_qa_legend(geo, color_mode, vmin_u, vmax_u, has_template=(display_mode == "side_by_side"))
+    err_str = f" | Mean Err {float(np.mean(bundle['fwd_err'])):.2f} mm" if (bundle["has_orig"] and len(bundle["fwd_err"])) else ""
+    stamp_labels_meta(geo, banner=f"Correspondence QA | [{idx}/{len(subj_entries) - 1}] {subj_lbl}{err_str}", anchors=anchors)
     return True
 
 
@@ -1203,6 +1768,9 @@ def _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm):
     layout = node.parm("atlas_pca_recon_layout").evalAsString() if node.parm("atlas_pca_recon_layout") else "overlay"
     subj_alpha = float(node.evalParm("atlas_qa_subject_alpha")) if node.parm("atlas_qa_subject_alpha") else 0.45
     tmpl_pts = tmpl["points"]
+    subj_lbl = _short_label(bundle["name"], _show_filenames(node))
+    k_used = int(bundle["pca_k_used"])
+    anchors = []
 
     geo.clear()
     if layout == "recon_only":
@@ -1210,6 +1778,7 @@ def _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm):
             geo, recon_pts, bundle["def_faces"], "pca_reconstruction",
             colors=recon_col, alpha=1.0, scalars={"pca_residual_mm": res_mm},
         )
+        anchors.append({"text": f"PCA Recon (K={k_used})", "pos": bbox_top_anchor(recon_pts), "color": [0.95, 0.95, 0.95]})
     elif layout == "side_by_side":
         span_x = float(max(1e-3, tmpl_pts[:, 0].max() - tmpl_pts[:, 0].min()))
         step = np.array([1.2 * span_x, 0.0, 0.0], dtype=np.float64)
@@ -1217,15 +1786,18 @@ def _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm):
             geo, recon_pts - step, bundle["def_faces"], "pca_reconstruction",
             colors=recon_col, alpha=1.0, scalars={"pca_residual_mm": res_mm},
         )
+        anchors.append({"text": f"PCA Recon (K={k_used})", "pos": bbox_top_anchor(recon_pts - step), "color": [0.40, 0.90, 1.0]})
         _append_mesh_part(
             geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
             colors=def_col, alpha=1.0, scalars={"surface_error_mm": bundle["fwd_err"]},
         )
+        anchors.append({"text": f"Deformed Atlas ({subj_lbl})", "pos": bbox_top_anchor(bundle["def_pts"]), "color": [0.85, 0.88, 0.92]})
         if bundle["has_orig"]:
             _append_mesh_part(
                 geo, bundle["orig_pts"] + step, bundle["orig_faces"], "original_subject",
                 colors=orig_col, alpha=1.0, scalars={"reverse_error_mm": bundle["rev_err"]},
             )
+            anchors.append({"text": f"Original Subject ({subj_lbl})", "pos": bbox_top_anchor(bundle["orig_pts"] + step), "color": [1.0, 0.72, 0.35]})
     else:  # overlay
         _append_mesh_part(
             geo, recon_pts, bundle["def_faces"], "pca_reconstruction",
@@ -1235,15 +1807,23 @@ def _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm):
             geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
             colors=def_col, alpha=subj_alpha, scalars={"surface_error_mm": bundle["fwd_err"]},
         )
+        anchors.append({"text": f"PCA Recon (K={k_used}) vs Deformed", "pos": bbox_top_anchor(recon_pts), "color": [0.95, 0.95, 0.95]})
 
     _stamp_subject_qa_details(geo, bundle, len(subj_entries), vmin_u=vmin_u, vmax_u=vmax_u)
-    _set_detail(geo, "qa_pca_k", int(bundle["pca_k_used"]))
+    _set_detail(geo, "qa_pca_k", k_used)
     _set_detail(geo, "qa_pca_var_explained_pct", float(bundle["pca_var_pct"]))
     if len(res_mm) > 0:
         _set_detail(geo, "qa_pca_err_mean_mm", float(np.mean(res_mm)))
         _set_detail(geo, "qa_pca_err_median_mm", float(np.median(res_mm)))
         _set_detail(geo, "qa_pca_err_p95_mm", float(np.percentile(res_mm, 95.0)))
         _set_detail(geo, "qa_pca_err_max_mm", float(np.max(res_mm)))
+    stamp_legend_meta(geo, active=True, title="PCA Recon Error", units="mm", vmin=vmin_u, vmax=vmax_u, palette="sequential")
+    mean_e = f" | Mean Err {float(np.mean(res_mm)):.2f} mm" if len(res_mm) else ""
+    stamp_labels_meta(
+        geo,
+        banner=f"PCA Recon (K={k_used}, {float(bundle['pca_var_pct']):.1f}% var) | [{idx}] {subj_lbl}{mean_e}",
+        anchors=anchors,
+    )
     return True
 
 
@@ -1324,22 +1904,30 @@ def _cook_atlas_group_map(node, geo, tmpl):
     col_a = np.array([0.16, 0.68, 0.92], dtype=np.float32)
     col_b = np.array([0.96, 0.48, 0.16], dtype=np.float32)
 
+    la = str(res["level_a"])
+    lb = str(res["level_b"])
+    anchors = []
     geo.clear()
     if layout == "side_by_side":
         span_x = float(max(1e-3, tmpl_pts[:, 0].max() - tmpl_pts[:, 0].min()))
         step = np.array([1.2 * span_x, 0.0, 0.0], dtype=np.float64)
         _append_mesh_part(geo, v["mean_a"] - step, tmpl_faces, "level_a_mean", colors=col_a, alpha=1.0)
+        anchors.append({"text": f"Mean: {la}", "pos": bbox_top_anchor(v["mean_a"] - step), "color": [0.35, 0.78, 0.98]})
         _append_mesh_part(geo, tmpl_pts, tmpl_faces, "group_diff_map", colors=map_col, alpha=1.0, scalars=v_scalars)
+        anchors.append({"text": "Group Diff Map", "pos": bbox_top_anchor(tmpl_pts), "color": [0.95, 0.95, 0.95]})
         _append_mesh_part(geo, v["mean_b"] + step, tmpl_faces, "level_b_mean", colors=col_b, alpha=1.0)
+        anchors.append({"text": f"Mean: {lb}", "pos": bbox_top_anchor(v["mean_b"] + step), "color": [1.0, 0.65, 0.30]})
     elif layout == "overlay":
         _append_mesh_part(geo, v["mean_a"], tmpl_faces, "level_a_mean", colors=col_a, alpha=1.0, scalars=v_scalars)
         _append_mesh_part(geo, v["mean_b"], tmpl_faces, "level_b_mean", colors=col_b, alpha=alpha_ov)
+        anchors.append({"text": f"Overlay: {la} vs {lb}", "pos": bbox_top_anchor(v["mean_a"]), "color": [0.95, 0.95, 0.95]})
     else:  # mean_map
         _append_mesh_part(geo, tmpl_pts, tmpl_faces, "group_diff_map", colors=map_col, alpha=1.0, scalars=v_scalars)
+        anchors.append({"text": f"Group Map ({la} vs {lb})", "pos": bbox_top_anchor(tmpl_pts), "color": [0.95, 0.95, 0.95]})
 
     _set_detail(geo, "gs_ready", True)
-    _set_detail(geo, "gs_level_a", res["level_a"])
-    _set_detail(geo, "gs_level_b", res["level_b"])
+    _set_detail(geo, "gs_level_a", la)
+    _set_detail(geo, "gs_level_b", lb)
     _set_detail(geo, "gs_n_sig_fdr", int(v["n_sig_fdr"]))
     _set_detail(geo, "gs_pct_sig_fdr", float(v["pct_sig_fdr"]))
     _set_detail(geo, "gs_mean_diff_mm", float(np.mean(v["diff_mm"])) if len(v["diff_mm"]) else 0.0)
@@ -1360,6 +1948,25 @@ def _cook_atlas_group_map(node, geo, tmpl):
     if ss is not None:
         _set_detail(geo, "gs_scalar_field", ss["field_name"])
         _set_detail(geo, "gs_scalar_n_sig_fdr", int(ss["n_sig_fdr"]))
+
+    if layout == "overlay":
+        stamp_legend_meta(
+            geo, active=True, title="Group Means", palette="categorical",
+            swatches=[{"label": la, "color": [0.16, 0.68, 0.92]}, {"label": lb, "color": [0.96, 0.48, 0.16]}],
+        )
+    elif cmode == "mean_diff_mm":
+        stamp_legend_meta(geo, active=True, title="Group Mean Diff", units="mm", vmin=vmin_u, vmax=vmax_u, palette="sequential")
+    elif cmode == "vertex_t2":
+        stamp_legend_meta(geo, active=True, title="Vertex Hotelling T^2", units="", vmin=vmin_u, vmax=vmax_u, palette="sequential")
+    elif cmode == "fdr_sig_mask":
+        stamp_legend_meta(geo, active=True, title="Signed Diff (FDR Sig)", units="mm", vmin=vmin_u, vmax=vmax_u, palette="diverging")
+    elif cmode == "cov_slope_mm" and csl is not None:
+        stamp_legend_meta(geo, active=True, title=f"Slope: {csl['cov_name']}", units="mm/SD", vmin=vmin_u, vmax=vmax_u, palette="diverging")
+    elif cmode in ("scalar_field_diff", "scalar_field_sig") and ss is not None:
+        stamp_legend_meta(geo, active=True, title=f"{ss['field_name']} Diff", units="", vmin=vmin_u, vmax=vmax_u, palette="diverging")
+    else:
+        stamp_legend_meta(geo, active=True, title="Signed Normal Diff", units="mm", vmin=vmin_u, vmax=vmax_u, palette="diverging")
+    stamp_labels_meta(geo, banner=f"Group Map | {la} vs {lb} | FDR Sig: {float(v['pct_sig_fdr']):.1f}%", anchors=anchors)
     return True
 
 
@@ -1369,6 +1976,8 @@ def _cook_atlas_group_morph(node, geo, tmpl):
     if res is None:
         populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
         _set_detail(geo, "gs_ready", False)
+        stamp_legend_meta(geo, active=False)
+        stamp_labels_meta(geo, banner="Group Morph | Run Group Comparison first")
         return True
 
     v = res["vertex"]
@@ -1384,7 +1993,8 @@ def _cook_atlas_group_morph(node, geo, tmpl):
         delta = 4.0 * csl["slope_per_sd"]
         pts = mid + ((t - 0.5) * exag) * delta
         disp_mm = np.linalg.norm(pts - mid, axis=1)
-        col = scalar_to_rgb(disp_mm, vmin=0.0, vmax=max(1e-6, float(np.max(np.linalg.norm(0.5 * exag * delta, axis=1)))))
+        vmax_m = max(1e-6, float(np.max(np.linalg.norm(0.5 * exag * delta, axis=1))))
+        col = scalar_to_rgb(disp_mm, vmin=0.0, vmax=vmax_m)
         geo.clear()
         _append_mesh_part(
             geo, pts, tmpl_faces, "group_morph",
@@ -1396,6 +2006,8 @@ def _cook_atlas_group_morph(node, geo, tmpl):
         _set_detail(geo, "gs_cov_name", csl["cov_name"])
         _set_detail(geo, "gs_morph_t", t)
         _set_detail(geo, "gs_morph_exag", exag)
+        stamp_legend_meta(geo, active=True, title="Covariate Morph Disp", units="mm", vmin=0.0, vmax=vmax_m, palette="sequential")
+        stamp_labels_meta(geo, banner=f"Group Morph ({csl['cov_name']}) | t={t:.2f} | {exag:.1f}x")
         return True
 
     mid = 0.5 * (v["mean_a"] + v["mean_b"])
@@ -1406,7 +2018,8 @@ def _cook_atlas_group_morph(node, geo, tmpl):
 
     pts = mid + ((t - 0.5) * exag) * delta
     disp_mm = np.linalg.norm(pts - (mid - 0.5 * exag * delta), axis=1)
-    col = scalar_to_rgb(disp_mm, vmin=0.0, vmax=max(1e-6, float(np.max(np.linalg.norm(exag * delta, axis=1)))))
+    vmax_m = max(1e-6, float(np.max(np.linalg.norm(exag * delta, axis=1))))
+    col = scalar_to_rgb(disp_mm, vmin=0.0, vmax=vmax_m)
 
     geo.clear()
     _append_mesh_part(
@@ -1420,6 +2033,9 @@ def _cook_atlas_group_morph(node, geo, tmpl):
     _set_detail(geo, "gs_morph_mode", mmode)
     _set_detail(geo, "gs_morph_t", t)
     _set_detail(geo, "gs_morph_exag", exag)
+    stamp_legend_meta(geo, active=True, title="Group Morph Disp", units="mm", vmin=0.0, vmax=vmax_m, palette="sequential")
+    ax_lbl = "LDA Axis" if mmode == "lda_axis" else "Mean Diff"
+    stamp_labels_meta(geo, banner=f"Group Morph ({ax_lbl}) | {res['level_a']} -> {res['level_b']} | t={t:.2f} | {exag:.1f}x")
     return True
 
 
@@ -1432,12 +2048,18 @@ def _cook_atlas(node, geo):
         for inp in node.inputs():
             if inp is not None and inp.geometry() is not None:
                 geo.merge(inp.geometry())
+        _append_atlas_landmark_overlay(geo, node, view="inputs")
+        stamp_legend_meta(geo, active=False)
+        stamp_labels_meta(geo, banner="Atlas | Wired Cohort Inputs")
         return True
 
     atlas_dir = _atlas_dir_for_node(node)
     tmpl_path = os.path.join(atlas_dir, "atlas_template.vtk")
     tmpl = _cached_mesh(node, "atlas_template", tmpl_path)
     if tmpl is None:
+        curve_tmpl_path = os.path.join(atlas_dir, "atlas_template.json")
+        if os.path.isfile(curve_tmpl_path):
+            return _cook_curve_atlas(node, geo, atlas_dir, view, color_mode)
         return False
 
     ssm = _cached_ssm(node, atlas_dir)
@@ -1457,20 +2079,40 @@ def _cook_atlas(node, geo):
     scalars = dict(tmpl["scalars"])
     vectors = dict(tmpl["vectors"])
 
+    joint_meta = _cached_json(node, "joint_ssm_model", os.path.join(atlas_dir, "joint_ssm_model.json"))
+    parts_meta = joint_meta.get("parts") if isinstance(joint_meta, dict) else None
+
     if view == "template" or ssm is None:
         cb = color_mode if color_mode != "none" else None
         populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], scalars, vectors, color_by=cb)
+        if parts_meta:
+            stamp_multipart_prim_groups(geo, parts_meta)
+        _append_atlas_landmark_overlay(geo, node, atlas_dir=atlas_dir, pts_override=tmpl["points"], view="template")
+        _stamp_scalar_legend(geo, scalars, cb)
+        stamp_labels_meta(
+            geo,
+            banner="Atlas | Fréchet Mean Template",
+            anchors=[{"text": "Fréchet Mean Template", "pos": bbox_top_anchor(tmpl["points"]), "color": [0.95, 0.95, 0.95]}],
+        )
         return True
 
     if view == "subject_morph":
         subj_entries = _get_subject_entries(node, atlas_dir)
         if not subj_entries:
             populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], scalars, vectors)
+            if parts_meta:
+                stamp_multipart_prim_groups(geo, parts_meta)
+            stamp_legend_meta(geo, active=False)
+            stamp_labels_meta(geo, banner="Atlas | Fréchet Mean Template")
             return True
         idx = _resolve_atlas_subject_idx(node, len(subj_entries))
         subj_mesh = _cached_mesh(node, f"subj_{idx}", subj_entries[idx]["path"])
         if subj_mesh is None:
             populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], scalars, vectors)
+            if parts_meta:
+                stamp_multipart_prim_groups(geo, parts_meta)
+            stamp_legend_meta(geo, active=False)
+            stamp_labels_meta(geo, banner="Atlas | Fréchet Mean Template")
             return True
         t = float(np.clip(node.evalParm("atlas_morph_t"), 0.0, 1.0))
         X0 = tmpl["points"]
@@ -1484,20 +2126,31 @@ def _cook_atlas(node, geo):
             Xt = X1
         cb = color_mode if color_mode != "none" else None
         populate_geo_from_mesh(geo, Xt, tmpl["faces"], scalars, vectors, color_by=cb)
+        if parts_meta:
+            stamp_multipart_prim_groups(geo, parts_meta)
         _set_detail(geo, "atlas_subject_name", subj_entries[idx]["name"])
         _set_detail(geo, "atlas_subject_idx", int(idx))
+        slbl = _short_label(subj_entries[idx]["name"], _show_filenames(node))
+        _stamp_scalar_legend(geo, scalars, cb)
+        stamp_labels_meta(
+            geo,
+            banner=f"Mean <-> Subject [{idx}] {slbl} | t = {t:.2f}",
+            anchors=[{"text": f"Mean -> {slbl} (t={t:.2f})", "pos": bbox_top_anchor(Xt), "color": [0.95, 0.95, 0.95]}],
+        )
         return True
 
     # Live PCA Mode Explorer (view == "pca")
     mean_pts = ssm["meanShape"]
     n_modes = ssm["nModes"]
     pts = mean_pts.copy()
+    active_pcs = []
     for k in range(1, 7):
         if k > n_modes:
             break
         sd_val = float(node.evalParm(f"pca_mode_{k}"))
         if abs(sd_val) > 1e-9:
             pts += (sd_val * float(ssm["stdDevs"][k - 1])) * ssm["modes"][k - 1]
+            active_pcs.append(f"PC{k}={sd_val:+.1f}SD")
 
     dvec = pts - mean_pts
     dmag = np.linalg.norm(dvec, axis=1)
@@ -1508,10 +2161,20 @@ def _cook_atlas(node, geo):
 
     cb = color_mode if color_mode != "none" else None
     populate_geo_from_mesh(geo, pts, tmpl["faces"], scalars, vectors, color_by=cb)
+    if parts_meta:
+        stamp_multipart_prim_groups(geo, parts_meta)
+    _append_atlas_landmark_overlay(geo, node, atlas_dir=atlas_dir, pts_override=pts, view="pca")
 
     # Stamp SSM summary detail attributes
     _set_detail(geo, "ssm_n_subjects", int(ssm["nSubjects"]))
     _set_detail(geo, "ssm_n_modes", int(n_modes))
+    _stamp_scalar_legend(geo, scalars, cb)
+    pc_txt = ", ".join(active_pcs) if active_pcs else "Mean Shape (0 SD)"
+    stamp_labels_meta(
+        geo,
+        banner=f"PCA Explorer (N={int(ssm['nSubjects'])}) | {pc_txt}",
+        anchors=[{"text": pc_txt, "pos": bbox_top_anchor(pts), "color": [0.95, 0.95, 0.95]}],
+    )
     return True
 
 
@@ -1528,6 +2191,9 @@ def _cook_project(node, geo):
         meta = json.load(f)
     stem = meta.get("stem", "project_subject")
     vtk_path = os.path.join(out_dir, f"{stem}_projected.vtk")
+    # The JSON report is the final publication marker for a projection.
+    if not os.path.isfile(os.path.join(out_dir, f"{stem}_projection.json")):
+        return False
     m = _cached_mesh(node, "projected", vtk_path)
     if m is None:
         return False
@@ -1535,6 +2201,7 @@ def _cook_project(node, geo):
     color_by = "residual_mm" if node.evalParm("project_color_residual") else None
     populate_geo_from_mesh(geo, m["points"], m["faces"], m["scalars"], m["vectors"], color_by=color_by)
 
+    extra_bits = []
     proj_json = os.path.join(out_dir, f"{stem}_projection.json")
     if os.path.isfile(proj_json):
         try:
@@ -1543,12 +2210,18 @@ def _cook_project(node, geo):
             for key in ("meanResidualMM", "medianResidualMM", "p95ResidualMM", "maxResidualMM", "mahalanobisDist"):
                 if key in pdata:
                     _set_detail(geo, key, float(pdata[key]))
+            if "meanResidualMM" in pdata:
+                extra_bits.append(f"Mean Res {float(pdata['meanResidualMM']):.2f} mm")
+            if "mahalanobisDist" in pdata:
+                extra_bits.append(f"Mahal {float(pdata['mahalanobisDist']):.2f}")
             # Auto-score against saved group_classifier.json if present in atlas_dir
             atlas_d = meta.get("atlas_dir", "") or _atlas_dir_for_node(node)
             cls_path = os.path.join(atlas_d, "group_stats_export", "group_classifier.json") if atlas_d else ""
-            scores = pdata.get("pcScores") or pdata.get("pc_scores") or pdata.get("scores")
+            scores = checked_projection_scores(pdata)
             if cls_path and os.path.isfile(cls_path) and isinstance(scores, list) and scores:
-                cls_res = score_projected_subject(scores, load_group_classifier(cls_path))
+                cls_res = score_projected_subject(
+                    scores, load_group_classifier(cls_path), model_identity=pdata["modelIdentity"]
+                )
                 if cls_res is not None:
                     pred = cls_res["predicted_class"]
                     _set_detail(geo, "cls_predicted_class", str(pred))
@@ -1556,8 +2229,17 @@ def _cook_project(node, geo):
                     _set_detail(geo, "cls_posterior_pred", float(cls_res["posterior"][pred]))
                     _set_detail(geo, "cls_mahal_d_a", float(cls_res["mahalanobis_d"][cls_res["level_a"]]))
                     _set_detail(geo, "cls_mahal_d_b", float(cls_res["mahalanobis_d"][cls_res["level_b"]]))
-        except Exception:
-            pass
+                    extra_bits.append(f"Class: {pred} ({100.0 * float(cls_res['posterior'][pred]):.0f}%)")
+        except Exception as exc:
+            raise hou.NodeError(f"Projection report or classification rejected: {exc}") from exc
+    _stamp_scalar_legend(geo, m["scalars"], color_by)
+    slbl = _short_label(stem, _show_filenames(node))
+    b_tail = (" | " + " | ".join(extra_bits)) if extra_bits else ""
+    stamp_labels_meta(
+        geo,
+        banner=f"Projection | {slbl}{b_tail}",
+        anchors=[{"text": f"Projected: {slbl}", "pos": bbox_top_anchor(m["points"]), "color": [0.95, 0.95, 0.95]}],
+    )
     return True
 
 
@@ -1640,6 +2322,7 @@ def cook_aux(node, geo, output_slot):
 # ---------------------------------------------------------------------------
 
 def cook(node, geo):
+    configure_label_placement(node)
     mode = node.parm("mode").evalAsString()
     if mode == "pairwise":
         loaded = _cook_pairwise(node, geo)
@@ -1661,3 +2344,5 @@ def cook(node, geo):
                     stats = analyze_geometry_topology(geo_a)
                     add_boundary_loops_overlay(geo, geo_a, stats["loop_vertex_lists"])
                 _append_landmark_overlay(geo, node, geo_a, geo_b, include_a=True, include_b=False)
+    else:
+        append_scene_overlays(node, geo)
