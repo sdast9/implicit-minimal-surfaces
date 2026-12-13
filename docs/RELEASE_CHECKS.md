@@ -1,0 +1,51 @@
+# Reproducing the engineering checks
+
+These checks exercise the command-line solver, report readers, statistical tools and packaged Houdini asset using synthetic data. They do not establish anatomical accuracy or qualify a population atlas. See [best practices](BEST_PRACTICES.md) for the independent measurements that would be required.
+
+## Build and test
+
+Start with a recursive checkout and the native dependencies in the [README](../README.md). Use Python 3.10 or newer with NumPy and SciPy and keep Python assertions enabled.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DIMS_ENABLE_CHECKS=ON \
+  -DPython3_EXECUTABLE="$(command -v python3)"
+cmake --build build --parallel 4 --target implicit-minimal-matcher genus-validation ims-optimizer-check ims-scale-check
+ctest --test-dir build -L '^ims-synthetic$' --output-on-failure --no-tests=error
+```
+
+The tests are opt-in. The short-write control uses POSIX file limits and runs on Unix. The small triangular input files in `tests/blender_validation/fixtures` are generated lobe and torus surfaces, with ordered vertex pins. There are no participant inputs in this suite.
+
+- The penalty-scale check exercises a known generalized eigenproblem, varies the random state supplied by the caller and checks that the solver preserves it. Each pair uses a local, deterministic stream for the two inverse iterations. This avoids changes in fitted model digests caused by unrelated uses of the global random generator. Rebuild earlier model bundles because a change in the initial numerical vector can affect an optimization.
+- The optimizer, atlas and projection tests check serial and worker runs, intentional iteration limits, warm starts, both map directions, missing and reordered labels, coarse collisions, incomplete writes, stale destinations and failed reloads. The diagnostic override cannot authorize normal statistical analysis.
+- The statistical tests cover participant grouping, exclusions, joint alignment, report compatibility and classifier rejection for incompatible models or invalid scores.
+- The transfer test records QA, process status and displacement from known coordinates in both directions. Find `transfer-*/displacement.json` under the test build directory. The test checks the report, output geometry counts, finite positions and absence of a QA failure. It has **no numerical accuracy threshold**.
+
+### A warning that matters
+
+The unmarked transfer control uses closest-point initialization on an asymmetric analytic surface. It duplicates one mesh, then separately rotates the sampling grid before evaluating the same surface. The second comparison includes the effect of approximating a smooth surface with different triangles.
+
+| Input pair | QA | Mean displacement A / B | 95th percentile A / B |
+|---|---|---:|---:|
+| Identical | WARN | 2.107 / 2.098 | 2.624 / 2.588 |
+| Resampled | WARN | 1.242 / 1.252 | 2.053 / 2.060 |
+
+These are synthetic coordinate units from a macOS Release build. The two mesh directions appear separately. In a separate synthetic atlas check, four orderings of the same named sites repeated twice gave byte-identical resampled surfaces and model binaries on this machine. Cross-platform byte equality remains untested. An engineering check can pass while the known self-match is inaccurate. Preserve the warnings when comparing revisions.
+
+## Test the packaged HDA
+
+Use a licensed Houdini installation with `hython` on the path. Start in the checkout root. This command opens a fresh headless process, uses temporary preferences and leaves the installed HDA and current scene alone.
+
+```sh
+testdir=$(mktemp -d)
+mkdir -p "$testdir/prefs" "$testdir/packages" "$testdir/temp"
+HOUDINI_USER_PREF_DIR="$testdir/prefs/__HVER__" \
+HOUDINI_NO_ENV_FILE=1 HOUDINI_PACKAGE_SKIP=1 \
+HOUDINI_PACKAGE_DIR="$testdir/packages" HOUDINI_TEMP_DIR="$testdir/temp" \
+hython tests/host/packaged.py "$PWD/build/bin/implicit-minimal-matcher" "$testdir"
+```
+
+The host check compares the embedded Python module with the source, checks the matcher protocol, runs pairwise registration and atlas construction, projects a held-out surface twice, and verifies that prior output survives. It checks a valid classifier and rejects a classifier bound to a different fitted model of the same rank. It forces failed solves and checks that the last projection is not substituted and a diagnostic atlas cannot enter analysis.
+
+The packaged asset was exercised in headless Houdini 22.0.508 on macOS. The host test uses file inputs and foreground execution. Interactive viewport picking, wired inputs, background callbacks, cancellation, and other host versions need their own checks. Display geometry can add points to Output 0. Turn off legend and label overlays when comparing vertex counts.
+
+To regenerate the package after modifying the builder or embedded modules, run `hython houdini_hda/build_hda.py` in a development checkout. This replaces the checkout's packaged asset. Retest the resulting file in a separate process.

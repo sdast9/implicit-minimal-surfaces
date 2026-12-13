@@ -2,7 +2,9 @@
 
 ![Banner](https://www.yousufsoliman.com/img/implicit-minimal-surface-banner.png)
 
-A **manifold-intrinsic alternative to Deformetrica** for bijective surface correspondence, multi-subject deterministic atlas (Fréchet mean template) estimation, Statistical Shape Modeling (Procrustes GPA + PCA), continuous Linear/ARAP morphing, and out-of-sample projection on complex **high-genus ($g \ge 0$)** and **open-boundary ($b \ge 1$)** anatomical surfaces.
+**Research use only.** Development of this fork's anatomical matcher is paused. In tests on a separate development build, the matcher moved landmarks on identical input meshes. Anatomical accuracy and the validity of downstream shape models remain unestablished. See [best practices and validation controls](docs/BEST_PRACTICES.md).
+
+This fork explores intrinsic surface correspondence, atlas construction, statistical shape modeling, morphing and out-of-sample projection on anatomical surfaces.
 
 This repository is an extended fork of [`yousufmsoliman/implicit-minimal-surfaces`](https://github.com/yousufmsoliman/implicit-minimal-surfaces), the official C++ implementation of:
 
@@ -12,7 +14,7 @@ This repository is an extended fork of [`yousufmsoliman/implicit-minimal-surface
 
 ### What This Fork Adds
 
-- **Arbitrary High-Genus Surfaces ($g \ge 1$):** Exact non-separable Poincaré line bundle $L_\Phi$ + joint $4g$ Picard-torus flat-holonomy optimization (validated up to $g = 22$ anatomical pelvis + sacrum meshes).
+- **Arbitrary High-Genus Surfaces ($g \ge 1$):** Exact non-separable Poincaré line bundle $L_\Phi$ + joint $4g$ Picard-torus flat-holonomy optimization (tested on fitted pelvis and sacrum meshes up to $g = 22$).
 - **Coarse-to-Fine Multiresolution & Sparse Banded $k$-Ring Solver:** $O(K|V|)$ memory and compute scaling — registers 11k-vertex, $g = 22$ meshes in ~30 s and ~1.1–1.4 GB RAM.
 - **Open-Boundary Surfaces ($b \ge 1$):** Automatic hole capping and monotone arc-length uncapping that preserves boundary loops.
 - **Full-Auto (`--init-mode auto`) & Slicer Landmark I/O:** Zero-landmark registration with mirror/symmetry pose checks, alongside interactive **Point & Geodesic-Curve Landmarks** and **3D Slicer** `.mrk.json` / `.fcsv` / `.vtk` (`POINT_DATA`) I/O with LPS/RAS coordinate handling.
@@ -23,6 +25,8 @@ This repository is an extended fork of [`yousufmsoliman/implicit-minimal-surface
 ---
 
 ## 1. Installation & Build
+
+Build the HDA and CLI from the same revision. The model reader uses CommonCrypto on macOS. Other platforms require OpenSSL Crypto 1.1 or later. The packaged asset was checked in headless Houdini 22 on macOS.
 
 ```bash
 git clone --recursive https://github.com/sdast9/implicit-minimal-surfaces.git
@@ -91,7 +95,8 @@ Key options:
 - `--form-space`: Use rigid-only Form Space GPA (preserving physical mm size); omit for scale-normalized Shape Space GPA.
 - `--template <path_or_index>`: Explicit initial template subject (default: automatic cohort medoid).
 - `--init-mode auto|spectral|procrustes|closest`: Initialization mode (default: `auto`).
-- `--keep-largest-component`: Automatically drop detached island components.
+- `--keep-largest-component` retains the shell with the most faces. Inspect discarded anatomy before using the result.
+- `--template-landmarks <path>` supplies guides for an external template. For named Slicer fiducials, use matching, unique placed labels. Check the snap evidence, including collisions on the coarse mesh. Positional pins and curves depend on ordering.
 - `--pca-modes <K>`: Number of PCA modes to export as `±2 SD` `.vtk` meshes (default: `5`).
 - `--threads <N>`: Worker thread count (`0` = all hardware cores).
 - `--atlas-workers <W>`: Concurrent subject registration workers (`0` = auto-sized within memory budget, `1` = sequential).
@@ -117,6 +122,8 @@ Key options:
 ```
 
 Outputs `<name>_projected.vtk` (with `POINT_DATA` `residual_mm` anomaly heatmap and `residual_vec`) and `<name>_projection.json` (PC scores, Mahalanobis distance, Procrustes scale/RMS, mean/median/p95/max residual mm, and `"qa"` verdict).
+
+For guided projection, use `--landmarks-b` for the subject. Use `--landmarks-a` to supply the template file explicitly, or use the matching template landmarks in the atlas folder.
 
 ### C. Pairwise Correspondence & Morph Sequence Export
 
@@ -145,14 +152,20 @@ Every headless run ends with a `[QA] PASS`, `[QA] WARN`, or `[QA] FAIL` verdict 
 | :--- | :--- |
 | `0` | Success, possibly with warnings. |
 | `1` | Usage error, or a failure with no result. |
-| `3` | The run finished and wrote outputs, but failed the quality gate (`[QA] FAIL`). |
+| `3` | Registration failed QA. Pairwise diagnostics may exist. A rejected atlas or projection can stop before publication. |
 
-Pass `--allow-incomplete` to exit `0` even on a quality-gate failure.
+Use `--allow-incomplete` for diagnostics only. It can return exit `0` even on a quality-gate failure. Inspect each verdict before using any output. A passing verdict checks technical properties of the map. Anatomical accuracy requires independent observations.
 
 | Result | Condition |
 | :--- | :--- |
 | **FAIL** | Any vertex without a correspondence; vertices lost when caps are removed; winding check failed on any slice; a slice holding only a negative vortex; fewer than 99% of slices unique; more than 1% of faces inverted; map does not induce the homology map it was solved with. |
 | **WARN** | Any of the counts above below the failure threshold; homology map that could not be confirmed independently; mirror-image pose fitting better than any rotation; tied symmetric poses; genus 0 with fewer than 3 landmarks. |
+
+Use a fresh destination for each run on a filesystem supporting hard links. Check both directions and every optimizer stop. Iteration limits, cancellation and line-search failures can block ordinary admission. A diagnostic-only model cannot enter normal analysis.
+
+**Migrating existing results.** Regenerate surface bundles with `registrationGate` 2 and joint bundles with `jointGate` 2. Rebuild named fiducial models that lack snap evidence. Regenerate projections and refit classifiers from the exact same fitted model. The model digest, space, rank and score convention must match. Keep old results for comparison. Editing an old report to change its version invalidates the evidence.
+
+For repeated scans, give `validate-ssm --csv` a row for every scan, mark exclusions with `include=0`, and supply stable `subject_id` values. Keep all scans of a participant in the same training or assessment split.
 
 ### E. Notes on Outputs, Homology Files & Mirror Images
 
@@ -173,7 +186,9 @@ The repository includes a SideFX Houdini SOP Digital Asset (`stevenabramowitch::
 1. Build the C++ `implicit-minimal-matcher` binary (Section 1).
 2. In Houdini, install `houdini_hda/sop_stevenabramowitch.dev.ImplicitMinimalSurfaces.1.0.hdanc` via **Assets → Install Asset Library...** (or place it on your `HOUDINI_OTLSCAN_PATH`).
 3. Create an **Implicit Minimal Surfaces (Dev)** SOP node inside a Geometry container.
-4. **Matcher Binary discovery:** Leave **Matcher Binary** blank to auto-detect in order: `$IMS_MATCHER_BIN` → `../build/bin/implicit-minimal-matcher` relative to the `.hdanc` → `PATH`; or set the path explicitly in the node parameters.
+4. Set **Matcher Binary**, or leave it blank to try `IMS_MATCHER_BIN` followed by the adjacent checkout's `build/bin/implicit-minimal-matcher`. The HDA checks `--ims-capabilities` before each surface solve. If that check fails, select a matching executable.
+5. Use a dedicated **Work Folder**. Each surface solve creates a new run folder. The QA report gives its location. Leave **Atlas Model Dir** blank for this node's current atlas or select the specific run containing `ssm_modes.bin`. For guided projection, supply **Subject Landmarks** and, if necessary, **Template Landmarks**.
+6. Before exporting a mesh from Output 0, turn off **Show Colormap Legend** and **Show Viewport Labels**. They add display geometry. Inspect the point count and disable other overlays or use the solver's mesh file directly.
 
 ### HDA Capabilities
 - **Three Modes:** *Pairwise Matching* (2 inputs), *Cohort Atlas & SSM* (up to 64 wired SOP inputs or a directory/manifest), and *Out-of-Sample Projection*.
@@ -201,7 +216,9 @@ All exported `.vtk` files are standard legacy VTK 4.2 PolyData with embedded `PO
 
 ## 6. Validation & Verification Suite
 
-Run the automated C++ validation ladder:
+See [synthetic regression and packaged Houdini checks](docs/RELEASE_CHECKS.md) for the supported commands, test boundaries and known displacement on the synthetic self-match. The optional fitted-bone stages require separate fixtures under `IMS_BONES_DIR`.
+
+The following C++ checks exercise the implementation. Assess anatomical correspondence and statistical validity separately using the [validation controls](docs/BEST_PRACTICES.md).
 
 ```bash
 ./build/bin/genus-validation --stage fixes    # Regression tests for quality gate, landmarks, uncapping, mirror checks (~2 s)
