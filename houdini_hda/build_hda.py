@@ -52,7 +52,7 @@ geo = node.geometry()
 
 # Touch reactive parameters so Houdini tracks cook dependencies on sliders/menus
 for _pname in (
-    "mode", "geom_type", "result_version", "passthrough",
+    "mode", "geom_type", "multi_part_mode", "extra_cli_args", "result_version", "passthrough",
     "pairwise_view", "pairwise_color",
     "pairwise_qa_display", "pairwise_qa_color", "pairwise_qa_color_scale",
     "pairwise_qa_color_max", "pairwise_qa_pattern_freq", "pairwise_qa_target_alpha",
@@ -222,7 +222,14 @@ def _build_parm_template_group():
         menu_labels=("3D Surface Meshes (IMS C++ Solver)", "2D / 3D Curves (Elastic SRVF — HDA Only)"),
         default_value=0,
     )
+    # Preserve saved parameter values without advertising incomplete solver paths.
+    p_gtype.hide(True)
     tab_setup.addParmTemplate(p_gtype)
+    tab_setup.addParmTemplate(_btn(
+        "surface_reset_btn", "Use Supported Surface Settings",
+        "hou.phm().reset_surface_options(kwargs)",
+        hide='{ geom_type == surface multi_part_mode == 0 extra_cli_args == "" }',
+    ))
 
     p_cns = _hide(
         hou.IntParmTemplate("curve_n_samples", "Curve Resample Points", 1, default_value=(128,), min=16, max=1024),
@@ -268,6 +275,8 @@ def _build_parm_template_group():
         hou.StringParmTemplate(
             "mesh_a_file", "Mesh A File (blank = Input 0)", 1, default_value=("",),
             string_type=hou.stringParmType.FileReference,
+            script_callback="hou.phm().on_landmarks_changed(kwargs)",
+            script_callback_language=hou.scriptLanguage.Python,
         ),
         _pw_surf_hide,
     ))
@@ -275,6 +284,8 @@ def _build_parm_template_group():
         hou.StringParmTemplate(
             "mesh_b_file", "Mesh B File (blank = Input 1)", 1, default_value=("",),
             string_type=hou.stringParmType.FileReference,
+            script_callback="hou.phm().on_landmarks_changed(kwargs)",
+            script_callback_language=hou.scriptLanguage.Python,
         ),
         _pw_surf_hide,
     ))
@@ -303,6 +314,8 @@ def _build_parm_template_group():
             menu_items=("inputs", "folder"),
             menu_labels=("Wired SOP Inputs (2..64)", "Directory or Manifest File"),
             default_value=0,
+            script_callback="hou.phm().on_atlas_landmarks_changed(kwargs)",
+            script_callback_language=hou.scriptLanguage.Python,
         ),
         "{ mode != atlas } { geom_type == curve }",
     ))
@@ -311,6 +324,8 @@ def _build_parm_template_group():
             "cohort_path", "Cohort Directory / Manifest", 1, default_value=("",),
             string_type=hou.stringParmType.FileReference,
             file_type=hou.fileType.Any,
+            script_callback="hou.phm().on_atlas_landmarks_changed(kwargs)",
+            script_callback_language=hou.scriptLanguage.Python,
         ),
         "{ mode != atlas } { cohort_source == inputs } { geom_type == curve }",
     ))
@@ -318,7 +333,7 @@ def _build_parm_template_group():
         hou.MenuParmTemplate(
             "atlas_space", "GPA Space",
             menu_items=("shape", "form"),
-            menu_labels=("Shape Space (Rigid + Scale)", "Form Space (Rigid Only, Physical mm)"),
+            menu_labels=("Shape Space (Rigid + Scale)", "Form Space (Rigid Only, Input Scale)"),
             default_value=0,
         ),
         "{ mode != atlas }",
@@ -345,14 +360,14 @@ def _build_parm_template_group():
         hou.MenuParmTemplate(
             "atlas_template_mode", "Custom Template Mode",
             menu_items=("initial", "fixed"),
-            menu_labels=("Use as Initial Template (Update to Fréchet Mean)", "Keep Template Fixed (Register Cohort Directly)"),
+            menu_labels=("Use as Initial Template (Update During Fitting)", "Keep Template Fixed (Register Cohort Directly)"),
             default_value=0,
         ),
         "{ mode != atlas } { geom_type == curve } { atlas_template == \"\" }",
     ))
     tab_setup.addParmTemplate(_hide(
         hou.StringParmTemplate(
-            "atlas_model_dir", "Atlas Model Dir (blank = Work Folder)", 1, default_value=("",),
+            "atlas_model_dir", "Atlas Model Dir (blank = current run)", 1, default_value=("",),
             string_type=hou.stringParmType.FileReference,
             file_type=hou.fileType.Directory,
         ),
@@ -392,8 +407,7 @@ def _build_parm_template_group():
     tab_setup.addParmTemplate(_btn("cancel_btn", "Cancel", "hou.phm().cancel_solver(kwargs)", join=True))
     tab_setup.addParmTemplate(_btn("reload_btn", "Reload Result", "hou.phm().reload_result(kwargs)"))
     tab_setup.addParmTemplate(_btn("show_log_btn", "View Log", "hou.phm().show_log(kwargs)", join=True))
-    tab_setup.addParmTemplate(_btn("open_dir_btn", "Open Work Folder", "hou.phm().open_work_dir(kwargs)", join=True))
-    tab_setup.addParmTemplate(_btn("clear_btn", "Delete Generated Files", "hou.phm().clear_files(kwargs)"))
+    tab_setup.addParmTemplate(_btn("open_dir_btn", "Open Work Folder", "hou.phm().open_work_dir(kwargs)"))
 
     tab_setup.addParmTemplate(hou.SeparatorParmTemplate("sep_run2"))
     p_bg = hou.ToggleParmTemplate("background", "Run in Background", default_value=True)
@@ -431,7 +445,7 @@ def _build_parm_template_group():
     p_lm_src = _hide(
         hou.StringParmTemplate(
             "lm_active_source", "Active Landmark Source", 1,
-            default_value=("None — automatic 0-landmark solve",),
+            default_value=("Check the source files for landmark sidecars",),
         ),
         "{ mode != pairwise }",
     )
@@ -506,7 +520,6 @@ def _build_parm_template_group():
         default_value=0,
     )
     tab_lm.addParmTemplate(p_lfmt)
-    tab_lm.addParmTemplate(_btn("lm_import_btn", "Import Files -> Multiparm", "hou.phm().import_landmarks(kwargs)", join=True, hide="{ mode != pairwise }"))
     tab_lm.addParmTemplate(_btn("lm_export_btn", "Export Multiparm -> Files", "hou.phm().export_landmarks(kwargs)", join=True, hide="{ mode != pairwise }"))
     tab_lm.addParmTemplate(_btn("lm_clear_btn", "Clear All (Picked + Files)", "hou.phm().clear_landmarks(kwargs)", hide="{ mode != pairwise }"))
 
@@ -514,7 +527,7 @@ def _build_parm_template_group():
     p_alm_src = _hide(
         hou.StringParmTemplate(
             "atlas_lm_active_source", "Active Cohort Landmarks", 1,
-            default_value=("None — automatic 0-landmark atlas solve",),
+            default_value=("Check the source files for landmark sidecars",),
         ),
         "{ mode != atlas }",
     )
@@ -659,7 +672,7 @@ def _build_parm_template_group():
             ),
             default_value=0,
         ),
-        "{ mode != pairwise } { pairwise_view == correspondence_qa } { pairwise_view == input_a } { pairwise_view == input_b } { pairwise_view == both_inputs }",
+        "{ mode != pairwise } { pairwise_view == morph } { pairwise_view == correspondence_qa } { pairwise_view == input_a } { pairwise_view == input_b } { pairwise_view == both_inputs }",
     ))
     _pw_qa_hide = "{ mode != pairwise } { pairwise_view != correspondence_qa }"
     tab_viz.addParmTemplate(_hide(
@@ -689,8 +702,8 @@ def _build_parm_template_group():
     ))
     _pw_scale_hide = (
         "{ mode != pairwise } "
-        "{ pairwise_view != correspondence_qa pairwise_view != mapped_a } "
-        "{ pairwise_view == mapped_a pairwise_color != surface_error_mm pairwise_color != distortion_area pairwise_color != distortion_sd }"
+        "{ pairwise_view != correspondence_qa pairwise_view != mapped_a pairwise_view != mapped_b } "
+        "{ pairwise_view != correspondence_qa pairwise_color != surface_error_mm pairwise_color != distortion_area pairwise_color != distortion_sd }"
     )
     p_pwcs = _hide(
         hou.MenuParmTemplate(
@@ -710,8 +723,8 @@ def _build_parm_template_group():
     tab_viz.addParmTemplate(_hide(
         hou.FloatParmTemplate("pairwise_qa_pattern_freq", "Pattern Frequency", 1, default_value=(8.0,), min=1.0, max=40.0, min_is_strict=True),
         "{ mode != pairwise } { pairwise_view == correspondence_qa pairwise_qa_color != checkerboard pairwise_qa_color != stripes } "
-        "{ pairwise_view == mapped_a pairwise_color != checkerboard pairwise_color != stripes } "
-        "{ pairwise_view != correspondence_qa pairwise_view != mapped_a }",
+        "{ pairwise_view != correspondence_qa pairwise_color != checkerboard pairwise_color != stripes } "
+        "{ pairwise_view != correspondence_qa pairwise_view != mapped_a pairwise_view != mapped_b }",
     ))
     tab_viz.addParmTemplate(_hide(
         hou.FloatParmTemplate("pairwise_qa_target_alpha", "Target B Transparency (Alpha)", 1, default_value=(0.35,), min=0.05, max=1.0, min_is_strict=True, max_is_strict=True),
@@ -806,7 +819,7 @@ def _build_parm_template_group():
                 "Group Comparison Map (Diff / Significance)",
                 "Group Morph (Level A <-> Level B)",
                 "Mean <-> Subject Morph",
-                "Fréchet Mean Template",
+                "Atlas Template",
                 "Wired Cohort Inputs",
             ),
             default_value=0,
@@ -1195,7 +1208,7 @@ def _build_parm_template_group():
         hou.MenuParmTemplate(
             "mc_method", "Parallel Analysis Method",
             menu_items=("permutation", "wishart"),
-            menu_labels=("3D-Vertex Permutation (Buja-Eyuboglu, Rigorous)", "Isotropic Gaussian (Horn-Wishart)"),
+            menu_labels=("3D Vertex Permutation", "Isotropic Gaussian (Horn-Wishart)"),
             default_value=0,
         ),
         "{ mc_enable == 0 }",
@@ -1315,7 +1328,7 @@ def _build_parm_template_group():
     )
     p_gsfb.setJoinWithNext(True)
     mp_gs.addParmTemplate(p_gsfb)
-    p_gsid = hou.StringParmTemplate("gs_subj_id#", "Subject ID (Paired)", 1, default_value=("",))
+    p_gsid = hou.StringParmTemplate("gs_subj_id#", "Participant ID", 1, default_value=("",))
     p_gsid.setJoinWithNext(True)
     mp_gs.addParmTemplate(p_gsid)
     p_gscv = hou.StringParmTemplate("gs_cov_val#", "Covariate", 1, default_value=("",))
@@ -1396,7 +1409,7 @@ def _build_parm_template_group():
         hou.MenuParmTemplate(
             "init_mode", "Initialization Mode",
             menu_items=("auto", "spectral", "procrustes", "closest"),
-            menu_labels=("Auto (0-landmark)", "Spectral", "Procrustes", "Closest Point"),
+            menu_labels=("Auto", "Spectral", "Procrustes", "Closest Point"),
             default_value=0,
         ),
         _surf_only,
@@ -1408,23 +1421,24 @@ def _build_parm_template_group():
             menu_labels=("Auto", "Coarse-to-Fine + Banded", "Dense"),
             default_value=0,
         ),
-        _surf_only,
+        "{ mode != pairwise } { geom_type == curve }",
     ))
     p_ct = _hide(
         hou.IntParmTemplate("coarse_target", "Coarse Target Vertices", 1, default_value=(1600,), min=100, max=20000),
-        "{ geom_type == curve } { solver_res_mode == dense }",
+        "{ geom_type == curve } { mode == pairwise solver_res_mode == dense }",
     )
     p_ct.setJoinWithNext(True)
     tab_slv.addParmTemplate(p_ct)
     tab_slv.addParmTemplate(_hide(
         hou.IntParmTemplate("band_rings", "Band Rings (0=auto)", 1, default_value=(0,), min=0, max=20),
-        "{ geom_type == curve } { solver_res_mode == dense }",
+        "{ geom_type == curve } { mode == pairwise solver_res_mode == dense }",
     ))
 
     p_eps = _hide(
         hou.FloatParmTemplate("eps", "Epsilon (0=default)", 1, default_value=(0.0,), min=0.0, max=10.0),
         _surf_only,
     )
+    _hide(p_eps, '{ geom_type == curve } { eps_schedule != "" }')
     p_eps.setJoinWithNext(True)
     tab_slv.addParmTemplate(p_eps)
     tab_slv.addParmTemplate(_hide(
@@ -1451,7 +1465,7 @@ def _build_parm_template_group():
         hou.ToggleParmTemplate("multi_part_mode", "Multi-Part Geometry Mode", default_value=False),
         _surf_only,
     )
-    p_mp.setJoinWithNext(True)
+    p_mp.hide(True)
     tab_slv.addParmTemplate(p_mp)
     tab_slv.addParmTemplate(_hide(
         hou.ToggleParmTemplate("multi_part_invert_procrustes", "Preserve Relative Part Pose", default_value=True),
@@ -1480,7 +1494,7 @@ def _build_parm_template_group():
     p_es1.setJoinWithNext(True)
     tab_slv.addParmTemplate(p_es1)
     tab_slv.addParmTemplate(_hide(
-        hou.ToggleParmTemplate("compute_loo", "Compute Leave-One-Out QA", default_value=False),
+        hou.ToggleParmTemplate("compute_loo", "Compute Leave-One-Mesh-Out Error", default_value=False),
         "{ geom_type == curve } { mode != atlas }",
     ))
 
@@ -1490,18 +1504,17 @@ def _build_parm_template_group():
     ))
 
     ptg.append(tab_slv)
+    for legacy in ("curve_closed", "curve_n_samples", "multi_part_invert_procrustes",
+                   "part_attrib", "extra_cli_args"):
+        ptg.hide(legacy, True)
     _apply_tooltips(ptg)
     return ptg
 
 
 _PARM_HELP = {
     # --- Tab 1: Setup & Run ---
-    "mode": (
-        "Choose which workflow to run:\n"
-        "- Pairwise Matching: Find a smooth point-to-point correspondence and morph between two shapes (Input 0 and Input 1).\n"
-        "- Cohort Atlas & SSM: Build an average template shape (Frechet mean) and PCA Statistical Shape Model from 2 or more shapes.\n"
-        "- Out-of-Sample Projection: Fit a new shape (Input 0) onto an already-built Atlas & SSM to measure how it differs from the population."
-    ),
+    "surface_reset_btn": "Switch this saved node to single-surface registration and clear any legacy CLI overrides. Keep all other settings.",
+    "mode": "Match one pair of triangle meshes, build an atlas and PCA model from a cohort, or project a new surface onto a fitted atlas. Inspect both map directions and independent landmarks. A technical PASS does not establish anatomical accuracy. Distance labels assume coordinates in millimeters.",
     "geom_type": (
         "Choose the input geometry representation:\n"
         "- 3D Surface Meshes (IMS C++ Solver): Calls the C++ Implicit Minimal Surfaces solver on triangle meshes.\n"
@@ -1523,10 +1536,7 @@ _PARM_HELP = {
         "Use a dedicated folder. Each surface solve keeps a separate result subfolder. "
         "Leave blank to automatically create an 'ims_work/<node_name>' folder next to your .hipnc file."
     ),
-    "run_btn": (
-        "Export the wired input mesh(es) and launch the solver for the currently selected Mode. "
-        "Watch the Status field below for progress."
-    ),
+    "run_btn": "Run the selected surface workflow. Each attempt uses a separate folder. Clear Atlas Model Dir before fitting a new atlas.",
     "cancel_btn": "Stop a solver run that is currently running in the background.",
     "reload_btn": (
         "Clear the node's memory cache and re-read the output meshes/SSM files from the Work Folder. "
@@ -1534,7 +1544,6 @@ _PARM_HELP = {
     ),
     "show_log_btn": "Open a popup showing the solver's console output and any warnings or error messages.",
     "open_dir_btn": "Open the current Work Folder in macOS Finder so you can inspect or copy exported VTK, JSON, and CSV files.",
-    "clear_btn": "Delete all temporary inputs, logs, and generated results inside the Work Folder to start fresh.",
     "background": (
         "When enabled, the solver runs in the background so Houdini stays interactive while solving. "
         "Turn off if you want Houdini to wait until the solve finishes (useful for scripting/batching)."
@@ -1553,14 +1562,8 @@ _PARM_HELP = {
         "Internal counter automatically incremented each time a solve finishes or Reload Result is clicked "
         "to force Houdini to refresh the viewport."
     ),
-    "mesh_a_file": (
-        "Optional path to a .vtk, .obj, .ply, or .off file for Mesh A. "
-        "Leave blank to use whatever geometry is wired into Input 0."
-    ),
-    "mesh_b_file": (
-        "Optional path to a .vtk, .obj, .ply, or .off file for Mesh B. "
-        "Leave blank to use whatever geometry is wired into Input 1."
-    ),
+    "mesh_a_file": "Select Mesh A or leave blank for wired Input 0. The HDA requires VTK or OBJ meshes. Check for adjacent landmark files before running.",
+    "mesh_b_file": "Select Mesh B or leave blank for wired Input 1. The HDA requires VTK or OBJ meshes. Pair landmark files explicitly or check both meshes for sidecars.",
     "phi_file": (
         "Optional precomputed .phi homology-map file for high-genus shapes (g >= 1). "
         "Leave blank to let the solver infer the handle correspondence automatically."
@@ -1575,13 +1578,13 @@ _PARM_HELP = {
         "- Wired SOP Inputs: Use all meshes wired into this node's inputs (2 to 64 shapes).\n"
         "- Directory or Manifest File: Read meshes (and optional sidecar landmark files) from a folder or text list on disk."
     ),
-    "cohort_path": "Folder containing .vtk/.obj/.ply/.off cohort meshes, or a text manifest listing one mesh path per line (used when Cohort Source is Directory/Manifest).",
+    "cohort_path": "Select a cohort directory or manifest. Use VTK or OBJ meshes for this HDA. Inspect neighboring .pinned, .mrk.json and .fcsv files for automatic landmark discovery.",
     "atlas_space": (
         "How subjects are aligned before computing the mean shape and PCA modes:\n"
         "- Shape Space: Removes position, rotation, and overall size differences (focuses purely on shape).\n"
-        "- Form Space: Removes only position and rotation, preserving true physical size (e.g., mm)."
+        "- Form Space: Removes only position and rotation, preserving the input scale."
     ),
-    "atlas_iters": "Number of outer Frechet-mean refinement passes (default 2: pass 1 builds the initial mean, pass 2 refines with fast warm-started alignment).",
+    "atlas_iters": "Maximum number of outer atlas refinement passes. Early stopping can shorten the run.",
     "pca_modes": (
         "How many principal component modes to export as .vtk meshes into pca_modes/. "
         "With N shapes there are at most N - 1 modes; leave at 0 (Auto) to export all available N - 1 modes."
@@ -1590,17 +1593,14 @@ _PARM_HELP = {
         "Optional starting template subject (filename or 0-based index). "
         "Leave blank to automatically pick the most central (medoid) subject in the cohort."
     ),
-    "atlas_model_dir": (
-        "Path to a previously exported Work Folder, atlas_out/ folder, or ssm_session.json file. "
-        "Leave blank to use the Atlas built in this node's Work Folder."
-    ),
+    "atlas_model_dir": "To load or project, choose the exact atlas run containing ssm_modes.bin, the binary or its session file. Leave this blank to fit a new atlas or use this node’s current run.",
     "load_ssm_btn": (
-        "Load a previously built SSM from Atlas Model Dir (or Work Folder) directly into the live PCA Mode Explorer—no wired input meshes required. "
+        "Load a fitted surface model from the selected atlas run or this node’s current run. No wired inputs are required. "
         "Automatically restores Parallel Analysis settings and saved PC slider values from ssm_session.json if present."
     ),
     "save_ssm_btn": (
         "Write ssm_session.json (recording the SSM bundle paths, Parallel Analysis settings, and your current PC 1-6 slider pose) "
-        "to the Work Folder so you can re-import and continue manipulating the PCs in any future Houdini session."
+        "in the selected atlas run so that you can restore these settings later."
     ),
     "project_template_lm": (
         "Template landmark file for this projection. Leave blank to use the matching "
@@ -1616,10 +1616,7 @@ _PARM_HELP = {
     ),
 
     # --- Tab 2: Landmarks ---
-    "lm_active_source": (
-        "Read-only indicator showing which landmark source will be sent to the solver: "
-        "picked multiparm pairs (takes priority), landmark files, or 0-landmark automatic solve."
-    ),
+    "lm_active_source": "Check both file paths and adjacent sidecars. Use either complete paired picks on wired inputs or landmark files. Keep names unique and reserve separate landmarks for evaluation.",
     "num_landmarks": (
         "Optional paired landmarks to guide registration (especially helpful on symmetric or genus-0 shapes). "
         "Click '+' to add a pair, then use the arrow buttons to pick matching points directly on Mesh A and Mesh B."
@@ -1644,18 +1641,11 @@ _PARM_HELP = {
         "- 3D Slicer (.mrk.json): 3D coordinates compatible with 3D Slicer Markups.\n"
         "- Vertex Indices (.pinned): Exact vertex indices for this specific mesh connectivity."
     ),
-    "lm_import_btn": "Load Landmark File A and B, snap coordinates to the nearest vertices on Input 0/1, and populate the Landmarks list above.",
-    "lm_export_btn": "Save the landmarks picked in the list above to files in your Work Folder so you can reuse them or open them in 3D Slicer.",
+    "lm_export_btn": "Save picked pairs in a fresh landmark folder. Use .pinned to preserve ordered groups. The export does not change the solver inputs.",
     "lm_clear_btn": "Clear ALL picked multiparm landmarks AND both Landmark File A / B paths, and refresh the viewport.",
-    "atlas_lm_active_source": (
-        "Read-only indicator showing which cohort landmark source will be sent to the Atlas solver: "
-        "picked corresponding landmark groups (takes priority), per-subject landmark files, or 0-landmark automatic solve."
-    ),
-    "atlas_lm_sync_btn": (
-        "Populate subject rows inside each Landmark Group and the Per-Subject Landmark Files list from wired SOP inputs "
-        "or the Cohort Directory / Manifest (auto-detecting existing sidecar landmark files)."
-    ),
-    "atlas_lm_export_btn": "Save picked cohort landmark groups to per-subject .mrk.json or .pinned files in <work_dir>/atlas_landmarks/ and populate the file list.",
+    "atlas_lm_active_source": "Review the chosen landmark source and adjacent sidecars. Use complete picks on wired subjects or file-based guidance.",
+    "atlas_lm_sync_btn": "Match the table to the selected input subjects. Review existing rows and file overrides before solving.",
+    "atlas_lm_export_btn": "Save each wired subject’s picks in a fresh landmark folder. Use .pinned for ordered groups. The export does not change the solver inputs.",
     "atlas_lm_clear_btn": "Clear all cohort landmark groups, per-subject landmark file paths, and custom template landmark file path.",
     "atlas_num_lm_groups": (
         "Corresponding landmark groups across cohort subjects. Each group is placed in a collapsible folder with a separator "
@@ -1668,10 +1658,7 @@ _PARM_HELP = {
     "atlas_lm_subj_idx_#_#": "0-based wired SOP input index for this cohort subject (used by the viewport point picker).",
     "atlas_lm_subj_name_#_#": "Subject name/stem matching the wired SOP input or cohort file.",
     "atlas_lm_pt_#_#": "Vertex index (or space-separated indices) on this subject. Click the reselect arrow to pick directly in the viewport.",
-    "atlas_template_lm_file": (
-        "Optional landmark file (.mrk.json, .fcsv, or .pinned) for your Custom Atlas / Template Mesh. "
-        "If left blank while cohort subjects have landmarks, the solver automatically transfers landmarks onto your template."
-    ),
+    "atlas_template_lm_file": "For a custom template, provide its matching landmarks. Check the template and subject names or pin order before running.",
     "atlas_num_lm_files": "Per-subject landmark files (.mrk.json, .fcsv, or .pinned) passed to the Cohort Atlas solver via an auto-generated manifest.",
     "atlas_lm_file_subj#": "Cohort subject stem/name this landmark file belongs to.",
     "atlas_lm_file_path#": "Path to this subject's .mrk.json, .fcsv, or .pinned landmark file.",
@@ -1686,7 +1673,7 @@ _PARM_HELP = {
     "pairwise_color": (
         "Color the mesh in the viewport by a computed point attribute:\n"
         "- Displacement (mm): How far each vertex moved from Mesh A.\n"
-        "- Mapped Valid: Highlights any vertices that failed to find a valid correspondence.\n"
+        "- Mapped Valid: Requires VTK output with per-vertex validity flags.\n"
         "- None: Default uncolored surface."
     ),
     "morph_driver": (
@@ -1706,7 +1693,7 @@ _PARM_HELP = {
     ),
     "morph_mode": (
         "Interpolation style for Morph t:\n"
-        "- ARAP Polar-SLERP: As-Rigid-As-Possible rotation-aware morph (uses exported morph frames).\n"
+        "- ARAP Polar-SLERP: Select ARAP and enable Export Morph Frames before running the solver.\n"
         "- Linear (Instant): Straight-line blending between corresponding vertices computed live in memory."
     ),
     "morph_procrustes": (
@@ -1715,7 +1702,7 @@ _PARM_HELP = {
     ),
     "morph_align_scale": "Also match overall size (isotropic scale) when Procrustes-aligning Mesh B to Mesh A in Linear morph mode.",
     "show_landmarks": (
-        "Draw picked landmark points, geodesic curves, and correspondence lines in the viewport "
+        "Draw surface landmarks as extra geometry on Output 0. Turn this off before exporting a mesh, including "
         "when viewing Input 0, Input 1, or Both Inputs."
     ),
     "show_boundary_loops": "Highlight open boundary edges/holes in bright red on the input mesh so you can spot unintended holes before solving.",
@@ -1761,7 +1748,7 @@ _PARM_HELP = {
     ),
     "atlas_qa_color": (
         "Color scheme for Correspondence QA view:\n"
-        "- Surface Error Heatmap (P2T mm): Exact bidirectional point-to-triangle distance (Viridis).\n"
+        "- Surface Error Heatmap (P2T mm): Approximate bidirectional distance. Inspect long triangles separately.\n"
         "- Two-Tone (Cyan Atlas vs Orange Subject): High-contrast registration check.\n"
         "- Correspondence Map (Template RGB): Maps undeformed Atlas 3D coordinates to RGB.\n"
         "- Deformation from Mean (mm): Distance moved from the Frechet mean template.\n"
@@ -1776,7 +1763,7 @@ _PARM_HELP = {
     ),
     "atlas_qa_color_max": "Fixed upper bound (in mm for error/displacement, or abs log2 ratio / SD excess for distortion) when Colorbar Scale is set to Fixed Max.",
     "atlas_qa_pattern_freq": "Spatial frequency (cycles across the bounding box) for Template Checkerboard and Template Iso-Stripes QA coloring.",
-    "atlas_pca_k": "Number of leading PCA modes (K) used to reconstruct the selected subject in 'PCA K-Mode Reconstruction' view (0 = Fréchet mean only).",
+    "atlas_pca_k": "Number of leading PCA modes (K) used to reconstruct the selected subject in 'PCA K-Mode Reconstruction' view (0 = fitted mean only).",
     "atlas_pca_recon_layout": (
         "Layout for PCA K-Mode Reconstruction view:\n"
         "- Overlay: Superimposes the K-mode PCA reconstruction against the translucent full deformed Atlas.\n"
@@ -1788,7 +1775,7 @@ _PARM_HELP = {
     "gs_map_color": "Vertex coloring for 'Group Comparison Map': Signed Normal Difference (mm, Cool-Warm), Mean Difference Magnitude (mm), FDR Significance Mask, Vertex Hotelling's T^2, Covariate Slope, or Scalar Field.",
     "gs_morph_mode": "Direction for 'Group Morph (Level A <-> Level B)': Group Mean Difference vector, Regularized LDA Discriminant Axis, or Continuous Covariate Slope.",
     "gs_morph_t": "Morph blend from Level A (0.0) through midpoint (0.5) to Level B (1.0) in 'Group Morph' view.",
-    "gs_morph_exag": "Geometric exaggeration multiplier (1.0 = true physical difference, >1.0 amplifies subtle anatomical shifts for visualization).",
+    "gs_morph_exag": "Geometric exaggeration multiplier (1.0 displays the fitted difference at its original scale, larger values exaggerate it for inspection).",
     "project_color_residual": (
         "Color the projected mesh by 'residual_mm' (the local error that the PCA shape model could not explain), "
         "highlighting anatomical anomalies or out-of-distribution regions."
@@ -1821,16 +1808,12 @@ _PARM_HELP = {
         "per-subject QA-annotated VTK meshes (<name>_qa.vtk) for ParaView or publication."
     ),
     "ssm_val_samples": "Number of synthetic Monte Carlo shapes drawn from the fitted Gaussian PCA model to estimate SSM Specificity (mm) per mode count K (default 200).",
-    "ssm_val_btn": "Compute the 3-metric SSM Validation Triad (Compactness %, LOO/LOSO Generalization mm, and Monte Carlo Specificity mm), write ssm_validation_triad.csv, and update SSM Summary.",
+    "ssm_val_btn": "Evaluate compactness, held-out reconstruction and simulated specificity with the selected table or CSV. List every scan, flag exclusions and assign the same Participant ID to repeated scans. The test reuses the fitted correspondences.",
     "mc_enable": (
         "Run Parallel Analysis (Monte Carlo PCA noise floor) to identify statistically significant PCA modes. "
         "Modes explaining less variance than noise are marked [NOISE] and automatically hidden in the slider list."
     ),
-    "mc_method": (
-        "Statistical null model for Parallel Analysis:\n"
-        "- 3D-Vertex Permutation (Buja-Eyuboglu, Rigorous — Recommended): Non-parametric and SO(3) rotation-invariant.\n"
-        "- Isotropic Gaussian (Horn-Wishart): Parametric null assuming equal i.i.d. Gaussian noise at every vertex."
-    ),
+    "mc_method": "Vertex permutation shuffles whole XYZ displacements among subjects at each vertex. The Gaussian alternative assumes equal isotropic noise. These exploratory reference distributions do not validate population modes.",
     "mc_trials": "Number of Monte Carlo simulations to run (default 1000). Higher values give smoother 95th-percentile noise estimates.",
     "mc_threshold": (
         "How strictly to threshold against Monte Carlo noise:\n"
@@ -1869,7 +1852,7 @@ _PARM_HELP = {
     "gs_subj_name#": "Subject name matching atlas_report.json / subjects/*_resampled.vtk.",
     "gs_factor_a#": "Factor A level for this subject (e.g., 'Control', 'Patient').",
     "gs_factor_b#": "Factor B level for this subject in 2-Way factorial designs (e.g., 'Baseline', 'Loaded').",
-    "gs_subj_id#": "Optional subject/patient identifier for repeated scans or paired designs.",
+    "gs_subj_id#": "Stable participant identifier shared by all repeated scans. Required for included scans in SSM validation.",
     "gs_cov_val#": "Optional numeric covariate value for this subject (e.g., age, BMI, timepoint, or load). Leave blank if unused.",
     "gs_include#": "Uncheck to exclude this subject from the statistical comparison without rebuilding the Atlas.",
     "gs_k_modes": "Number of leading PCA modes used for Hotelling's T^2 / Pillai's trace, mode-by-mode tests, and Regularized LDA (0 = Auto PA).",
@@ -1885,27 +1868,15 @@ _PARM_HELP = {
     "gs_report": "Summary of omnibus RRPP Procrustes ANOVA, multivariate PC test, centroid-size allometry check, cross-validated LDA, vertex-wise FDR hits, and mode-by-mode tests.",
 
     # --- Tab 5: Advanced Solver ---
-    "check_topo_btn": (
-        "Inspect all wired input meshes for vertex/face counts, disconnected pieces, holes (boundary loops b), "
-        "and handles (genus g). Shapes should share the same genus g and boundary count b before solving."
-    ),
+    "check_topo_btn": "Check the topology of wired SOP inputs. Inspect external mesh files separately.",
     "topo_drop_islands": "When running Auto-Clean Small Defects, remove disconnected small floating mesh islands and keep only the largest connected component.",
     "topo_max_hole_diam": "Maximum boundary loop diameter (mm) to automatically cap with a centroid fan during Auto-Clean Small Defects (0 = leave all holes open).",
-    "clean_topo_btn": "Run automated small-defect topological pre-cleaning on wired inputs and write *_cleaned.vtk files into <work_dir>/cleaned_inputs/.",
+    "clean_topo_btn": "Write cleaned copies of wired inputs to a new folder. Check the meshes, update all landmarks and select the cleaned files explicitly before solving.",
     "topology_report": "Summary of vertex/face counts, connected components, genus (g), and open boundary loops (b) for every wired input.",
-    "init_mode": (
-        "How the solver creates the starting guess before optimization:\n"
-        "- Auto: Recommended default (0-landmark automatic initialization).\n"
-        "- Spectral / Procrustes / Closest: Alternative initializers if Auto struggles on an unusual shape."
-    ),
-    "solver_res_mode": (
-        "Controls speed vs. memory for large meshes:\n"
-        "- Auto: Automatically uses Coarse-to-Fine for high-genus meshes with >2,500 vertices.\n"
-        "- Coarse-to-Fine + Banded: Fast, low-memory multi-resolution solve.\n"
-        "- Dense: Full-resolution direct solve (best only for small meshes)."
-    ),
-    "coarse_target": "Target vertex count for the coarse level when Coarse-to-Fine mode is active (default 1600).",
-    "band_rings": "Number of vertex neighborhood rings for the sparse banded refinement pass (0 = choose automatically).",
+    "init_mode": "Choose an initial map for the solve. Auto allows the solver to choose. Inspect landmark sources separately.",
+    "solver_res_mode": "Choose automatic selection, a coarse solve with banded refinement, or a dense pairwise solve. Atlas and projection choose resolution internally.",
+    "coarse_target": "Requested vertex count when a coarse stage runs. A dense solve skips this setting.",
+    "band_rings": "Neighborhood size for banded refinement when used. Zero lets the solver choose.",
     "eps": "Regularization parameter epsilon controlling map smoothness (0 = use the solver's built-in default).",
     "max_iters": "Maximum optimizer iterations per stage (0 = use the solver's built-in default).",
     "eps_schedule": "Optional comma-separated coarse-to-fine epsilon schedule (e.g., '0.5,0.1,0.02'). Leave blank for default.",
@@ -1917,7 +1888,7 @@ _PARM_HELP = {
         "Keep failed registrations for inspection. Diagnostic results remain ineligible for analysis even when the solver exits successfully."
     ),
     "multi_part_mode": (
-        "Enable for multi-part assemblies (e.g., femur + tibia or multi-organ meshes). "
+        "Reserved for multi-part assemblies (e.g., femur + tibia or multi-organ meshes). "
         "Splits each input by the Part Attribute (or connected components) and registers each matching part independently."
     ),
     "multi_part_invert_procrustes": (
@@ -1929,25 +1900,13 @@ _PARM_HELP = {
         "Leave blank (or if absent on the geometry) to split by connected components."
     ),
     "threads": "Number of CPU threads for parallel solver stages (0 = automatically use all available CPU cores).",
-    "atlas_workers": (
-        "Number of cohort subjects to register concurrently during Atlas & SSM builds "
-        "(default 2; 0 = memory-capped auto <= 1.4 GB, 1 = sequential)."
-    ),
-    "early_stop_iter1": (
-        "Enabled by default for speed: allows the Atlas solver to stop after outer iteration 1 "
-        "if the Frechet mean template shift is already below tolerance."
-    ),
-    "compute_loo": (
-        "Compute Leave-One-Out (LOO) generalization error curves in ssm_model.json during SSM builds."
-    ),
+    "atlas_workers": "Number of concurrent atlas registrations. Choose 1 for sequential processing. Zero delegates selection to the solver.",
+    "early_stop_iter1": "Allow the atlas solver to stop after the first iteration if the template shift falls below its tolerance.",
+    "compute_loo": "Write a leave-one-mesh-out metric for the fitted correspondences. Repeated scans need participant-level evaluation. This metric alone does not validate generalization.",
     "extra_cli_args": "Advanced: any additional command-line flags passed straight through to implicit-minimal-matcher.",
-    "atlas_template_mode": (
-        "Choose how the custom atlas/template mesh is used during Cohort Atlas & SSM builds:\n"
-        "- Use as Initial Template: Start from your mesh and update it to the cohort Fréchet mean.\n"
-        "- Keep Template Fixed: Register every cohort subject directly onto your mesh without updating the template."
-    ),
+    "atlas_template_mode": "Update the selected template during atlas fitting or hold its geometry fixed.",
     "supplement_auto_anchors": (
-        "Opt-in (--supplement-auto-anchors): When sparse user landmarks (<14) are supplied on genus >= 1 surfaces, "
+        "When a supported solve uses sparse landmarks, ask the solver to "
         "supplement distant un-anchored regions with soft salient auto-anchors outside an exclusion radius around your landmarks."
     ),
     "pairwise_qa_display": (

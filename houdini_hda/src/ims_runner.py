@@ -25,7 +25,7 @@ import tempfile
 
 _MATCHER_PROTOCOL = {"hdaProtocol": 1, "registrationGate": 2, "modelIdentity": "ims-ssm1-sha256-v1"}
 
-_PROCS = {}          # node.path() -> dict(proc, start, log, mode, out_dir, metrics_json)
+_PROCS = {}          # node.sessionId() -> running surface solve
 _CALLBACK_ON = [False]
 
 
@@ -91,7 +91,7 @@ def _begin_surface_run(node, mode):
 def _log_path(node, mode=None):
     if mode is None:
         mode = node.parm("mode").evalAsString()
-    return os.path.join(_work_dir(node), f"ims_{mode}.log")
+    return os.path.join(_mode_output_dir(node, mode), f"ims_{mode}.log")
 
 
 def _set_parm_safe(node, name, value):
@@ -310,8 +310,9 @@ def clean_topology_button(kwargs):
         return
     max_diam = float(node.evalParm("topo_max_hole_diam")) if node.parm("topo_max_hole_diam") else 0.0
     drop_isl = bool(node.evalParm("topo_drop_islands")) if node.parm("topo_drop_islands") else True
-    out_dir = os.path.join(_work_dir(node), "cleaned_inputs")
-    os.makedirs(out_dir, exist_ok=True)
+    root = os.path.join(_work_dir(node), "cleaned_inputs")
+    os.makedirs(root, exist_ok=True)
+    out_dir = tempfile.mkdtemp(dir=root, prefix="clean-")
 
     lines = [f"Small-Defect Pre-Cleaning (drop_islands={drop_isl}, max_hole_diam={max_diam:g}):"]
     for i, inp in enumerate(inputs):
@@ -339,61 +340,51 @@ def clean_topology_button(kwargs):
 # Landmark multiparm helpers & Slicer I/O callbacks
 # ---------------------------------------------------------------------------
 
+def _checked_pick(text, count, kind, where):
+    try:
+        ids = parse_point_selection_string(text, count, strict=True)
+    except ValueError as exc:
+        raise hou.NodeError(f"{where}: {exc}") from exc
+    if kind == "point" and len(ids) != 1:
+        raise hou.NodeError(f"{where}: select exactly one point.")
+    if kind == "curve" and (len(ids) < 2 or any(a == b for a, b in zip(ids, ids[1:]))):
+        raise hou.NodeError(f"{where}: select at least two ordered points without consecutive duplicates.")
+    if kind not in ("point", "curve"):
+        raise hou.NodeError(f"{where}: choose Point or Geodesic Curve.")
+    return ids
+
+
 def _collect_multiparm_landmarks(node, geo_a, geo_b):
-    """Return (lists_a, lists_b, labels, is_any_curve) from num_landmarks multiparm."""
+    """Validate complete, ordered wired pairs before writing any pins."""
     n = int(node.evalParm("num_landmarks"))
-    n_a = len(geo_a.points()) if geo_a is not None else 0
-    n_b = len(geo_b.points()) if geo_b is not None else 0
+    if not n:
+        return [], [], []
+    if any(node.evalParm(k).strip() for k in ("mesh_a_file", "mesh_b_file", "lm_file_a", "lm_file_b")):
+        raise hou.NodeError("Picked landmarks require wired meshes. Clear both mesh and landmark file fields or remove the picks.")
+    if geo_a is None or geo_b is None:
+        raise hou.NodeError("Wire both inputs before using picked landmarks.")
+    n_a, n_b = len(geo_a.points()), len(geo_b.points())
     lists_a, lists_b, labels = [], [], []
     for i in range(1, n + 1):
-        sa = node.evalParm(f"lm_a{i}").strip()
-        sb = node.evalParm(f"lm_b{i}").strip()
-        if not sa or not sb:
-            continue
-        ia = parse_point_selection_string(sa, n_a)
-        ib = parse_point_selection_string(sb, n_b)
-        if not ia or not ib:
-            continue
-        lbl = node.evalParm(f"lm_label{i}").strip() or f"L-{i}"
-        lists_a.append(ia)
-        lists_b.append(ib)
-        labels.append(lbl)
+        kind = node.parm(f"lm_type{i}").evalAsString()
+        lists_a.append(_checked_pick(node.evalParm(f"lm_a{i}"), n_a, kind, f"Landmark {i}, Mesh A"))
+        lists_b.append(_checked_pick(node.evalParm(f"lm_b{i}"), n_b, kind, f"Landmark {i}, Mesh B"))
+        label = node.evalParm(f"lm_label{i}").strip()
+        labels.append(label if label and label != "L-#" else f"L-{i}")
     return lists_a, lists_b, labels
 
 
-def import_landmarks(kwargs):
-    node = kwargs["node"]
-    path_a = node.evalParm("lm_file_a").strip()
-    path_b = node.evalParm("lm_file_b").strip()
-    if not path_a or not path_b:
-        _msg("Set both Landmark File A and Landmark File B before importing.",
-             hou.severityType.Warning)
-        return
-    if not os.path.isfile(path_a) or not os.path.isfile(path_b):
-        _msg("One or both landmark files do not exist on disk.", hou.severityType.Error)
-        return
-
-    inputs = node.inputs()
-    if len(inputs) < 2 or inputs[0] is None or inputs[1] is None:
-        _msg("Wire Input 0 (Mesh A) and Input 1 (Mesh B) before importing landmarks.",
-             hou.severityType.Warning)
-        return
-
-    rows_a = read_landmarks_to_indices(path_a, inputs[0].geometry())
-    rows_b = read_landmarks_to_indices(path_b, inputs[1].geometry())
-    count = min(len(rows_a), len(rows_b))
-    node.parm("num_landmarks").set(count)
-    for i in range(count):
-        lbl_a, idxs_a, mtype_a = rows_a[i]
-        _lbl_b, idxs_b, _mtype_b = rows_b[i]
-        k = i + 1
-        node.parm(f"lm_label{k}").set(lbl_a)
-        node.parm(f"lm_type{k}").set("curve" if (len(idxs_a) > 1 or mtype_a.lower() != "fiducial") else "point")
-        node.parm(f"lm_a{k}").set(" ".join(str(x) for x in idxs_a))
-        node.parm(f"lm_b{k}").set(" ".join(str(x) for x in idxs_b))
-    _update_landmark_source_banner(node)
-    _bump_result_version(node)
-    _set_parm_safe(node, "status", f"Imported {count} landmark(s) into multiparm.")
+def _landmark_export_folder(node, fmt, labels, groups, subfolder):
+    if fmt == "mrk_json":
+        if any(len(ids) != 1 for ids in groups):
+            raise hou.NodeError("Choose Vertex Indices (.pinned) to preserve all ordered curve points.")
+        if len({label.casefold() for label in labels}) != len(labels):
+            raise hou.NodeError("Slicer point labels must be unique. Check for duplicate names.")
+    elif fmt != "pinned":
+        raise hou.NodeError("Choose a supported landmark export format.")
+    parent = os.path.join(_work_dir(node), subfolder)
+    os.makedirs(parent, exist_ok=True)
+    return tempfile.mkdtemp(dir=parent, prefix="export-")
 
 
 def export_landmarks(kwargs):
@@ -410,9 +401,8 @@ def export_landmarks(kwargs):
         _msg("No valid paired landmarks to export.", hou.severityType.Warning)
         return
 
-    out_dir = _work_dir(node)
-    os.makedirs(out_dir, exist_ok=True)
     fmt = node.parm("lm_export_fmt").evalAsString()
+    out_dir = _landmark_export_folder(node, fmt, labels, lists_a, "landmarks")
     if fmt == "pinned":
         pa = os.path.join(out_dir, "landmarks_a.pinned")
         pb = os.path.join(out_dir, "landmarks_b.pinned")
@@ -425,8 +415,6 @@ def export_landmarks(kwargs):
         pts_b = [geo_b.point(idxs[0]).position() for idxs in lists_b]
         write_slicer_mrk_json(pa, labels, pts_a, "Fiducial")
         write_slicer_mrk_json(pb, labels, pts_b, "Fiducial")
-    _set_parm_safe(node, "lm_file_a", pa)
-    _set_parm_safe(node, "lm_file_b", pb)
     _update_landmark_source_banner(node)
     _set_parm_safe(node, "status", f"Exported {len(lists_a)} landmark(s) to {out_dir}")
 
@@ -444,12 +432,19 @@ def _update_landmark_source_banner(node):
             valid_mp += 1
     fa = node.evalParm("lm_file_a").strip() if node.parm("lm_file_a") else ""
     fb = node.evalParm("lm_file_b").strip() if node.parm("lm_file_b") else ""
-    if valid_mp > 0:
-        msg = f"Active: {valid_mp} picked multiparm pair(s) (overrides file fields)"
+    has_file_mesh = any(node.evalParm(k).strip() for k in ("mesh_a_file", "mesh_b_file"))
+    if n_mp and (fa or fb or has_file_mesh):
+        msg = "Conflict. Clear the file fields or remove the wired picks."
+    elif valid_mp != n_mp:
+        msg = "Incomplete: enter both sides of every pair or remove unused rows"
+    elif valid_mp:
+        msg = f"Picked pairs ({valid_mp}). Point indices are checked at solve time."
     elif fa and fb:
         msg = f"Active: files ({os.path.basename(fa)} + {os.path.basename(fb)})"
     elif fa or fb:
         msg = "Incomplete: set BOTH Landmark File A and B before solving"
+    elif has_file_mesh:
+        msg = "No explicit landmarks. The solver checks for matching sidecars next to the mesh files."
     else:
         msg = "None — automatic 0-landmark solve"
     _set_parm_safe(node, "lm_active_source", msg)
@@ -535,105 +530,111 @@ def _detect_sidecar_landmark_file(mesh_path):
 
 
 def sync_atlas_landmark_subjects(kwargs):
-    """Populate subject rows in Landmark Groups and Per-Subject Landmark Files from inputs/folder."""
+    """Fill wired picks and file rows without reassigning an earlier subject's annotations."""
     node = kwargs["node"]
     specs = _get_cohort_subject_specs(node)
     if not specs:
         _msg("No cohort inputs or folder meshes found to sync.", hou.severityType.Warning)
         return
+    names = [sp["name"] for sp in specs]
+    if len(set(names)) != len(names) or any(
+            not name or name != name.strip() or any(c in name for c in '$`,"[]\r\n') for name in names):
+        raise hou.NodeError("Sync requires unique mesh stems that can be used as literal subject names.")
+    files = _collect_atlas_landmark_files(node, strict=True)
+    if set(files) - set(names):
+        raise hou.NodeError("A landmark file belongs to a subject outside this cohort. Review its subject before syncing.")
 
-    p_ng = node.parm("atlas_num_lm_groups")
-    if p_ng is not None:
-        ng = int(p_ng.eval())
-        if ng == 0:
-            p_ng.set(1)
-            ng = 1
-        for g in range(1, ng + 1):
-            p_np = node.parm(f"atlas_lm_pts_{g}")
-            if p_np is None:
+    # Check all old values before resizing any multiparm. Changing wiring can
+    # change the subject at an existing index without changing the row number.
+    wired = node.parm("cohort_source").evalAsString() == "inputs"
+    ng = int(node.evalParm("atlas_num_lm_groups"))
+    if ng and not wired:
+        raise hou.NodeError("Picked landmark groups require wired inputs. Review or clear them before syncing a folder.")
+    saved = {}
+    for g in range(1, ng + 1):
+        old_n = int(node.evalParm(f"atlas_lm_pts_{g}"))
+        for r in range(1, old_n + 1):
+            text = node.evalParm(f"atlas_lm_pt_{g}_{r}").strip()
+            if not text:
                 continue
-            existing_by_idx = {}
-            existing_by_name = {}
-            old_n = int(p_np.eval())
-            for r in range(1, old_n + 1):
-                p_si = node.parm(f"atlas_lm_subj_idx_{g}_{r}")
-                p_sn = node.parm(f"atlas_lm_subj_name_{g}_{r}")
-                p_pt = node.parm(f"atlas_lm_pt_{g}_{r}")
-                pt_val = p_pt.evalAsString().strip() if p_pt is not None else ""
-                if pt_val:
-                    if p_sn is not None and p_sn.evalAsString().strip():
-                        existing_by_name[p_sn.evalAsString().strip()] = pt_val
-                    if p_si is not None:
-                        existing_by_idx[int(p_si.eval())] = pt_val
-            p_np.set(len(specs))
-            for r, sp in enumerate(specs, start=1):
-                _set_parm_safe(node, f"atlas_lm_subj_idx_{g}_{r}", int(sp["idx"]))
-                _set_parm_safe(node, f"atlas_lm_subj_name_{g}_{r}", sp["name"])
-                kept = existing_by_name.get(sp["name"], existing_by_idx.get(int(sp["idx"]), ""))
-                _set_parm_safe(node, f"atlas_lm_pt_{g}_{r}", kept)
+            idx = int(node.evalParm(f"atlas_lm_subj_idx_{g}_{r}"))
+            name = node.evalParm(f"atlas_lm_subj_name_{g}_{r}").strip()
+            if not 0 <= idx < len(names) or (name and name != names[idx]) or (g, idx) in saved:
+                raise hou.NodeError(f"Check landmark group {g}, row {r}. Sync cannot reassign a pick to another subject.")
+            saved[g, idx] = text
 
-    p_nf = node.parm("atlas_num_lm_files")
-    if p_nf is not None:
-        existing_files = {}
-        old_nf = int(p_nf.eval())
-        for r in range(1, old_nf + 1):
-            p_sn = node.parm(f"atlas_lm_file_subj{r}")
-            p_fp = node.parm(f"atlas_lm_file_path{r}")
-            if p_sn is not None and p_fp is not None:
-                sn = p_sn.evalAsString().strip()
-                fp = p_fp.evalAsString().strip()
-                if sn and fp:
-                    existing_files[sn] = fp
-        p_nf.set(len(specs))
+    for g in range(1, ng + 1):
+        node.parm(f"atlas_lm_pts_{g}").set(len(specs))
         for r, sp in enumerate(specs, start=1):
-            _set_parm_safe(node, f"atlas_lm_file_subj{r}", sp["name"])
-            fp = existing_files.get(sp["name"]) or _detect_sidecar_landmark_file(sp["path"])
-            _set_parm_safe(node, f"atlas_lm_file_path{r}", fp)
+            idx = sp["idx"]
+            _set_parm_safe(node, f"atlas_lm_subj_idx_{g}_{r}", idx)
+            _set_parm_safe(node, f"atlas_lm_subj_name_{g}_{r}", sp["name"])
+            _set_parm_safe(node, f"atlas_lm_pt_{g}_{r}", saved.get((g, idx), ""))
 
+    # Leave automatic sidecars and manifest paths to the solver.
+    node.parm("atlas_num_lm_files").set(len(specs))
+    for r, name in enumerate(names, start=1):
+        _set_parm_safe(node, f"atlas_lm_file_subj{r}", name)
+        _set_parm_safe(node, f"atlas_lm_file_path{r}", files.get(name, ""))
     _update_atlas_landmark_source_banner(node)
     _bump_result_version(node)
     _set_parm_safe(node, "status", f"Synced {len(specs)} cohort subject(s) into Landmarks tab.")
 
 
-def _collect_atlas_multiparm_landmarks(node):
-    """Collect picked cohort landmark groups."""
-    per_idx = {}
-    per_name = {}
-    groups = []
-    p_ng = node.parm("atlas_num_lm_groups")
-    if p_ng is None:
+def _collect_atlas_multiparm_landmarks(node, strict=False):
+    """Allow partial viewport previews. Solve and export require complete groups."""
+    per_idx, per_name, groups = {}, {}, []
+    ng = int(node.evalParm("atlas_num_lm_groups"))
+    if not ng:
         return per_idx, per_name, groups
-    inputs = [inp for inp in node.inputs() if inp is not None]
-    ng = int(p_ng.eval())
-    for g in range(1, ng + 1):
-        p_np = node.parm(f"atlas_lm_pts_{g}")
-        if p_np is None:
+    if node.parm("cohort_source").evalAsString() != "inputs":
+        if strict:
+            raise hou.NodeError("Picked cohort landmarks require wired inputs. Remove the groups to use a folder or manifest.")
+        return per_idx, per_name, groups
+    inputs = node.inputs()
+    specs = _get_cohort_subject_specs(node)
+    if strict:
+        if len(specs) < 2 or any(inp is None for inp in inputs[:len(specs)]):
+            raise hou.NodeError("Wire at least two consecutive inputs starting with Input 0 for cohort picks.")
+        if _collect_atlas_landmark_files(node, strict=True):
+            raise hou.NodeError("Choose one cohort landmark source. Clear the landmark files or remove the picked groups.")
+        template_lm = node.evalParm("atlas_template_lm_file").strip()
+        if template_lm and not template_lm.lower().endswith(".pinned"):
+            raise hou.NodeError("Use ordered .pinned template landmarks with wired picks, or supply named files for every subject.")
+
+    sizes = []
+    for inp in inputs:
+        if inp is None:
             continue
-        lbl = node.evalParm(f"atlas_lm_label{g}").strip() if node.parm(f"atlas_lm_label{g}") else f"L-{g}"
-        ltype = node.parm(f"atlas_lm_type{g}").evalAsString() if node.parm(f"atlas_lm_type{g}") else "point"
-        picks = []
-        nr = int(p_np.eval())
+        geo = inp.geometry()
+        sizes.append(len(geo.points()) if geo is not None else 0)
+    for g in range(1, ng + 1):
+        label = node.evalParm(f"atlas_lm_label{g}").strip()
+        kind = node.parm(f"atlas_lm_type{g}").evalAsString()
+        nr = int(node.evalParm(f"atlas_lm_pts_{g}"))
+        if strict and nr != len(specs):
+            raise hou.NodeError(f"Landmark group {g} needs one pick per wired subject. Sync subjects and complete every row.")
+        picks, seen = [], set()
         for r in range(1, nr + 1):
-            p_pt = node.parm(f"atlas_lm_pt_{g}_{r}")
-            if p_pt is None:
+            idx = int(node.evalParm(f"atlas_lm_subj_idx_{g}_{r}"))
+            name = node.evalParm(f"atlas_lm_subj_name_{g}_{r}").strip()
+            text = node.evalParm(f"atlas_lm_pt_{g}_{r}")
+            if not 0 <= idx < len(specs) or idx in seen or (name and name != specs[idx]["name"]):
+                if strict:
+                    raise hou.NodeError(f"Check landmark group {g}, row {r}. Each input must appear once with its matching subject name.")
                 continue
-            s_pt = p_pt.evalAsString().strip()
-            if not s_pt:
-                continue
-            s_idx = int(node.evalParm(f"atlas_lm_subj_idx_{g}_{r}")) if node.parm(f"atlas_lm_subj_idx_{g}_{r}") else (r - 1)
-            s_name = node.evalParm(f"atlas_lm_subj_name_{g}_{r}").strip() if node.parm(f"atlas_lm_subj_name_{g}_{r}") else ""
-            n_pts = 0
-            if 0 <= s_idx < len(inputs) and inputs[s_idx].geometry() is not None:
-                n_pts = len(inputs[s_idx].geometry().points())
-            idxs = parse_point_selection_string(s_pt, n_pts if n_pts > 0 else 10**9)
-            if not idxs:
-                continue
-            picks.append((s_idx, s_name, idxs))
-            per_idx.setdefault(s_idx, []).append(idxs)
-            if s_name:
-                per_name.setdefault(s_name, []).append(idxs)
+            seen.add(idx)
+            name = specs[idx]["name"]
+            if strict:
+                ids = _checked_pick(text, sizes[idx], kind, f"Landmark group {g}, Input {idx}")
+            else:
+                ids = parse_point_selection_string(text, sizes[idx])
+            if ids:
+                picks.append((idx, name, ids))
+                per_idx.setdefault(idx, []).append(ids)
+                per_name.setdefault(name, []).append(ids)
         if picks:
-            groups.append({"label": lbl or f"L-{g}", "type": ltype, "picks": picks})
+            groups.append({"label": label if label and label != "L-#" else f"L-{g}", "type": kind, "picks": picks})
     return per_idx, per_name, groups
 
 
@@ -648,11 +649,15 @@ def _collect_atlas_landmark_files(node, strict=False):
         p_sn = node.parm(f"atlas_lm_file_subj{r}")
         p_fp = node.parm(f"atlas_lm_file_path{r}")
         if p_sn is None or p_fp is None:
+            if strict:
+                raise hou.NodeError(f"Incomplete cohort landmark file row {r}.")
             continue
         sn = p_sn.evalAsString().strip()
         fp = p_fp.evalAsString().strip()
         if fp:
             ap = os.path.abspath(os.path.expanduser(fp))
+            if strict and any(c in ap for c in ',"[]\r\n'):
+                raise hou.NodeError(f"The landmark path in row {r} contains a character reserved by the cohort manifest.")
             if strict and (not sn or sn in out or not os.path.isfile(ap)):
                 raise hou.NodeError(f"Check cohort landmark row {r}. Provide a unique subject and an existing file.")
             if sn and os.path.isfile(ap):
@@ -661,69 +666,49 @@ def _collect_atlas_landmark_files(node, strict=False):
 
 
 def export_atlas_landmarks(kwargs):
-    """Export picked cohort landmark groups to per-subject .mrk.json or .pinned files."""
+    """Export complete wired groups without changing the active landmark source."""
     node = kwargs["node"]
-    per_idx, _per_name, groups = _collect_atlas_multiparm_landmarks(node)
+    per_idx, _per_name, groups = _collect_atlas_multiparm_landmarks(node, strict=True)
     if not groups:
         _msg("No picked cohort landmarks to export.", hou.severityType.Warning)
         return
-
-    specs = _get_cohort_subject_specs(node)
-    inputs = [inp for inp in node.inputs() if inp is not None]
-    out_dir = os.path.join(_work_dir(node), "atlas_landmarks")
-    os.makedirs(out_dir, exist_ok=True)
-    fmt = node.parm("lm_export_fmt").evalAsString() if node.parm("lm_export_fmt") else "mrk_json"
-
-    exported = {}
-    for sp in specs:
-        si = int(sp["idx"])
-        sname = sp["name"]
-        subj_lists = per_idx.get(si, [])
-        if not subj_lists:
-            continue
-        subj_labels = []
-        for grp in groups:
-            for p_si, _p_sn, _idxs in grp["picks"]:
-                if p_si == si:
-                    subj_labels.append(grp["label"])
-                    break
-        has_geo = (0 <= si < len(inputs) and inputs[si].geometry() is not None)
-        if fmt == "mrk_json" and has_geo and all(len(lst) == 1 for lst in subj_lists):
-            geo_s = inputs[si].geometry()
-            pts_3d = [geo_s.point(lst[0]).position() for lst in subj_lists]
-            fpath = os.path.join(out_dir, f"{sname}.mrk.json")
-            write_slicer_mrk_json(fpath, subj_labels or [f"L-{k+1}" for k in range(len(pts_3d))], pts_3d, "Fiducial")
+    fmt = node.parm("lm_export_fmt").evalAsString()
+    labels = [group["label"] for group in groups]
+    out_dir = _landmark_export_folder(node, fmt, labels, per_idx[0], "atlas_landmarks")
+    inputs = node.inputs()
+    for sp in _get_cohort_subject_specs(node):
+        idx, stem = sp["idx"], sp["name"]
+        rows = per_idx[idx]
+        if fmt == "mrk_json":
+            geo = inputs[idx].geometry()
+            positions = [geo.point(ids[0]).position() for ids in rows]
+            write_slicer_mrk_json(os.path.join(out_dir, stem + ".mrk.json"), labels, positions)
         else:
-            fpath = os.path.join(out_dir, f"{sname}.pinned")
-            write_pinned_landmarks(fpath, subj_lists)
-        exported[sname] = fpath
-
-    if exported and node.parm("atlas_num_lm_files") is not None:
-        node.parm("atlas_num_lm_files").set(len(specs))
-        for r, sp in enumerate(specs, start=1):
-            _set_parm_safe(node, f"atlas_lm_file_subj{r}", sp["name"])
-            if sp["name"] in exported:
-                _set_parm_safe(node, f"atlas_lm_file_path{r}", exported[sp["name"]])
-
+            write_pinned_landmarks(os.path.join(out_dir, stem + ".pinned"), rows)
     _update_atlas_landmark_source_banner(node)
-    _set_parm_safe(node, "status", f"Exported cohort landmarks for {len(exported)} subject(s) -> {out_dir}")
+    _set_parm_safe(node, "status", f"Exported cohort landmarks for {len(per_idx)} subject(s) to {out_dir}")
 
 
 def _update_atlas_landmark_source_banner(node):
     if node is None or node.parm("atlas_lm_active_source") is None:
         return
-    per_idx, _per_name, groups = _collect_atlas_multiparm_landmarks(node)
-    lm_files = _collect_atlas_landmark_files(node)
-    tmpl_lm = node.evalParm("atlas_template_lm_file").strip() if node.parm("atlas_template_lm_file") else ""
-    tmpl_tag = f" + template ({os.path.basename(tmpl_lm)})" if tmpl_lm else ""
-    if groups:
-        msg = f"Active: {len(groups)} picked group(s) across {len(per_idx)} subject(s) (overrides files){tmpl_tag}"
-    elif lm_files:
-        msg = f"Active: {len(lm_files)} per-subject landmark file(s){tmpl_tag}"
-    elif tmpl_lm:
-        msg = f"Template landmark file only ({os.path.basename(tmpl_lm)}) — add subject landmarks to guide registration"
+    ng = int(node.evalParm("atlas_num_lm_groups"))
+    nf = int(node.evalParm("atlas_num_lm_files"))
+    files = sum(bool(p and p.evalAsString().strip())
+                for p in (node.parm(f"atlas_lm_file_path{r}") for r in range(1, nf + 1)))
+    wired = node.parm("cohort_source").evalAsString() == "inputs"
+    if ng and (files or not wired):
+        msg = "Conflict. Choose wired picks, per-subject files or a folder without picked groups."
+    elif ng:
+        msg = f"Picked groups ({ng}). Every wired subject needs one pick per group."
+    elif files:
+        msg = f"Per-subject files ({files}). Subject names and paths are checked at solve time."
+    elif not wired:
+        msg = "The solver checks the cohort manifest and mesh sidecars for landmarks."
     else:
-        msg = "None — automatic 0-landmark atlas solve"
+        msg = "No subject landmarks selected."
+    if node.evalParm("atlas_template_lm_file").strip():
+        msg += " A template landmark file is selected."
     _set_parm_safe(node, "atlas_lm_active_source", msg)
 
 
@@ -920,7 +905,7 @@ def export_cohort_qa_button(kwargs):
             "solver_total_faces": int(sq.get("totalFaces", 0)),
             "solver_sym_dirichlet": f"{float(sq.get('symDirichlet', 0.0)):.6f}",
             "solver_phi_exact": int(bool(sq.get("phiExact", True))),
-            "solver_verdict": str(qa_obj.get("verdict", "OK")),
+            "solver_verdict": str(qa_obj.get("status", "UNKNOWN")),
         }
         rows.append(row)
 
@@ -957,8 +942,8 @@ def run_parallel_analysis_mc(ssm, n_trials=1000, threshold="p95", seed=42, metho
     """Parallel Analysis (Monte Carlo PCA noise floor) for 3D covariance-matrix SSMs.
 
     Methods:
-      - 'permutation' (default, most rigorous — Buja & Eyuboglu 1992, SO(3)-invariant):
-        Reconstructs the exact Procrustes-aligned centered vertex displacement tensor
+      - 'permutation' (vertex-wise vector shuffle):
+        Reconstructs the centered vertex displacement tensor from the retained modes
         D (V, N, 3) from ssm_modes.bin and, in each Monte Carlo trial, independently
         permutes each vertex's 3D displacement vector across the N subjects. This is
         non-parametric, rotation-invariant in 3D, and preserves exact per-vertex
@@ -1004,8 +989,10 @@ def run_parallel_analysis_mc(ssm, n_trials=1000, threshold="p95", seed=42, metho
         and ssm["pcScores"].shape == (n_sub, ssm["modes"].shape[0])
     )
 
+    if method == "permutation" and not can_permute:
+        raise ValueError("Vertex permutation requires the fitted modes and matching subject scores.")
     if can_permute:
-        # Exact centered aligned displacement matrix D: (N, V, 3) -> transpose to (V, N, 3)
+        # Centered aligned displacement matrix D: (N, V, 3) -> transpose to (V, N, 3)
         modes_f32 = np.asarray(ssm["modes"], dtype=np.float32)       # (M, V, 3)
         scores_f32 = np.asarray(ssm["pcScores"], dtype=np.float32)   # (N, M)
         D_nv3 = np.tensordot(scores_f32, modes_f32, axes=([1], [0])) # (N, V, 3)
@@ -1013,9 +1000,11 @@ def run_parallel_analysis_mc(ssm, n_trials=1000, threshold="p95", seed=42, metho
         D_vn3 = np.ascontiguousarray(np.transpose(D_nv3, (1, 0, 2))) # (V, N, 3)
 
         pct_trials = np.empty((n_trials, n_modes), dtype=np.float64)
+        subject_ids = np.broadcast_to(np.arange(n_sub), (n_v, n_sub))
         for t in range(n_trials):
-            # Permute each vertex's 3D vector independently across the N subjects (SO(3)-invariant)
-            perm_vn3 = rng.permuted(D_vn3, axis=1)
+            # One permutation per vertex. XYZ must come from the same subject.
+            order = rng.permuted(subject_ids, axis=1)
+            perm_vn3 = np.take_along_axis(D_vn3, order[:, :, None], axis=1)
             P = np.transpose(perm_vn3, (1, 0, 2)).reshape(n_sub, 3 * n_v)
             G = (P @ P.T).astype(np.float64)
             evals = np.linalg.eigvalsh(G)[::-1]
@@ -1130,14 +1119,15 @@ def load_ssm_button(kwargs):
     atlas_dir = _atlas_dir_for_node(node)
     bin_path = os.path.join(atlas_dir, "ssm_modes.bin")
     tmpl_vtk = os.path.join(atlas_dir, "atlas_template.vtk")
-    tmpl_json = os.path.join(atlas_dir, "atlas_template.json")
-    if not os.path.isfile(bin_path) or (not os.path.isfile(tmpl_vtk) and not os.path.isfile(tmpl_json)):
-        _msg(
-            f"Could not find ssm_modes.bin and atlas_template.vtk/.json in:\n{atlas_dir}\n\n"
-            "Set 'Atlas Model Dir' to a previously exported work folder or atlas_out/ folder.",
-            hou.severityType.Warning,
-        )
-        return
+    if node.sessionId() in _PROCS:
+        raise hou.NodeError("Wait for the current solve before loading another model.")
+    try:
+        if not os.path.isfile(bin_path) or not os.path.isfile(tmpl_vtk):
+            raise ValueError("Choose an atlas run containing ssm_modes.bin and atlas_template.vtk.")
+        load_ssm_model(atlas_dir)
+    except (OSError, ValueError) as exc:
+        _fail_surface(node, "atlas", exc)
+        raise hou.NodeError(str(exc)) from exc
 
     # Restore saved session settings (Parallel Analysis + slider pose) if ssm_session.json exists
     sess_path = os.path.join(atlas_dir, "ssm_session.json")
@@ -1168,7 +1158,7 @@ def load_ssm_button(kwargs):
     _set_parm_safe(node, "atlas_model_dir", atlas_dir)
     _set_parm_safe(node, "mode", "atlas")
     _set_parm_safe(node, "atlas_view", "pca")
-    _clear_node_cache(node)
+    _surface_state(node, "atlas", "ready")
     ssm = sync_atlas_ui(node, export_vtks=False)
     _bump_result_version(node)
     if ssm is not None:
@@ -1188,36 +1178,35 @@ def run_mc_noise_filter_button(kwargs):
 
 
 def run_ssm_validation_button(kwargs):
-    """Compute 3-Metric SSM Validation Triad (Compactness, Generalization, Specificity) & export CSV."""
+    """Validate the selected scans with all scans from each participant held out together."""
     node = kwargs["node"]
     atlas_dir = _atlas_dir_for_node(node)
-    entries = _get_subject_entries(node, atlas_dir)
-    if len(entries) < 3:
-        _msg("SSM Validation Triad requires at least 3 Atlas subjects.", hou.severityType.Warning)
-        return
-    X_list = []
-    for idx, ent in enumerate(entries):
-        m = _cached_mesh(node, f"qa_def_{idx}", ent["path"])
-        if m is None:
-            _msg(f"Missing resampled subject mesh: {ent['path']}", hou.severityType.Warning)
-            return
-        X_list.append(m["points"])
-    X_all = np.asarray(X_list, dtype=np.float64)
-    n_syn = int(node.evalParm("ssm_val_samples")) if node.parm("ssm_val_samples") else 200
-    seed = int(node.evalParm("mc_seed")) if node.parm("mc_seed") else 42
-    triad = compute_ssm_validation_triad(X_all, n_specificity_samples=n_syn, seed=seed)
-    csv_out = export_ssm_validation_csv(triad, os.path.join(atlas_dir, "ssm_validation_triad.csv"))
-    rep = format_ssm_validation_report(triad)
     prev = node.evalParm("ssm_summary").strip() if node.parm("ssm_summary") else ""
-    if "SSM Validation Triad" in prev:
-        prev = prev.split("\n\nSSM Validation Triad", 1)[0]
+    prev = prev.split("SSM Validation Triad", 1)[0].rstrip()
+    try:
+        bundle = load_atlas_bundle_from_disk(atlas_dir)
+        scans, ids = select_validation_scans(bundle, _raw_design_rows(node))
+        n_syn = int(node.evalParm("ssm_val_samples"))
+        seed = int(node.evalParm("mc_seed"))
+        triad = compute_ssm_validation_triad(
+            scans, subject_ids=ids, n_specificity_samples=n_syn, seed=seed
+        )
+        csv_out = export_ssm_validation_csv(triad, os.path.join(atlas_dir, "ssm_validation_triad.csv"))
+    except Exception as exc:
+        _set_parm_safe(node, "ssm_summary", prev)
+        _set_parm_safe(node, "status", f"SSM validation failed: {exc}")
+        _msg(str(exc), hou.severityType.Warning)
+        return
+    rep = format_ssm_validation_report(triad)
+    rep += (f"\n  {len(ids)} of {len(bundle['entries'])} scans included, "
+            f"{len(set(ids))} participants (Subject ID).")
     _set_parm_safe(node, "ssm_summary", (prev + "\n\n" + rep).strip())
     _set_parm_safe(node, "status", f"Exported SSM Validation Triad -> {os.path.basename(csv_out)}")
 
 
-def sync_atlas_ui(node, export_vtks=False):
+def sync_atlas_ui(node, export_vtks=False, atlas_dir=None):
     """Update ssm_active_modes (hiding unused/noise Mode sliders) and ssm_summary from ssm_modes.bin."""
-    atlas_dir = _atlas_dir_for_node(node)
+    atlas_dir = atlas_dir or _atlas_dir_for_node(node)
     bin_path = os.path.join(atlas_dir, "ssm_modes.bin")
     if not os.path.isfile(bin_path):
         return None
@@ -1286,6 +1275,18 @@ def sync_atlas_ui(node, export_vtks=False):
 
 def _common_solver_flags(node, mode):
     args = []
+    # Atlas and projection choose the solver automatically. All workflows can
+    # set the target size and band width for the coarse-to-fine solver.
+    resolution = node.parm("solver_res_mode").evalAsString() if mode == "pairwise" else "auto"
+    if resolution == "dense":
+        args.append("--dense")
+    else:
+        if resolution == "coarse_to_fine":
+            args.append("--coarse-to-fine")
+        for parm, flag in (("coarse_target", "--coarse-target"), ("band_rings", "--band-rings")):
+            value = int(node.evalParm(parm))
+            if value > 0:
+                args += [flag, str(value)]
     init_mode = node.parm("init_mode").evalAsString()
     if init_mode:
         args += ["--init-mode", init_mode]
@@ -1309,17 +1310,13 @@ def _common_solver_flags(node, mode):
     if threads > 0:
         args += ["--threads", str(threads)]
 
-    extra = node.evalParm("extra_cli_args").strip()
-    if extra:
-        args += shlex.split(extra)
     return args
 
 
 def _build_pairwise_command(node, binary):
-    wdir = _work_dir(node)
     out_dir = _mode_output_dir(node, "pairwise")
     os.makedirs(out_dir, exist_ok=True)
-    in_dir = os.path.join(wdir, "inputs")
+    in_dir = os.path.join(out_dir, "inputs")
     os.makedirs(in_dir, exist_ok=True)
 
     inputs = node.inputs()
@@ -1345,6 +1342,9 @@ def _build_pairwise_command(node, binary):
     else:
         raise hou.NodeError("Pairwise mode requires Input 1 (Mesh B) or Mesh B File.")
 
+    if any(not path.lower().endswith((".obj", ".vtk")) for path in (path_a, path_b)):
+        raise hou.NodeError("The HDA needs VTK or OBJ inputs for pairwise morphs and correspondence QA.")
+
     # CLI takes: <dir> <meshA_filename> <meshB_filename> when in same dir, or copy into in_dir
     if os.path.dirname(path_a) != os.path.dirname(path_b):
         dst_a = os.path.join(in_dir, "mesh_a" + os.path.splitext(path_a)[1])
@@ -1362,7 +1362,7 @@ def _build_pairwise_command(node, binary):
     metrics_json = os.path.join(out_dir, "metrics.json")
     cmd = [binary, data_dir, name_a, name_b, "--output", out_dir, "--metrics-json", metrics_json]
 
-    # Landmarks: multiparm takes priority if populated, else file paths
+    # Require one unambiguous source of guide landmarks.
     has_landmarks = False
     lists_a, lists_b, _labels = _collect_multiparm_landmarks(node, geo_a, geo_b)
     if lists_a:
@@ -1377,32 +1377,37 @@ def _build_pairwise_command(node, binary):
         lm_b = node.evalParm("lm_file_b").strip()
         if bool(lm_a) != bool(lm_b):
             raise hou.NodeError("Supply both pairwise landmark files or clear both.")
+        if not lm_a:
+            # Retain the CLI's sidecar precedence even when input staging
+            # copies meshes from different folders under new filenames.
+            def pair_sidecar(path):
+                stem = os.path.splitext(path)[0]
+                return next((stem + ext for ext in (".pinned", ".mrk.json", ".fcsv")
+                             if os.path.isfile(stem + ext)), "")
+            lm_a, lm_b = pair_sidecar(path_a), pair_sidecar(path_b)
+            if bool(lm_a) != bool(lm_b):
+                raise hou.NodeError(
+                    f"Found only one landmark sidecar ({lm_a or lm_b}). "
+                    "Supply both pairwise landmark files or choose meshes without sidecars."
+                )
         if lm_a and lm_b:
-            cmd += ["--landmarks-a", os.path.abspath(lm_a), "--landmarks-b", os.path.abspath(lm_b)]
+            cmd += ["--landmarks-a", os.path.abspath(os.path.expanduser(lm_a)),
+                    "--landmarks-b", os.path.abspath(os.path.expanduser(lm_b))]
             has_landmarks = True
 
     p_supp = node.parm("supplement_auto_anchors")
     if has_landmarks and p_supp is not None and bool(p_supp.eval()):
         cmd.append("--supplement-auto-anchors")
 
-    # Solver resolution mode
-    res_mode = node.parm("solver_res_mode").evalAsString()
-    if res_mode == "coarse_to_fine":
-        cmd.append("--coarse-to-fine")
-        ct = int(node.evalParm("coarse_target"))
-        if ct > 0:
-            cmd += ["--coarse-target", str(ct)]
-        br = int(node.evalParm("band_rings"))
-        if br > 0:
-            cmd += ["--band-rings", str(br)]
-    elif res_mode == "dense":
-        cmd.append("--dense")
-
     phi_file = node.evalParm("phi_file").strip()
-    if phi_file and os.path.isfile(phi_file):
-        cmd += ["--phi", os.path.abspath(phi_file)]
+    if phi_file:
+        phi_file = os.path.abspath(os.path.expanduser(phi_file))
+        if not os.path.isfile(phi_file):
+            raise hou.NodeError(f"Missing homology map: {phi_file}")
+        cmd += ["--phi", phi_file]
 
     # Morph export
+    morph_mode = None
     if node.evalParm("export_morph"):
         n_frames = max(2, int(node.evalParm("morph_frames")))
         morph_mode = node.parm("morph_mode").evalAsString()
@@ -1411,11 +1416,16 @@ def _build_pairwise_command(node, binary):
     cmd += _common_solver_flags(node, "pairwise")
     cmd.append("--headless")
 
-    # Record input stems so cook knows which *_mapped.* files to load
+    # Both names are relative to data_dir. Match the CLI's same-folder
+    # disambiguation when files share a stem (e.g. sample.obj and sample.vtk).
+    stem_a, stem_b = os.path.splitext(name_a)[0], os.path.splitext(name_b)[0]
+    if stem_a == stem_b:
+        stem_a, stem_b = stem_a + "_A", stem_b + "_B"
     meta = {
         "mode": "pairwise",
-        "stem_a": os.path.splitext(name_a)[0],
-        "stem_b": os.path.splitext(name_b)[0],
+        "stem_a": stem_a,
+        "stem_b": stem_b,
+        "exported_morph_mode": morph_mode,
         "path_a": os.path.join(data_dir, name_a),
         "path_b": os.path.join(data_dir, name_b),
         "out_dir": out_dir,
@@ -1427,7 +1437,6 @@ def _build_pairwise_command(node, binary):
 
 
 def _build_atlas_command(node, binary):
-    wdir = _work_dir(node)
     out_dir = _mode_output_dir(node, "atlas")
     os.makedirs(out_dir, exist_ok=True)
 
@@ -1435,6 +1444,7 @@ def _build_atlas_command(node, binary):
     n_subjects_hint = None
     subject_sources = {}
     subject_source_list = []
+    manifest_has_landmarks = False
     if cohort_src == "inputs":
         inputs = [inp for inp in node.inputs() if inp is not None]
         if len(inputs) < 2:
@@ -1442,10 +1452,8 @@ def _build_atlas_command(node, binary):
                 "Atlas mode with 'Wired Inputs' requires at least 2 SOP inputs."
             )
         n_subjects_hint = len(inputs)
-        cohort_dir = os.path.join(wdir, "cohort_inputs")
-        if os.path.isdir(cohort_dir):
-            shutil.rmtree(cohort_dir)
-        os.makedirs(cohort_dir, exist_ok=True)
+        cohort_dir = os.path.join(out_dir, "cohort_inputs")
+        os.makedirs(cohort_dir)
         for i, inp in enumerate(inputs):
             safe_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in inp.name())
             stem = f"{i:02d}_{safe_name}"
@@ -1479,23 +1487,26 @@ def _build_atlas_command(node, binary):
                         if not ln or ln.startswith("#"):
                             continue
                         cleaned = "".join(ch for ch in ln if ch not in '"[]').rstrip(", ")
-                        mpath = cleaned.split(",", 1)[0].strip()
-                        if not os.path.splitext(mpath)[1].lower() in _exts:
+                        mpath, _, lm_path = cleaned.partition(",")
+                        mpath = mpath.strip()
+                        if not cleaned:
                             continue
+                        if os.path.splitext(mpath)[1] not in _exts:
+                            raise hou.NodeError(f"Expected one lowercase .vtk/.obj mesh path per manifest row: {ln}")
+                        manifest_has_landmarks |= bool(lm_path.strip())
                         if not os.path.isabs(mpath) and base_dir:
                             mpath = os.path.join(base_dir, mpath)
                         mpath = os.path.abspath(mpath)
                         stem = os.path.splitext(os.path.basename(mpath))[0]
                         subject_sources[stem] = mpath
                         subject_source_list.append({"name": stem, "path": mpath})
-            except OSError:
-                pass
+            except OSError as exc:
+                raise hou.NodeError(f"Cannot read cohort manifest: {exc}") from exc
 
-    try:
-        with open(os.path.join(out_dir, "cohort_subject_sources.json"), "w", encoding="utf-8") as sf:
-            json.dump({"by_name": subject_sources, "ordered": subject_source_list}, sf, indent=2)
-    except OSError:
-        pass
+    if any(not item["path"].lower().endswith((".obj", ".vtk")) for item in subject_source_list):
+        raise hou.NodeError("Use VTK or OBJ meshes for the HDA cohort and correspondence QA.")
+    with open(os.path.join(out_dir, "cohort_subject_sources.json"), "w", encoding="utf-8") as sf:
+        json.dump({"by_name": subject_sources, "ordered": subject_source_list}, sf, indent=2)
 
     req_modes = int(node.evalParm("pca_modes"))
     if req_modes <= 0:
@@ -1506,14 +1517,20 @@ def _build_atlas_command(node, binary):
     else:
         cli_pca_modes = req_modes
 
-    # Resolve cohort landmarks (picked multiparm takes priority over per-subject landmark files)
-    per_idx, per_name, picked_groups = _collect_atlas_multiparm_landmarks(node)
+    # Reject mixed pick and file sources before writing the manifest.
+    per_idx, per_name, picked_groups = _collect_atlas_multiparm_landmarks(node, strict=True)
     lm_files_map = _collect_atlas_landmark_files(node, strict=not picked_groups)
-    has_cohort_landmarks = False
+    if manifest_has_landmarks and lm_files_map:
+        raise hou.NodeError("Use either landmark paths in the cohort manifest or per-subject file fields.")
+    if lm_files_map and len(subject_sources) != len(subject_source_list):
+        raise hou.NodeError("Per-subject landmark fields require distinct mesh stems. Use a manifest for duplicate names.")
+    has_cohort_landmarks = manifest_has_landmarks or any(
+        _detect_sidecar_landmark_file(item["path"]) for item in subject_source_list
+    )
     resolved_lm_paths = {}
 
     if picked_groups:
-        lm_dir = cohort_dir if cohort_src == "inputs" else os.path.join(wdir, "atlas_landmarks")
+        lm_dir = cohort_dir if cohort_src == "inputs" else os.path.join(out_dir, "atlas_landmarks")
         os.makedirs(lm_dir, exist_ok=True)
         for si, item in enumerate(subject_source_list):
             sname = item["name"]
@@ -1534,11 +1551,13 @@ def _build_atlas_command(node, binary):
                 has_cohort_landmarks = True
 
     if resolved_lm_paths and not (picked_groups and cohort_src == "inputs"):
-        manifest_path = os.path.join(wdir, "cohort_manifest.txt")
+        manifest_path = os.path.join(out_dir, "cohort_manifest.txt")
         with open(manifest_path, "w", encoding="utf-8") as mf:
             mf.write("# Auto-generated by ImplicitMinimalSurfaces HDA\n")
             for item in subject_source_list:
                 lmp = resolved_lm_paths.get(item["name"], "")
+                if any(c in item["path"] or c in lmp for c in ',"[]\r\n'):
+                    raise hou.NodeError("Manifest paths cannot contain commas, quotes, brackets or line breaks.")
                 if lmp:
                     mf.write(f"{item['path']},{lmp}\n")
                 else:
@@ -1597,14 +1616,13 @@ def _build_atlas_command(node, binary):
 
 
 def _build_project_command(node, binary):
-    wdir = _work_dir(node)
     out_dir = _mode_output_dir(node, "project")
     os.makedirs(out_dir, exist_ok=True)
 
     inputs = node.inputs()
     subj_file = node.evalParm("project_mesh_file").strip()
     if len(inputs) > 0 and inputs[0] is not None and not subj_file:
-        in_dir = os.path.join(wdir, "inputs")
+        in_dir = os.path.join(out_dir, "inputs")
         os.makedirs(in_dir, exist_ok=True)
         subj_path = os.path.join(in_dir, "project_subject.obj")
         write_geo_to_obj(inputs[0].geometry(), subj_path)
@@ -1634,7 +1652,11 @@ def _build_project_command(node, binary):
     cmd += _common_solver_flags(node, "project")
     cmd.append("--headless")
 
-    stem = os.path.splitext(os.path.basename(subj_path))[0]
+    # Mirror sanitizeFilenameStem in src/atlas/cohort_atlas.cpp. The CLI uses
+    # ASCII predicates on bytes and keeps the unsanitized name in the report.
+    raw_stem = os.path.splitext(os.path.basename(subj_path))[0]
+    stem = "".join(c if c.isalnum() or c in "_-." else "_" if c in " \t\n\r\v\f" else ""
+                   for c in raw_stem if c.isascii()) or "subject"
     proj_json = os.path.join(out_dir, f"{stem}_projection.json")
     meta = {"mode": "project", "stem": stem, "atlas_dir": atlas_dir, "out_dir": out_dir}
     with open(os.path.join(out_dir, ".ims_run_meta.json"), "w", encoding="utf-8") as f:
@@ -1973,10 +1995,9 @@ def _summarize_run_output(mode, rc, log_path, report_json, elapsed):
 
 def _build_multipart_pairwise_plan(node, binary):
     """Build per-part pairwise commands and a combine post_hook for Multi-Part Geometry Mode."""
-    wdir = _work_dir(node)
     out_dir = _mode_output_dir(node, "pairwise")
     os.makedirs(out_dir, exist_ok=True)
-    parts_in_root = os.path.join(wdir, "inputs", "parts")
+    parts_in_root = os.path.join(out_dir, "inputs", "parts")
     parts_out_root = os.path.join(out_dir, "parts")
     os.makedirs(parts_in_root, exist_ok=True)
     os.makedirs(parts_out_root, exist_ok=True)
@@ -1997,7 +2018,6 @@ def _build_multipart_pairwise_plan(node, binary):
             f"Input 1 has {[p['name'] for p in parts_b]}."
         )
 
-    res_mode = node.parm("solver_res_mode").evalAsString()
     common_flags = _common_solver_flags(node, "pairwise")
     export_morph = bool(node.evalParm("export_morph"))
     n_frames = max(2, int(node.evalParm("morph_frames"))) if export_morph else 0
@@ -2021,16 +2041,6 @@ def _build_multipart_pairwise_plan(node, binary):
 
         p_metrics = os.path.join(p_out, "metrics.json")
         cmd = [binary, p_in, "mesh_a.obj", "mesh_b.obj", "--output", p_out, "--metrics-json", p_metrics]
-        if res_mode == "coarse_to_fine":
-            cmd.append("--coarse-to-fine")
-            ct = int(node.evalParm("coarse_target"))
-            if ct > 0:
-                cmd += ["--coarse-target", str(ct)]
-            br = int(node.evalParm("band_rings"))
-            if br > 0:
-                cmd += ["--band-rings", str(br)]
-        elif res_mode == "dense":
-            cmd.append("--dense")
         if export_morph:
             cmd += ["--export-morph", str(n_frames), "--morph-mode", morph_mode]
         cmd += common_flags
@@ -2042,6 +2052,7 @@ def _build_multipart_pairwise_plan(node, binary):
             "safe_name": sname,
             "out_dir": p_out,
             "metrics_json": p_metrics,
+            "exported_morph_mode": morph_mode if export_morph else None,
             "path_a": path_a,
             "path_b": path_b,
             "stem_a": "mesh_a",
@@ -2058,7 +2069,6 @@ def _build_multipart_pairwise_plan(node, binary):
 
 def _build_multipart_atlas_plan(node, binary):
     """Build per-part atlas commands and a joint GPA+PCA post_hook for Multi-Part Geometry Mode."""
-    wdir = _work_dir(node)
     out_dir = _mode_output_dir(node, "atlas")
     os.makedirs(out_dir, exist_ok=True)
 
@@ -2072,11 +2082,9 @@ def _build_multipart_atlas_plan(node, binary):
         raise hou.NodeError("Multi-Part Atlas mode requires at least 2 wired SOP inputs.")
 
     part_attr = _part_attrib_name(node)
-    parts_cohort_root = os.path.join(wdir, "cohort_inputs", "parts")
+    parts_cohort_root = os.path.join(out_dir, "cohort_inputs", "parts")
     parts_out_root = os.path.join(out_dir, "parts")
-    if os.path.isdir(parts_cohort_root):
-        shutil.rmtree(parts_cohort_root)
-    os.makedirs(parts_cohort_root, exist_ok=True)
+    os.makedirs(parts_cohort_root)
     os.makedirs(parts_out_root, exist_ok=True)
 
     # Extract and verify matching parts across all subjects
@@ -2164,106 +2172,82 @@ def _build_multipart_atlas_plan(node, binary):
     return steps, out_dir, report_json, _post_combine
 
 
-def _finalize_run(node, mode, rc, log_file, report_json, elapsed, post_hook=None):
-    post_err = None
-    if post_hook is not None and rc == 0:
-        try:
-            post_hook()
-        except Exception as exc:
-            post_err = str(exc)
-            rc = 1
+def _legacy_surface_options(node):
+    return (_is_curve_mode(node) or _is_multi_part(node)
+            or bool(node.evalParm("extra_cli_args").strip()))
 
-    if post_err is not None:
-        summary = f"Multi-part combine step failed:\n{post_err}"
-        verdict = "COMBINE ERROR"
-    else:
-        summary, verdict = _summarize_run_output(mode, rc, log_file, report_json, elapsed)
 
-    if node is not None:
-        _set_parm_safe(node, "status", f"{verdict} ({elapsed:.1f}s)")
-        _set_parm_safe(node, "qa_report", summary)
-        if rc not in (0, 3):
-            _msg(summary, hou.severityType.Error)
-        _clear_node_cache(node)
-        if node.evalParm("autoload") and verdict in ("PASS", "WARN"):
-            if mode == "pairwise":
-                sync_playbar_to_morph(node)
-            elif mode == "atlas":
-                sync_atlas_ui(node, export_vtks=True)
-            _bump_result_version(node)
+def reset_surface_options(kwargs):
+    node = kwargs["node"]
+    node.parm("geom_type").set("surface")
+    node.parm("multi_part_mode").set(0)
+    node.parm("extra_cli_args").set("")
+    _bump_result_version(node)
+
+
+def _surface_state(node, mode, state):
+    node.setUserData("ims_state_" + mode, state)
+    _clear_node_cache(node)
+    _bump_result_version(node)
+
+
+def _show_surface_output(node, mode):
+    if _legacy_surface_options(node):
+        return False
+    return node.userData("ims_state_" + mode) in (None, "ready")
+
+
+def _fail_surface(node, mode, error):
+    _surface_state(node, mode, "failed")
+    _set_parm_safe(node, "status", "ERROR: " + str(error).split("\n")[0])
+    _set_parm_safe(node, "qa_report", str(error))
+
+
+def _finalize_surface(node, job, rc):
+    mode = job["mode"]
+    if job.get("cancelling"):
+        _fail_surface(node, mode, "Cancelled. Any files from this attempt are for inspection only.")
+        _set_parm_safe(node, "status", "Cancelled.")
+        return
+    elapsed = time.monotonic() - job["start"]
+    summary, verdict = _summarize_run_output(mode, rc, job["log"], job["report"], elapsed)
+    if (_mode_output_dir(node, mode) != job["out_dir"] or
+            (mode == "atlas" and node.evalParm("atlas_model_dir").strip())):
+        _fail_surface(node, mode, "Result selection changed during the solve. Review " + job["out_dir"])
+        return
+    _set_parm_safe(node, "status", f"{verdict} ({elapsed:.1f}s)")
+    _set_parm_safe(node, "qa_report", summary)
+    good = verdict in ("PASS", "WARN")
+    if good and node.evalParm("autoload"):
+        if mode == "pairwise":
+            sync_playbar_to_morph(node)
+        elif mode == "atlas":
+            if sync_atlas_ui(node, export_vtks=True, atlas_dir=job["out_dir"]) is None:
+                raise hou.NodeError("Cannot load the completed atlas at " + job["out_dir"])
+    state = "ready" if node.evalParm("autoload") else "unloaded"
+    _surface_state(node, mode, state if good else "failed")
 
 
 def _poll_procs():
-    if not _PROCS:
-        if _CALLBACK_ON[0]:
-            try:
-                hou.ui.removeEventLoopCallback(_poll_procs)
-            except Exception:
-                pass
-            _CALLBACK_ON[0] = False
-        return
-
-    done_keys = []
-    for npath, rec in list(_PROCS.items()):
-        proc = rec["proc"]
+    for key, job in list(_PROCS.items()):
+        proc = job["proc"]
         rc = proc.poll()
-        node = hou.node(npath)
-        elapsed = time.time() - rec["start"]
-        steps = rec.get("steps")
-        step_idx = rec.get("step_idx", 0)
-
         if rc is None:
-            if node is not None:
-                if steps and len(steps) > 1:
-                    lbl = steps[step_idx]["label"]
-                    _set_parm_safe(
-                        node, "status",
-                        f"Running ({rec['mode']} part {step_idx + 1}/{len(steps)} [{lbl}])... {elapsed:.1f}s",
-                    )
-                else:
-                    _set_parm_safe(node, "status", f"Running ({rec['mode']})... {elapsed:.1f}s")
             continue
-
-        # Track worst rc across multi-part steps (hard failure > QA fail 3 > ok 0)
-        prev_rc = rec.get("agg_rc", 0)
-        if rc not in (0, 3):
-            rec["agg_rc"] = rc
-        elif rc == 3 and prev_rc == 0:
-            rec["agg_rc"] = 3
-
-        # Advance to next queued part if previous part did not hard-fail
-        if steps and (step_idx + 1 < len(steps)) and rc in (0, 3):
-            next_idx = step_idx + 1
-            nxt = steps[next_idx]
-            lh = rec["log_handle"]
-            lh.write(f"\n=== PART {next_idx + 1}/{len(steps)}: {nxt['label']} ===\n")
-            lh.write("CMD: " + " ".join(shlex.quote(c) for c in nxt["cmd"]) + "\n\n")
-            lh.flush()
-            rec["step_idx"] = next_idx
-            rec["proc"] = subprocess.Popen(
-                nxt["cmd"], stdout=lh, stderr=subprocess.STDOUT, cwd=rec["cwd"]
-            )
-            if node is not None:
-                _set_parm_safe(
-                    node, "status",
-                    f"Started ({rec['mode']} part {next_idx + 1}/{len(steps)} [{nxt['label']}])...",
-                )
-            continue
-
-        done_keys.append(npath)
+        # Retire first. An export or display error must not replay this job.
+        _PROCS.pop(key)
+        node = job["node"]
         try:
-            rec["log_handle"].close()
-        except Exception:
-            pass
-
-        final_rc = rec.get("agg_rc", rc)
-        _finalize_run(
-            node, rec["mode"], final_rc, rec["log"], rec["report_json"], elapsed,
-            post_hook=rec.get("post_hook"),
-        )
-
-    for k in done_keys:
-        _PROCS.pop(k, None)
+            if node.userData("ims_run_" + job["mode"]) != os.path.basename(job["out_dir"]):
+                continue
+            _finalize_surface(node, job, rc)
+        except hou.ObjectWasDeleted:
+            continue
+        except Exception as exc:
+            _fail_surface(node, job["mode"], exc)
+    if not _PROCS and _CALLBACK_ON[0]:
+        hou.ui.removeEventLoopCallback(_poll_procs)
+        _CALLBACK_ON[0] = False
 
 
 def _run_curve_solver(node, mode):
@@ -2352,140 +2336,88 @@ def _run_curve_solver(node, mode):
     )
 
 
+def _launch_background(job, cmd, options):
+    node = job["node"]
+    job["proc"] = subprocess.Popen(cmd, **options)
+    _PROCS[node.sessionId()] = job
+    _set_parm_safe(node, "status", f"Running {job['mode']} in background...")
+
+
 def run_solver(kwargs):
     node = kwargs["node"]
-    npath = node.path()
-    if npath in _PROCS:
-        _msg("A solve is already running for this node. Click Cancel first.",
-             hou.severityType.Warning)
+    if node.sessionId() in _PROCS:
+        _msg("A solve is already running on this node.", hou.severityType.Warning)
         return
-
     mode = node.parm("mode").evalAsString()
-    preflight_err = _preflight_wired_inputs(node, mode)
-    if preflight_err is not None:
-        first_line = preflight_err.splitlines()[0]
-        _set_parm_safe(node, "status", f"PRE-FLIGHT ERROR: {first_line}")
-        _set_parm_safe(node, "qa_report", preflight_err)
-        _msg(preflight_err, hou.severityType.Error)
-        return
-
-    if _is_curve_mode(node):
-        _run_curve_solver(node, mode)
-        return
-
-    binary = _binary_path(node)
-    _check_matcher(binary)
-    _begin_surface_run(node, mode)
-
-    post_hook = None
-    if _is_multi_part(node) and mode in ("pairwise", "atlas"):
-        if mode == "pairwise":
-            steps, out_dir, report_json, post_hook = _build_multipart_pairwise_plan(node, binary)
-        else:
-            steps, out_dir, report_json, post_hook = _build_multipart_atlas_plan(node, binary)
-    else:
-        if mode == "pairwise":
-            cmd, out_dir, report_json = _build_pairwise_command(node, binary)
-        elif mode == "atlas":
-            cmd, out_dir, report_json = _build_atlas_command(node, binary)
-        else:
-            cmd, out_dir, report_json = _build_project_command(node, binary)
-        steps = [{"label": mode, "cmd": cmd}]
-
-    log_file = _log_path(node, mode)
-    os.makedirs(os.path.dirname(log_file), exist_ok=True)
-    log_handle = open(log_file, "w", encoding="utf-8")
-    if len(steps) > 1:
-        log_handle.write(f"=== PART 1/{len(steps)}: {steps[0]['label']} ===\n")
-    log_handle.write("CMD: " + " ".join(shlex.quote(c) for c in steps[0]["cmd"]) + "\n\n")
-    log_handle.flush()
-
-    t0 = time.time()
-    cwd = _work_dir(node)
-    use_bg = bool(node.evalParm("background")) and hou.isUIAvailable()
-
-    if use_bg:
-        proc = subprocess.Popen(
-            steps[0]["cmd"], stdout=log_handle, stderr=subprocess.STDOUT, cwd=cwd
-        )
-        _PROCS[npath] = {
-            "proc": proc,
-            "start": t0,
-            "log": log_file,
-            "log_handle": log_handle,
-            "mode": mode,
-            "out_dir": out_dir,
-            "report_json": report_json,
-            "steps": steps,
-            "step_idx": 0,
-            "agg_rc": 0,
-            "cwd": cwd,
-            "post_hook": post_hook,
-        }
-        if len(steps) > 1:
-            _set_parm_safe(
-                node, "status",
-                f"Started ({mode} part 1/{len(steps)} [{steps[0]['label']}]) PID {proc.pid}...",
-            )
-        else:
-            _set_parm_safe(node, "status", f"Started ({mode}) PID {proc.pid}...")
-        if not _CALLBACK_ON[0]:
-            hou.ui.addEventLoopCallback(_poll_procs)
-            _CALLBACK_ON[0] = True
-    else:
-        agg_rc = 0
-        try:
-            for si, st in enumerate(steps):
-                if si > 0:
-                    log_handle.write(f"\n=== PART {si + 1}/{len(steps)}: {st['label']} ===\n")
-                    log_handle.write("CMD: " + " ".join(shlex.quote(c) for c in st["cmd"]) + "\n\n")
-                    log_handle.flush()
-                if len(steps) > 1:
-                    _set_parm_safe(
-                        node, "status",
-                        f"Running ({mode} part {si + 1}/{len(steps)} [{st['label']}]) blocking...",
-                    )
-                else:
-                    _set_parm_safe(node, "status", f"Running ({mode}) blocking...")
-                proc = subprocess.run(
-                    st["cmd"], stdout=log_handle, stderr=subprocess.STDOUT, cwd=cwd
-                )
-                rc = proc.returncode
-                if rc not in (0, 3):
-                    agg_rc = rc
-                    break
-                if rc == 3 and agg_rc == 0:
-                    agg_rc = 3
-        finally:
-            log_handle.close()
-        elapsed = time.time() - t0
-        _finalize_run(node, mode, agg_rc, log_file, report_json, elapsed, post_hook=post_hook)
+    _surface_state(node, mode, "pending")
+    _set_parm_safe(node, "qa_report", "")
+    try:
+        if _legacy_surface_options(node):
+            raise hou.NodeError("This saved configuration is unsupported. Choose Use Supported Surface Settings.")
+        if mode == "atlas":
+            _set_parm_safe(node, "ssm_summary", "")
+            _set_parm_safe(node, "ssm_active_modes", 0)
+            if node.evalParm("atlas_model_dir").strip():
+                raise hou.NodeError("Clear Atlas Model Dir to build a new atlas, or use Load Saved SSM.")
+        _begin_surface_run(node, mode)
+        problem = _preflight_wired_inputs(node, mode)
+        if problem:
+            raise hou.NodeError(problem)
+        binary = _binary_path(node)
+        _check_matcher(binary)
+        builder = {"pairwise": _build_pairwise_command, "atlas": _build_atlas_command,
+                   "project": _build_project_command}[mode]
+        cmd, out_dir, report = builder(node, binary)
+        log_path = _log_path(node, mode)
+        job = dict(node=node, mode=mode, start=time.monotonic(), log=log_path,
+                   report=report, out_dir=out_dir)
+        with open(log_path, "w", encoding="utf-8") as log:
+            log.write("CMD: " + shlex.join(cmd) + "\n\n")
+            log.flush()
+            options = dict(stdout=log, stderr=subprocess.STDOUT, cwd=_work_dir(node))
+            if node.evalParm("background") and hou.isUIAvailable():
+                if not _CALLBACK_ON[0]:
+                    hou.ui.addEventLoopCallback(_poll_procs)
+                    _CALLBACK_ON[0] = True
+                _launch_background(job, cmd, options)
+                return
+            _set_parm_safe(node, "status", f"Running {mode}...")
+            rc = subprocess.run(cmd, **options).returncode
+        _finalize_surface(node, job, rc)
+    except Exception as exc:
+        _fail_surface(node, mode, exc)
+        raise
 
 
 def cancel_solver(kwargs):
     node = kwargs["node"]
-    rec = _PROCS.pop(node.path(), None)
-    if rec is None:
-        _set_parm_safe(node, "status", "No active run to cancel.")
+    job = _PROCS.get(node.sessionId())
+    if job is None:
+        _msg("No active background solve.", hou.severityType.Message)
         return
-    try:
-        rec["proc"].terminate()
-    except Exception:
-        pass
-    try:
-        rec["log_handle"].close()
-    except Exception:
-        pass
-    _set_parm_safe(node, "status", "Cancelled.")
+    if job["proc"].poll() is None:
+        try:
+            job["proc"].terminate()
+        except OSError as exc:
+            _set_parm_safe(node, "status", f"Could not cancel the running solve: {exc}")
+            return
+        job["cancelling"] = True
+        _set_parm_safe(node, "status", "Waiting for solver to exit...")
 
 
 def reload_result(kwargs):
     node = kwargs["node"]
+    mode = node.parm("mode").evalAsString()
+    if node.userData("ims_state_" + mode) in ("failed", "pending"):
+        _msg("Only completed, accepted results can be reloaded.", hou.severityType.Warning)
+        return
     _clear_node_cache(node)
-    sync_playbar_to_morph(node)
-    if node.parm("mode").evalAsString() == "atlas":
-        sync_atlas_ui(node, export_vtks=False)
-    _bump_result_version(node)
+    if mode == "pairwise":
+        sync_playbar_to_morph(node)
+    elif mode == "atlas" and sync_atlas_ui(node, export_vtks=False) is None:
+        _fail_surface(node, mode, "Could not read the selected atlas.")
+        return
+    _surface_state(node, mode, "ready")
 
 
 def show_log(kwargs):
@@ -2511,14 +2443,3 @@ def open_work_dir(kwargs):
         os.startfile(wdir)
     else:
         subprocess.Popen(["xdg-open", wdir])
-
-
-def clear_files(kwargs):
-    node = kwargs["node"]
-    wdir = _work_dir(node)
-    if os.path.isdir(wdir):
-        shutil.rmtree(wdir, ignore_errors=True)
-    _clear_node_cache(node)
-    _set_parm_safe(node, "status", "Cleared work folder.")
-    _set_parm_safe(node, "qa_report", "")
-    _bump_result_version(node)

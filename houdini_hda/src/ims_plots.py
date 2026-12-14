@@ -79,115 +79,14 @@ def _nice_ticks(lo, hi, n_ticks=5):
 
 
 def _read_group_labels_for_plots(node, subject_names):
-    """Read optional Factor A / Factor B group labels from the HDA Group Stats table or CSV.
+    """Apply the same exact scan names and exclusions as the group comparison."""
+    if node is None or not subject_names:
+        return [""] * len(subject_names), [""] * len(subject_names), "Factor A", "Factor B"
 
-    Matches subjects by exact name, filename stem (without extension), or case-insensitive stem,
-    falling back to row order when a table row leaves the subject name blank.
-    Returns (groups_a, groups_b, factor_a_name, factor_b_name).
-    """
-    n = len(subject_names)
-    labels_a = [""] * n
-    labels_b = [""] * n
-    fa_name = "Factor A"
-    fb_name = "Factor B"
-    if node is None or n == 0:
-        return labels_a, labels_b, fa_name, fb_name
-
-    if node.parm("gs_factor_a_name") is not None:
-        v = node.evalParm("gs_factor_a_name").strip()
-        if v:
-            fa_name = v
-    if node.parm("gs_factor_b_name") is not None:
-        v = node.evalParm("gs_factor_b_name").strip()
-        if v:
-            fb_name = v
-
-    exact_map = {}
-    stem_map = {}
-    lower_map = {}
-    for i, nm in enumerate(subject_names):
-        s = str(nm).strip()
-        st = os.path.splitext(s)[0]
-        exact_map[s] = i
-        stem_map[st] = i
-        lower_map[st.lower()] = i
-
-    def _match_idx(raw_name, fallback_idx=None):
-        s = str(raw_name or "").strip()
-        if s:
-            if s in exact_map:
-                return exact_map[s]
-            st = os.path.splitext(s)[0]
-            if st in stem_map:
-                return stem_map[st]
-            if st.lower() in lower_map:
-                return lower_map[st.lower()]
-        if fallback_idx is not None and 0 <= fallback_idx < n:
-            return fallback_idx
-        return -1
-
-    src_p = node.parm("gs_source")
-    src = src_p.evalAsString() if src_p is not None else "table"
-    if src == "csv":
-        csv_p = node.parm("gs_csv_path")
-        path = csv_p.evalAsString().strip() if csv_p is not None else ""
-        if path:
-            path = os.path.abspath(os.path.expanduser(path))
-            if os.path.isfile(path):
-                rows_loaded = None
-                try:
-                    loader = globals().get("load_design_rows_from_csv_core")
-                    if callable(loader):
-                        rows_loaded = loader(path, fa_name, fb_name)
-                except Exception:
-                    rows_loaded = None
-                if rows_loaded is not None:
-                    for r_idx, row in enumerate(rows_loaded):
-                        idx = _match_idx(row.get("name", ""), r_idx if not row.get("name") else None)
-                        if idx >= 0:
-                            ga = str(row.get("factor_a", "") or "").strip()
-                            gb = str(row.get("factor_b", "") or "").strip()
-                            if ga:
-                                labels_a[idx] = ga
-                            if gb:
-                                labels_b[idx] = gb
-                else:
-                    try:
-                        with open(path, "r", encoding="utf-8", newline="") as f:
-                            reader = csv.DictReader(f)
-                            for r_idx, row in enumerate(reader):
-                                sname = (row.get("subject") or row.get("subject_name") or row.get("name") or "").strip()
-                                ga = (row.get(fa_name) or row.get("factor_a") or row.get("group") or "").strip()
-                                gb = (row.get(fb_name) or row.get("factor_b") or row.get("group_b") or "").strip()
-                                idx = _match_idx(sname, r_idx if not sname else None)
-                                if idx >= 0:
-                                    if ga:
-                                        labels_a[idx] = ga
-                                    if gb:
-                                        labels_b[idx] = gb
-                    except Exception:
-                        pass
-    else:
-        num_p = node.parm("gs_num_subjects")
-        cnt = int(num_p.eval()) if num_p is not None else 0
-        for i in range(1, cnt + 1):
-            sp = node.parm(f"gs_subj_name{i}")
-            fap = node.parm(f"gs_factor_a{i}")
-            fbp = node.parm(f"gs_factor_b{i}")
-            if sp is None and fap is None and fbp is None:
-                continue
-            sname = sp.evalAsString().strip() if sp is not None else ""
-            ga = fap.evalAsString().strip() if fap is not None else ""
-            gb = fbp.evalAsString().strip() if fbp is not None else ""
-            idx = _match_idx(sname, (i - 1) if not sname else None)
-            if idx < 0 and (i - 1) < n:
-                idx = i - 1
-            if idx >= 0:
-                if ga:
-                    labels_a[idx] = ga
-                if gb:
-                    labels_b[idx] = gb
-    return labels_a, labels_b, fa_name, fb_name
+    rows = _read_design_rows(node, [{"name": name} for name in subject_names])
+    labels_a = [r["factor_a"] if r["include"] else "" for r in rows]
+    labels_b = [r["factor_b"] if r["include"] else "" for r in rows]
+    return labels_a, labels_b, *_gs_factor_names(node)
 
 
 def _resolve_active_groups(data, color_by="group"):

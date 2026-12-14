@@ -46,6 +46,16 @@ hython tests/host/packaged.py "$PWD/build/bin/implicit-minimal-matcher" "$testdi
 
 The host check compares the embedded Python module with the source, checks the matcher protocol, runs pairwise registration and atlas construction, projects a held-out surface twice, and verifies that prior output survives. It checks a valid classifier and rejects a classifier bound to a different fitted model of the same rank. It forces failed solves and checks that the last projection is not substituted and a diagnostic atlas cannot enter analysis.
 
-The packaged asset was exercised in headless Houdini 22.0.508 on macOS. The host test uses file inputs and foreground execution. Interactive viewport picking, wired inputs, background callbacks, cancellation, and other host versions need their own checks. Display geometry can add points to Output 0. Turn off legend and label overlays when comparing vertex counts.
+The [interface checks](../tests/host/interface.py) run in the same fresh process. They compare packaged parameter names, types, menu tokens, callback references and internal SOP scripts to the builder. They exercise the resolution controls, wired mesh and landmark inputs, invalid pick rejection, mapped views, linear and ARAP morphs, atlas views, auxiliary outputs, QA exports, session reload and projection with spaces in the filename. A sentinel checks that wired atlas staging leaves an unrelated file intact. A seeded rotation test checks that the permutation step keeps each vertex’s XYZ displacement together.
+
+These tests ran with Houdini 22.0.508 on macOS. The test manually polls a background projection and cancels a separate sleep process after a node rename. It does not operate the graphical event loop, exercise interactive selection, confirm viewport appearance or test other host versions. Check those separately. For geometry counts disable legend, label and landmark overlays.
+
+### Compatibility with existing scenes
+
+- Each surface attempt gets its own input staging, solver log and results. A failed, cancelled or diagnostic attempt should leave the result display empty. Select **Reload Result** for a successful solve with automatic loading off.
+- Standalone curve and multipart solves are unavailable in this asset because their atlas writers use an incompatible model layout. Legacy parameter values stay hidden. The reset button explicitly switches the node to single surfaces and clears raw CLI overrides. Use the command-line matcher directly for additional options.
+- The asset no longer offers recursive work-folder deletion or conversion of paired landmark files to picks. Use landmark files directly to keep their labels and snap evidence. Export ordered picks in `.pinned` format.
+- The participant table must cover every scan for HDA validation. Use the same participant ID for all visits. In the CLI, pass a complete `--csv` to apply grouping and exclusions. Earlier permutation cutoffs may change because the corrected procedure shuffles whole vectors. Recompute them before comparing model ranks.
+- Check the selected classifier before interpreting a projection. If a new group comparison cannot fit a classifier, the HDA warns when an older file is still present. The model identity check alone cannot indicate which comparison you intend.
 
 To regenerate the package after modifying the builder or embedded modules, run `hython houdini_hda/build_hda.py` in a development checkout. This replaces the checkout's packaged asset. Retest the resulting file in a separate process.

@@ -140,15 +140,7 @@ def _cmd_validate_ssm(args):
     subject_ids = None
     if args.csv:
         raw_rows = core.load_design_rows_from_csv_core(args.csv)
-        names = {r["name"] for r in raw_rows}
-        if len(names) != len(raw_rows):
-            raise ValueError("Duplicate scan name in design CSV")
-        if any(e["name"] not in names for e in bundle["entries"]):
-            raise ValueError("Design CSV must cover the atlas. Mark exclusions explicitly.")
-        rows, subjects, _, _ = _align_rows_to_bundle(bundle, raw_rows)
-        subject_ids = [r["subject_id"] for r in rows]
-        if not all(subject_ids):
-            raise ValueError("validate-ssm requires a subject_id for each included scan when using --csv")
+        subjects, subject_ids = core.select_validation_scans(bundle, raw_rows)
 
     triad = core.compute_ssm_validation_triad(
         subjects,

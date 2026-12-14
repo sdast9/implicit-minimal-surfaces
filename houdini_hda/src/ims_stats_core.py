@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import struct
 import sys
 import numpy as np
@@ -571,8 +572,10 @@ def checked_subject_entries(atlas_dir, ssm):
     report = ssm["registrationReport"]
     for row in report["subjects"]:
         name = row["name"]
-        safe = "".join(c if c.isalnum() or c in "_-." else ("_" if c.isspace() else "")
-                       for c in name) or "subject"
+        # Match cohort_atlas.cpp::sanitizeFilenameStem in the C locale.
+        # Python str.isalnum()/isspace() would also accept Unicode characters.
+        stem = re.sub(rb"\s", b"_", name.encode("utf-8"))
+        safe = re.sub(rb"[^A-Za-z0-9_.-]", b"", stem).decode("ascii") or "subject"
         if report.get("multiPart") or report.get("geomType") == "curve":
             safe = name
         path = os.path.join(atlas_dir, "subjects", safe + "_resampled.vtk")
@@ -1742,6 +1745,23 @@ def _vertex_wise_contrast(X_all, mask_a, mask_b, tmpl_pts, tmpl_faces, alpha, do
 # ---------------------------------------------------------------------------
 # Item 3: Standard 3-Metric SSM Validation Triad
 # ---------------------------------------------------------------------------
+
+def select_validation_scans(bundle, design_rows):
+    """Match exact scan names in model order and keep only explicitly included scans."""
+    by_name = {row["name"]: row for row in design_rows}
+    if len(by_name) != len(design_rows):
+        raise ValueError("Duplicate scan name in validation design")
+    names = [entry["name"] for entry in bundle["entries"]]
+    if any(name not in by_name for name in names):
+        raise ValueError("The validation table or CSV must cover the atlas. Mark exclusions explicitly.")
+    indices = [i for i, name in enumerate(names) if by_name[name]["include"]]
+    if len(indices) < 3:
+        raise ValueError(f"Matched only {len(indices)} included scans. Validation requires at least 3.")
+    subject_ids = [by_name[names[i]]["subject_id"] for i in indices]
+    if not all(subject_ids):
+        raise ValueError("Enter Subject ID (subject_id) for each included scan. Repeat IDs for the same participant.")
+    return bundle["X_all"][indices], subject_ids
+
 
 def compute_ssm_validation_triad(
     X_all, subject_ids=None, n_specificity_samples=200, max_modes=None, seed=42

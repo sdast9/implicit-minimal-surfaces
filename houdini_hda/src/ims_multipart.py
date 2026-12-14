@@ -377,6 +377,7 @@ def combine_pairwise_part_outputs(part_records, out_dir):
     meta = {
         "mode": "pairwise",
         "multi_part": True,
+        "exported_morph_mode": part_records[0].get("exported_morph_mode"),
         "stem_a": "mesh_a",
         "stem_b": "mesh_b",
         "path_a": comb_a_path,

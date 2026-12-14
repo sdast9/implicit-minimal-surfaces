@@ -4,7 +4,7 @@ Pure Python + NumPy (no third-party dependencies beyond Houdini's bundled numpy)
 - Legacy VTK 4.2 PolyData reader (ASCII and big-endian BINARY) with POINT_DATA scalars/vectors
 - Fast OBJ writer from hou.Geometry (preserving vertex order 1-to-1)
 - Binary ssm_modes.bin + ssm_model.json loader
-- Landmark (.pinned, .mrk.json, .fcsv) reader/writer
+- Wired point selections and landmark exports (.pinned and .mrk.json)
 - Fast hou.Geometry population via NumPy bulk attribute APIs + viridis/turbo colormap
 """
 
@@ -443,29 +443,29 @@ def load_ssm_model(atlas_dir):
     return load_ssm_model_standalone(atlas_dir)
 
 
-def parse_point_selection_string(pattern, max_points):
-    """Parse Houdini point selection string (e.g. '12 45 90-92') preserving order."""
-    if not pattern or not pattern.strip():
-        return []
+def parse_point_selection_string(pattern, max_points, strict=False):
+    """Preview partial selections, but never drop a bad index on solve or export."""
     out = []
-    for tok in pattern.replace(",", " ").split():
-        if "-" in tok:
-            parts = tok.split("-", 1)
-            try:
-                a, b = int(parts[0]), int(parts[1])
-                step = 1 if b >= a else -1
-                for idx in range(a, b + step, step):
-                    if 0 <= idx < max_points:
-                        out.append(idx)
-            except ValueError:
-                continue
-        else:
-            try:
-                idx = int(tok)
-                if 0 <= idx < max_points:
-                    out.append(idx)
-            except ValueError:
-                continue
+    for token in pattern.replace(",", " ").split():
+        bounds = token.split("-")
+        if len(bounds) > 2 or not all(b.isascii() and b.isdecimal() for b in bounds):
+            if strict:
+                raise ValueError(f"Invalid point selection {token!r}. Use indices or ranges such as 12 45 90-92.")
+            continue
+        try:
+            a, b = int(bounds[0]), int(bounds[-1])
+        except ValueError:
+            if strict:
+                raise ValueError("Point index is too long.") from None
+            continue
+        if a >= max_points or b >= max_points:
+            if strict:
+                raise ValueError(f"Point selection {token!r} is outside the input's {max_points} points.")
+            continue
+        step = 1 if b >= a else -1
+        out.extend(range(a, b + step, step))
+    if strict and not out:
+        raise ValueError("Select the corresponding point or ordered curve.")
     return out
 
 
@@ -479,6 +479,8 @@ def write_pinned_landmarks(path, index_lists):
 
 def write_slicer_mrk_json(path, labels, positions, markup_type="Fiducial", coord_sys="LPS"):
     """Write 3D Slicer .mrk.json file."""
+    if len(labels) != len(positions):
+        raise ValueError("Every exported position needs a label.")
     cps = []
     for i, (lbl, pos) in enumerate(zip(labels, positions)):
         cps.append({
@@ -498,89 +500,7 @@ def write_slicer_mrk_json(path, labels, positions, markup_type="Fiducial", coord
     }
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(doc, f, indent=2)
-
-
-def read_landmarks_to_indices(path, geo):
-    """Read .pinned, .mrk.json, or .fcsv and snap to nearest vertex indices on geo.
-
-    Returns list of (label, [vertex_indices], markup_type).
-    """
-    n_pts = len(geo.points())
-    if n_pts == 0:
-        return []
-    pts = np.frombuffer(
-        geo.pointFloatAttribValuesAsString("P"), dtype=np.float32
-    ).reshape(n_pts, 3).astype(np.float64)
-
-    lo = path.lower()
-    if lo.endswith(".pinned") or lo.endswith(".txt"):
-        rows = []
-        with open(path, "r", encoding="utf-8") as f:
-            for i, line in enumerate(f):
-                s = line.replace(",", " ").replace(";", " ").strip()
-                if not s:
-                    continue
-                idxs = [int(t) for t in s.split() if 0 <= int(t) < n_pts]
-                if idxs:
-                    mtype = "Curve" if len(idxs) > 1 else "Fiducial"
-                    rows.append((f"L-{i + 1}", idxs, mtype))
-        return rows
-
-    if lo.endswith(".mrk.json") or lo.endswith(".json"):
-        with open(path, "r", encoding="utf-8") as f:
-            doc = json.load(f)
-        markups = doc.get("markups", [doc])
-        if not markups:
-            return []
-        m = markups[0]
-        mtype = m.get("type", "Fiducial")
-        csys = (m.get("coordinateSystem") or "LPS").upper()
-        flip_xy = (csys == "RAS")
-        cps = m.get("controlPoints", [])
-        snapped = []
-        for i, cp in enumerate(cps):
-            p = cp.get("position")
-            if not isinstance(p, (list, tuple)) or len(p) < 3:
-                continue
-            q = np.array([float(p[0]), float(p[1]), float(p[2])], dtype=np.float64)
-            if flip_xy:
-                q[0] = -q[0]
-                q[1] = -q[1]
-            vi = int(np.argmin(np.sum((pts - q) ** 2, axis=1)))
-            lbl = cp.get("label") or f"L-{i + 1}"
-            snapped.append((lbl, vi))
-        if mtype.lower() in ("curve", "closedcurve") and len(snapped) >= 2:
-            return [("Curve-1", [vi for _, vi in snapped], mtype)]
-        return [(lbl, [vi], "Fiducial") for lbl, vi in snapped]
-
-    if lo.endswith(".fcsv"):
-        csys = "LPS"
-        snapped = []
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                s = line.strip()
-                if not s:
-                    continue
-                if s.startswith("#"):
-                    if "coordinatesystem" in s.lower() and "=" in s:
-                        val = s.split("=", 1)[1].strip().upper()
-                        if val in ("RAS", "0"):
-                            csys = "RAS"
-                    continue
-                cols = [c.strip() for c in s.split(",")]
-                if len(cols) < 4:
-                    continue
-                q = np.array([float(cols[1]), float(cols[2]), float(cols[3])], dtype=np.float64)
-                if csys == "RAS":
-                    q[0] = -q[0]
-                    q[1] = -q[1]
-                vi = int(np.argmin(np.sum((pts - q) ** 2, axis=1)))
-                lbl = cols[11] if len(cols) >= 12 and cols[11] else cols[0]
-                snapped.append((lbl, [vi], "Fiducial"))
-        return snapped
-
-    raise ValueError(f"Unsupported landmark format: {path}")
+        json.dump(doc, f, indent=2, allow_nan=False)
 
 
 # ---------------------------------------------------------------------------

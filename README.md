@@ -15,7 +15,7 @@ All nine synthetic CTest checks passed on a macOS Release build. The transfer ch
 | [Command-line example](#run-the-synthetic-example) | A guided pair, a three-surface atlas and a held-out projection returned `PASS`. The projection recorded the SHA-256 digest of the fitted model. |
 | [Statistical checks](tests/p0/analysis_repair/test_analysis.py) | Tests for participant grouping and exclusions passed, along with [synthetic classifier and joint model checks](tests/e2e/test_scientific_extensions.py). |
 | [Repeatability check](docs/RELEASE_CHECKS.md#a-warning-that-matters) | Four orderings of the same named landmarks, each run twice, produced byte-identical resampled surfaces and model binaries on the tested macOS machine. |
-| [Packaged Houdini asset](tests/host/packaged.py) | Headless Houdini 22.0.508 on macOS ran the file-based workflows in the foreground. The test accepted a matching classifier and rejected one from a different model of the same rank. |
+| [Packaged Houdini asset](tests/host/packaged.py) | Headless Houdini 22.0.508 on macOS ran file-based and wired surface examples. The test accepted a matching classifier and rejected one from a different model of the same rank. |
 
 ## In development
 
@@ -24,7 +24,7 @@ These areas still need validation, even where the software already exposes contr
 - **Anatomical correspondence** needs independent landmarks and curves, remeshing tests and checks across anatomies. A technical `PASS` cannot establish pointwise accuracy or bijectivity.
 - **Mesh robustness and performance** need tests across connected components, open boundaries, high genus, pose changes and mesh sizes. Runtime and memory scaling remain unverified.
 - **Atlas and SSM validity** need participant-level evaluation of template bias, mode stability, projection error and generalization.
-- **Interactive workflows** need checks of the desktop GUI, landmark picking, wired Houdini inputs, viewport morphing, background jobs, cancellation and interoperability with external viewers.
+- **Interactive workflows** need checks of the desktop GUI, interactive landmark picking, viewport playback, background event handling and interoperability with external viewers.
 - **Portability** needs separate checks on other platforms and Houdini versions.
 
 See [best practices](docs/BEST_PRACTICES.md) for mesh preparation, independent accuracy measurements and study design.
@@ -89,10 +89,14 @@ An exit code of `0` can include warnings. In the failed atlas and projection con
 
 ## Use the Houdini asset
 
+This asset exposes single-surface registration, atlas construction and projection. Standalone curve matching and multipart solves remain in development. Ordered curve **landmarks on surfaces** are a separate input. On an older node with incompatible settings, **Use Supported Surface Settings** switches to single surfaces and clears legacy CLI overrides. Save the original scene first.
+
 1. Load the [packaged SOP](houdini_hda/sop_stevenabramowitch.dev.ImplicitMinimalSurfaces.1.0.hdanc) and create an **Implicit Minimal Surfaces (Dev)** node.
 2. Set **Matcher Binary** to `build/bin/implicit-minimal-matcher` from the same revision. The [runner](houdini_hda/src/ims_runner.py) checks compatibility with `--ims-capabilities`.
-3. Choose a dedicated **Work Folder**. For projection, select the run containing `ssm_modes.bin` in **Atlas Model Dir**. Supply **Subject Landmarks** for a guided projection.
-4. Before exporting Output 0, disable **Show Colormap Legend** and **Show Viewport Labels** and check the point count. Those overlays can add geometry.
+3. Choose a dedicated **Work Folder**. For pairwise and atlas input, wire triangle meshes or use OBJ or VTK files. Distance labels assume millimeters. Check adjacent landmark files before solving. Use matching files directly or provide complete picks on the wired surfaces.
+4. Leave **Atlas Model Dir** blank when fitting an atlas. For a saved model or projection, select the exact run containing `ssm_modes.bin`. Supply **Subject Landmarks** for a guided projection.
+5. Before exporting Output 0, turn off **Show Colormap Legend**, **Show Viewport Labels** and **Show Landmarks in Viewport**. Check the vertex count. In the wired test, landmark overlays alone changed the count from 384 to 420.
+6. For **Run SSM Validation Triad**, list every scan in the table or CSV, mark exclusions and supply a participant ID for each included scan. Reuse the same ID across visits. This check reuses the fitted correspondences.
 
 The [host test](tests/host/packaged.py) also checks that a failed projection does not return the previous geometry and that a diagnostic atlas cannot enter normal analysis. See [how to test or rebuild the asset](docs/RELEASE_CHECKS.md#test-the-packaged-hda).
 

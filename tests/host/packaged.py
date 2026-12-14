@@ -142,6 +142,10 @@ def exercise(binary, work):
         pass
     else:
         raise AssertionError("Diagnostic atlas loaded for analysis")
+    spec = importlib.util.spec_from_file_location("ims_interface", Path(__file__).with_name("interface.py"))
+    interface = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(interface)
+    interface.exercise(builder, binary, work, FIX)
     print("Packaged HDA controls passed", flush=True)
 
 

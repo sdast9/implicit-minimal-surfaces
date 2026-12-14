@@ -23,7 +23,7 @@ def _cache():
 def _clear_node_cache(node):
     c = _cache()
     prefix = node.path() + "::"
-    for k in [k for k in c if k.startswith(prefix)]:
+    for k in [k for k in c if isinstance(k, str) and k.startswith(prefix)]:
         c.pop(k, None)
 
 
@@ -298,36 +298,30 @@ def _find_mapped_file(out_dir, stem):
     return None
 
 
-def _pairwise_qa_bundle(node, out_dir, orig_a, map_a, orig_b):
+def _pairwise_qa_bundle(node, out_dir, orig_a, map_a, orig_b, direction="mapped_a"):
     """Compute & cache bidirectional surface error + local distortion for Pairwise QA."""
-    ckey = (node.sessionId(), "pw_qa", out_dir, len(map_a["points"]), len(orig_b["points"]) if orig_b else 0)
+    if orig_a is None or orig_b is None or not len(orig_b["points"]):
+        raise hou.NodeError("Correspondence QA requires both original meshes in OBJ or VTK format.")
+    if len(orig_a["points"]) != len(map_a["points"]):
+        raise hou.NodeError("Original and mapped surfaces have different point counts. Clean the inputs before matching.")
+    ckey = f"{node.path()}::pw_qa::{direction}::{out_dir}"
     cache = _cache()
     if ckey in cache:
         return cache[ckey]
-    pts_a = orig_a["points"] if orig_a is not None else map_a["points"]
+    pts_a = orig_a["points"]
     def_pts = map_a["points"]
     faces_a = map_a["faces"]
-    disp = np.linalg.norm(def_pts - pts_a, axis=1) if len(pts_a) == len(def_pts) else np.zeros(len(def_pts), dtype=np.float64)
-    dist = _compute_local_distortion(pts_a, def_pts, faces_a) if len(pts_a) == len(def_pts) else {
-        "log_area_ratio_v": np.zeros(len(def_pts), dtype=np.float64),
-        "sym_dir_v": np.full(len(def_pts), 2.0, dtype=np.float64),
-        "is_inverted_v": np.zeros(len(def_pts), dtype=np.float64),
-        "n_inverted_f": 0,
-    }
-    has_b = orig_b is not None and len(orig_b["points"]) > 0
-    if has_b:
-        fwd_err = _point_to_triangles_dist_mm(def_pts, orig_b["points"], orig_b["faces"])
-        rev_err = _point_to_triangles_dist_mm(orig_b["points"], def_pts, faces_a)
-    else:
-        fwd_err = disp
-        rev_err = np.zeros(0, dtype=np.float64)
+    disp = np.linalg.norm(def_pts - pts_a, axis=1)
+    dist = _compute_local_distortion(pts_a, def_pts, faces_a)
+    fwd_err = _point_to_triangles_dist_mm(def_pts, orig_b["points"], orig_b["faces"])
+    rev_err = _point_to_triangles_dist_mm(orig_b["points"], def_pts, faces_a)
     bundle = {
         "orig_a_pts": pts_a,
         "def_pts": def_pts,
         "faces_a": faces_a,
-        "has_orig": has_b,
-        "orig_pts": orig_b["points"] if has_b else np.zeros((0, 3), dtype=np.float64),
-        "orig_faces": orig_b["faces"] if has_b else [],
+        "has_orig": True,
+        "orig_pts": orig_b["points"],
+        "orig_faces": orig_b["faces"],
         "fwd_err": fwd_err,
         "rev_err": rev_err,
         "disp_from_mean": disp,
@@ -545,6 +539,9 @@ def _cook_pairwise(node, geo):
     if meta.get("geom_type") == "curve":
         return _cook_curve_pairwise(node, geo, out_dir, view, color_mode)
 
+    if not os.path.isfile(os.path.join(out_dir, "metrics.json")):
+        return False
+
     mapped_a_path = _find_mapped_file(out_dir, meta.get("stem_a", "mesh_a"))
     mapped_b_path = _find_mapped_file(out_dir, meta.get("stem_b", "mesh_b"))
 
@@ -559,17 +556,20 @@ def _cook_pairwise(node, geo):
             return False
         return _cook_pairwise_correspondence_qa(node, geo, out_dir, meta, orig_a, map_a, orig_b, lbl_a, lbl_b)
 
-    if view == "mapped_a":
-        m = _cached_mesh(node, "mapped_a", mapped_a_path)
+    if view in ("mapped_a", "mapped_b"):
+        forward = view == "mapped_a"
+        src, dst = ("a", "b") if forward else ("b", "a")
+        label, target = (lbl_a, lbl_b) if forward else (lbl_b, lbl_a)
+        m = _cached_mesh(node, view, mapped_a_path if forward else mapped_b_path)
         if m is None:
             return False
         if color_mode in ("surface_error_mm", "distortion_area", "distortion_sd", "corr_rgb", "checkerboard", "stripes"):
-            orig_a = _cached_mesh(node, "orig_a", meta.get("path_a", ""))
-            orig_b = _cached_mesh(node, "orig_b", meta.get("path_b", ""))
-            bundle = _pairwise_qa_bundle(node, out_dir, orig_a, m, orig_b)
+            original = _cached_mesh(node, "orig_" + src, meta.get("path_" + src, ""))
+            reference = _cached_mesh(node, "orig_" + dst, meta.get("path_" + dst, ""))
+            bundle = _pairwise_qa_bundle(node, out_dir, original, m, reference, direction=view)
             _, def_col, _, vmin_u, vmax_u = _compute_pairwise_qa_colors(node, bundle, color_mode)
             geo.clear()
-            _append_mesh_part(geo, m["points"], m["faces"], "mapped_a", def_col, 1.0, {
+            _append_mesh_part(geo, m["points"], m["faces"], view, def_col, 1.0, {
                 "surface_error_mm": bundle["fwd_err"],
                 "displacement_mm": bundle["disp_from_mean"],
                 "log_area_ratio": bundle["distortion"]["log_area_ratio_v"],
@@ -578,30 +578,26 @@ def _cook_pairwise(node, geo):
             _stamp_qa_legend(geo, color_mode, vmin_u, vmax_u, has_template=False)
         else:
             cb = color_mode if color_mode != "none" else None
-            populate_geo_from_mesh(geo, m["points"], m["faces"], m["scalars"], m["vectors"], color_by=cb)
-            _stamp_scalar_legend(geo, m["scalars"], cb)
+            scalars, vectors = dict(m["scalars"]), dict(m["vectors"])
+            if cb == "mapped_valid" and cb not in scalars:
+                raise hou.NodeError("Mapped Valid requires a VTK input with solver-exported point flags.")
+            if cb == "displacement_mm" and cb not in scalars:
+                original = _cached_mesh(node, "orig_" + src, meta.get("path_" + src, ""))
+                if original is None or len(original["points"]) != len(m["points"]):
+                    raise hou.NodeError("Displacement requires the matching original OBJ or VTK mesh.")
+                vectors["displacement_vec"] = m["points"] - original["points"]
+                scalars[cb] = np.linalg.norm(vectors["displacement_vec"], axis=1)
+            populate_geo_from_mesh(geo, m["points"], m["faces"], scalars, vectors, color_by=cb)
+            _stamp_scalar_legend(geo, scalars, cb)
         stamp_labels_meta(
             geo,
-            banner=f"Pairwise Mapped A -> B | {lbl_a} -> {lbl_b}",
-            anchors=[{"text": f"Mapped {lbl_a}", "pos": bbox_top_anchor(m["points"]), "color": [0.95, 0.95, 0.95]}],
-        )
-        return True
-
-    if view == "mapped_b":
-        m = _cached_mesh(node, "mapped_b", mapped_b_path)
-        if m is None:
-            return False
-        cb = color_mode if color_mode != "none" else None
-        populate_geo_from_mesh(geo, m["points"], m["faces"], m["scalars"], m["vectors"], color_by=cb)
-        _stamp_scalar_legend(geo, m["scalars"], cb)
-        stamp_labels_meta(
-            geo,
-            banner=f"Pairwise Mapped B -> A | {lbl_b} -> {lbl_a}",
-            anchors=[{"text": f"Mapped {lbl_b}", "pos": bbox_top_anchor(m["points"]), "color": [0.95, 0.95, 0.95]}],
+            banner=f"Pairwise Mapped {src.upper()} -> {dst.upper()} | {label} -> {target}",
+            anchors=[{"text": f"Mapped {label}", "pos": bbox_top_anchor(m["points"]), "color": [0.95, 0.95, 0.95]}],
         )
         return True
 
     # Live Morph (view == "morph")
+    color_mode = "displacement_mm"
     morph_dir = os.path.join(out_dir, "morph")
     morph_frames = sorted(glob.glob(os.path.join(morph_dir, "morph_*.vtk")))
     n_frames = len(morph_frames) if len(morph_frames) >= 2 else max(2, int(node.evalParm("morph_frames")))
@@ -617,8 +613,9 @@ def _cook_pairwise(node, geo):
 
     morph_mode = node.parm("morph_mode").evalAsString()
 
-    # If ARAP morph frames exist on disk, load/interpolate between adjacent ARAP frames!
-    if morph_mode == "arap" and len(morph_frames) >= 2:
+    if morph_mode == "arap":
+        if meta.get("exported_morph_mode") != "arap" or len(morph_frames) < 2:
+            raise hou.NodeError("This run has no verified ARAP frames. Choose Linear or run again with ARAP and Export Morph enabled.")
         idx_f = t * (len(morph_frames) - 1)
         i0 = int(np.floor(idx_f))
         i1 = min(i0 + 1, len(morph_frames) - 1)
@@ -652,13 +649,10 @@ def _cook_pairwise(node, geo):
     # Instant Linear Morph between original Mesh A and Mapped A (-> B)
     orig_a = _cached_mesh(node, "orig_a", meta.get("path_a", ""))
     map_a = _cached_mesh(node, "mapped_a", mapped_a_path)
-    if orig_a is None or map_a is None or len(orig_a["points"]) != len(map_a["points"]):
-        if map_a is not None:
-            populate_geo_from_mesh(geo, map_a["points"], map_a["faces"], map_a["scalars"], map_a["vectors"])
-            stamp_legend_meta(geo, active=False)
-            stamp_labels_meta(geo, banner=f"Pairwise Mapped | {lbl_a}")
-            return True
+    if map_a is None:
         return False
+    if orig_a is None or len(orig_a["points"]) != len(map_a["points"]):
+        raise hou.NodeError("Linear morph requires the original OBJ or VTK Mesh A with matching point count.")
 
     X0 = orig_a["points"]
     X1 = map_a["points"]
@@ -870,7 +864,7 @@ def _faces_as_tri_array(faces):
 
 
 def _point_to_triangles_dist_mm(query_pts, tri_pts, tri_faces, k_cand=16):
-    """Exact vectorized Ericson (2004) point-to-triangle distance from query_pts (N,3) to mesh."""
+    """Approximate surface distance using nearby triangle centroids and the nearest vertex."""
     P = np.asarray(query_pts, dtype=np.float64)
     V = np.asarray(tri_pts, dtype=np.float64)
     F = _faces_as_tri_array(tri_faces)
@@ -1158,26 +1152,26 @@ def _find_original_subject_mesh(node, atlas_dir, subj_name, subj_idx):
     src_json = _cached_json(node, "cohort_sources", os.path.join(atlas_dir, "cohort_subject_sources.json"))
     cand_paths = []
     if isinstance(src_json, dict):
-        by_name = src_json.get("by_name", {})
-        if subj_name in by_name:
-            cand_paths.append(by_name[subj_name])
+        # Names can be disambiguated by the matcher. Retain manifest order
+        # and prefer the current run's staged copy after moving a bundle.
         ordered = src_json.get("ordered", [])
         if 0 <= subj_idx < len(ordered) and isinstance(ordered[subj_idx], dict):
             p = ordered[subj_idx].get("path")
             if p:
+                if os.path.basename(os.path.dirname(p)) == "cohort_inputs":
+                    cand_paths.append(os.path.join(atlas_dir, "cohort_inputs", os.path.basename(p)))
                 cand_paths.append(p)
-
-    parent_dir = os.path.dirname(os.path.abspath(atlas_dir))
-    for base_dir in (os.path.join(parent_dir, "cohort_inputs"), os.path.join(_work_dir(node), "cohort_inputs")):
-        for ext in (".obj", ".vtk"):
-            cand_paths.append(os.path.join(base_dir, f"{subj_name}{ext}"))
-
-    cpath = node.evalParm("cohort_path").strip()
-    if cpath:
-        cpath = os.path.abspath(os.path.expanduser(cpath))
-        if os.path.isdir(cpath):
-            for ext in (".vtk", ".obj"):
-                cand_paths.append(os.path.join(cpath, f"{subj_name}{ext}"))
+        elif subj_name in src_json.get("by_name", {}):
+            cand_paths.append(src_json["by_name"][subj_name])
+    else:
+        # Imported CLI bundles have no HDA input manifest. An explicitly
+        # selected source directory may supply their original meshes.
+        cpath = node.evalParm("cohort_path").strip()
+        if cpath:
+            cpath = os.path.abspath(os.path.expanduser(cpath))
+            if os.path.isdir(cpath):
+                for ext in (".vtk", ".obj"):
+                    cand_paths.append(os.path.join(cpath, f"{subj_name}{ext}"))
 
     for p in cand_paths:
         if p and os.path.isfile(p) and os.path.splitext(p)[1].lower() in (".vtk", ".obj"):
@@ -1188,10 +1182,6 @@ def _find_original_subject_mesh(node, atlas_dir, subj_name, subj_idx):
             except Exception:
                 continue
 
-    if node.parm("cohort_source").evalAsString() == "inputs":
-        inputs = [inp for inp in node.inputs() if inp is not None]
-        if 0 <= subj_idx < len(inputs):
-            return _mesh_from_hou_geo(inputs[subj_idx].geometry())
     return None
 
 
@@ -1212,12 +1202,12 @@ def _resolve_atlas_subject_idx(node, n_subjects):
     return int(np.clip(node.evalParm("atlas_subject_idx"), 0, n_subjects - 1))
 
 
-def _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, entry, idx, pca_k=None):
+def _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, entry, idx, pca_k=None, require_original=True):
     """Compute & cache bidirectional point-to-triangle error, local distortion, and K-mode PCA recon."""
     def_path = entry["path"]
     deformed = _cached_mesh(node, f"qa_def_{idx}", def_path)
     if deformed is None:
-        return None
+        raise hou.NodeError(f"Missing resampled subject mesh: {def_path}")
 
     def_mtime = os.path.getmtime(def_path) if os.path.isfile(def_path) else 0.0
     cache_key = f"{node.path()}::qa_bundle::{idx}"
@@ -1233,30 +1223,17 @@ def _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, entry, idx, pca_k=Non
         orig_mesh = _find_original_subject_mesh(node, atlas_dir, entry["name"], idx)
         sq_rep = entry["report"] if isinstance(entry["report"], dict) else {}
         xf = sq_rep.get("procrustesTransform")
-        has_orig = orig_mesh is not None and len(orig_mesh["points"]) > 0
-        aligned_exact = False
+        has_orig = bool(orig_mesh is not None and len(orig_mesh["points"]) > 0
+                        and isinstance(xf, dict) and xf.get("rotation") and xf.get("translation"))
         orig_pts = None
         orig_faces = None
         if has_orig:
             orig_faces = _faces_as_tri_array(orig_mesh["faces"])
-            if isinstance(xf, dict) and xf.get("rotation") and xf.get("translation"):
-                orig_pts = _apply_procrustes_dict(orig_mesh["points"], xf)
-                aligned_exact = True
-            else:
-                p_raw = np.asarray(orig_mesh["points"], dtype=np.float64)
-                mu_raw = p_raw.mean(axis=0)
-                mu_def = def_pts.mean(axis=0)
-                r_raw = np.sqrt(np.mean(np.sum((p_raw - mu_raw) ** 2, axis=1)))
-                r_def = np.sqrt(np.mean(np.sum((def_pts - mu_def) ** 2, axis=1)))
-                sc = (r_def / r_raw) if r_raw > 1e-12 else 1.0
-                orig_pts = sc * (p_raw - mu_raw) + mu_def
-
-        if has_orig:
+            orig_pts = _apply_procrustes_dict(orig_mesh["points"], xf)
             fwd_err = _point_to_triangles_dist_mm(def_pts, orig_pts, orig_faces)
             rev_err = _point_to_triangles_dist_mm(orig_pts, def_pts, def_faces)
         else:
-            fwd_err = np.zeros((len(def_pts),), dtype=np.float64)
-            rev_err = np.zeros((0,), dtype=np.float64)
+            fwd_err = rev_err = None
 
         disp_from_mean = (
             np.linalg.norm(def_pts - tmpl_pts, axis=1)
@@ -1274,13 +1251,18 @@ def _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, entry, idx, pca_k=Non
             "orig_pts": orig_pts,
             "orig_faces": orig_faces,
             "has_orig": has_orig,
-            "aligned_exact": aligned_exact,
+            "aligned_exact": has_orig,
             "fwd_err": fwd_err,
             "rev_err": rev_err,
             "disp_from_mean": disp_from_mean,
             "distortion": dist,
         }
         c[cache_key] = {"path": def_path, "mtime": def_mtime, "data": bundle}
+
+    if require_original and not bundle["has_orig"]:
+        raise hou.NodeError(
+            f"Correspondence QA requires the original OBJ or VTK mesh and its alignment for {entry['name']}."
+        )
 
     # Compute K-mode PCA reconstruction on the fly (instant linear combination)
     pca_recon_pts = None
@@ -1558,7 +1540,7 @@ def _stamp_subject_qa_details(geo, bundle, n_subjects, vmin_u=0.0, vmax_u=0.0):
         _set_detail(geo, "qa_sym_dirichlet", float(sq_rep.get("symDirichlet", 0.0)))
         _set_detail(geo, "qa_phi_exact", bool(sq_rep.get("phiExact", True)))
         qa_obj = sq_rep.get("qa", {}) if isinstance(sq_rep.get("qa"), dict) else {}
-        _set_detail(geo, "qa_verdict", str(qa_obj.get("verdict", "OK")))
+        _set_detail(geo, "qa_verdict", str(qa_obj.get("status", "UNKNOWN")))
 
 
 def _stamp_qa_legend(geo, color_mode, vmin_u, vmax_u, has_template=False):
@@ -1751,12 +1733,14 @@ def _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm):
 
     idx = _resolve_atlas_subject_idx(node, len(subj_entries))
     k_req = int(node.evalParm("atlas_pca_k")) if node.parm("atlas_pca_k") else min(3, ssm["nModes"])
-    bundle = _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, subj_entries[idx], idx, pca_k=k_req)
+    bundle = _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, subj_entries[idx], idx,
+                                        pca_k=k_req, require_original=False)
     if bundle is None or bundle["pca_recon_pts"] is None:
         populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], tmpl["scalars"], tmpl["vectors"])
         return True
 
     recon_pts = bundle["pca_recon_pts"]
+    surface_scalars = {"surface_error_mm": bundle["fwd_err"]} if bundle["aligned_exact"] else None
     res_mm = bundle["pca_residual_mm"]
     use_fixed, fixed_max = _qa_color_bounds(node)
     vmin_u = 0.0
@@ -1789,7 +1773,7 @@ def _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm):
         anchors.append({"text": f"PCA Recon (K={k_used})", "pos": bbox_top_anchor(recon_pts - step), "color": [0.40, 0.90, 1.0]})
         _append_mesh_part(
             geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
-            colors=def_col, alpha=1.0, scalars={"surface_error_mm": bundle["fwd_err"]},
+            colors=def_col, alpha=1.0, scalars=surface_scalars,
         )
         anchors.append({"text": f"Deformed Atlas ({subj_lbl})", "pos": bbox_top_anchor(bundle["def_pts"]), "color": [0.85, 0.88, 0.92]})
         if bundle["has_orig"]:
@@ -1805,7 +1789,7 @@ def _cook_atlas_pca_recon(node, geo, atlas_dir, tmpl, ssm):
         )
         _append_mesh_part(
             geo, bundle["def_pts"], bundle["def_faces"], "deformed_atlas",
-            colors=def_col, alpha=subj_alpha, scalars={"surface_error_mm": bundle["fwd_err"]},
+            colors=def_col, alpha=subj_alpha, scalars=surface_scalars,
         )
         anchors.append({"text": f"PCA Recon (K={k_used}) vs Deformed", "pos": bbox_top_anchor(recon_pts), "color": [0.95, 0.95, 0.95]})
 
@@ -2251,6 +2235,9 @@ def cook_aux(node, geo, output_slot):
     """Populate auxiliary SOP outputs (1: Atlas Template, 2: Deformed Atlas, 3: Aligned Subject)."""
     geo.clear()
     mode = node.parm("mode").evalAsString()
+    if not _show_surface_output(node, mode):
+        geo.clear()
+        return
 
     if mode == "atlas":
         atlas_dir = _atlas_dir_for_node(node)
@@ -2324,6 +2311,9 @@ def cook_aux(node, geo, output_slot):
 def cook(node, geo):
     configure_label_placement(node)
     mode = node.parm("mode").evalAsString()
+    if not _show_surface_output(node, mode):
+        geo.clear()
+        return
     if mode == "pairwise":
         loaded = _cook_pairwise(node, geo)
     elif mode == "atlas":

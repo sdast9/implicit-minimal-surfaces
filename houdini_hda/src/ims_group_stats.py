@@ -20,12 +20,28 @@ def _gs_cache_key(node):
     return f"{node.path()}::group_stats_result"
 
 
+def _group_inputs(node, files):
+    """Keep design, model and analysis changes separate from display-only changes."""
+    names = ("gs_design", "gs_factor_a_name", "gs_factor_b_name", "gs_cov_name",
+             "gs_cov_allometry", "gs_longitudinal", "gs_target_field", "gs_k_modes",
+             "gs_n_perms", "gs_alpha", "gs_seed", "gs_vertex_fwer", "gs_contrast_factor",
+             "gs_level_a", "gs_level_b", "mc_enable", "ssm_active_modes")
+    return (_atlas_dir_for_node(node), tuple(node.evalParm(name) for name in names),
+            _raw_design_rows(node), tuple(os.stat(path).st_mtime_ns for path in files))
+
+
 def get_cached_group_stats(node):
-    return _cache().get(_gs_cache_key(node))
-
-
-def _set_cached_group_stats(node, result):
-    _cache()[_gs_cache_key(node)] = result
+    cache = _cache()
+    key = _gs_cache_key(node)
+    if key in cache:
+        files, inputs, result = cache[key]
+        try:
+            if inputs == _group_inputs(node, files):
+                return result
+        except (OSError, ValueError, csv.Error):
+            pass
+        cache.pop(key, None)
+    return None
 
 
 def _gs_factor_names(node):
@@ -43,13 +59,12 @@ def _load_design_rows_from_csv(csv_path, factor_a_name="Factor A", factor_b_name
     return load_design_rows_from_csv_core(csv_path, factor_a_name, factor_b_name)
 
 
-def _read_design_rows(node, subj_entries):
-    """Resolve ordered per-subject design + covariate rows matched to atlas subj_entries."""
+def _raw_design_rows(node):
+    """Read the selected design before matching or filling omitted scans."""
     src = node.parm("gs_source").evalAsString() if node.parm("gs_source") else "table"
     fa_name, fb_name = _gs_factor_names(node)
     cov_label = _gs_cov_name(node)
 
-    by_name = {}
     ordered_raw = []
     if src == "csv":
         cpath = node.evalParm("gs_csv_path").strip() if node.parm("gs_csv_path") else ""
@@ -77,18 +92,25 @@ def _read_design_rows(node, subj_entries):
                 "covariates": covs,
             })
 
-    for r in ordered_raw:
-        if r["name"]:
-            by_name[r["name"]] = r
-            by_name[os.path.splitext(r["name"])[0]] = r
+    return ordered_raw
+
+
+def _design_by_name(node):
+    rows = _raw_design_rows(node)
+    by_name = {row["name"]: row for row in rows}
+    if len(by_name) != len(rows):
+        raise ValueError("Duplicate scan name in subject table or CSV")
+    return by_name
+
+
+def _read_design_rows(node, subj_entries):
+    """Match exact atlas scan names, including dots, in model order."""
+    by_name = _design_by_name(node)
 
     matched = []
     for idx, ent in enumerate(subj_entries):
         nm = ent["name"]
-        stem = os.path.splitext(nm)[0]
-        row = by_name.get(nm) or by_name.get(stem)
-        if row is None and idx < len(ordered_raw) and not ordered_raw[idx]["name"]:
-            row = ordered_raw[idx]
+        row = by_name.get(nm)
         if row is None:
             matched.append({
                 "idx": idx, "name": nm,
@@ -128,8 +150,6 @@ def _write_rows_to_multiparm(node, rows):
         _set_parm_safe(node, f"gs_subj_id{i}", r.get("subject_id", ""))
         covs = r.get("covariates", {})
         cval = covs.get(cov_label)
-        if cval is None and covs:
-            cval = next(iter(covs.values()))
         _set_parm_safe(node, f"gs_cov_val{i}", "" if cval is None else f"{cval:g}")
         _set_parm_safe(node, f"gs_include{i}", 1 if r.get("include", True) else 0)
 
@@ -143,7 +163,7 @@ def populate_group_table_button(kwargs):
         _msg(f"No Atlas subjects found in {atlas_dir}. Run Atlas & SSM or Load Saved SSM first.",
              hou.severityType.Warning)
         return
-    existing = {r["name"]: r for r in _read_design_rows(node, entries) if r.get("factor_a") or r.get("factor_b")}
+    existing = _design_by_name(node)
     rows = []
     for e in entries:
         prev = existing.get(e["name"])
@@ -169,6 +189,7 @@ def auto_tag_groups_button(kwargs):
         _msg(f"No Atlas subjects found in {atlas_dir}.", hou.severityType.Warning)
         return
 
+    existing = _design_by_name(node)
     two_way = (node.parm("gs_design") is not None and node.parm("gs_design").evalAsString() == "two_way")
     inputs = [inp for inp in node.inputs() if inp is not None]
     rows = []
@@ -201,9 +222,10 @@ def auto_tag_groups_button(kwargs):
             elif len(toks) >= 1:
                 fa = re.sub(r"\d+$", "", toks[0]) or toks[0]
 
+        previous = existing.get(nm, {})
         rows.append({
-            "name": nm, "factor_a": fa, "factor_b": fb, "subject_id": sid,
-            "covariates": {}, "include": True,
+            "name": nm, "factor_a": fa, "factor_b": fb, "subject_id": previous.get("subject_id") or sid,
+            "covariates": previous.get("covariates", {}), "include": previous.get("include", True),
         })
 
     _write_rows_to_multiparm(node, rows)
@@ -253,47 +275,18 @@ def export_group_csv_button(kwargs):
 
 
 # ---------------------------------------------------------------------------
-# Centroid Size (HDA-aware raw mesh fallback)
-# ---------------------------------------------------------------------------
-
-def _extract_log_centroid_sizes(node, atlas_dir, entries, included_indices, X_all):
-    sizes = []
-    source = "gpa_scale"
-    for k_i, idx in enumerate(included_indices):
-        ent = entries[idx]
-        rep = ent.get("report", {}) if isinstance(ent.get("report"), dict) else {}
-        xf = rep.get("procrustesTransform") if isinstance(rep.get("procrustesTransform"), dict) else None
-        sc = float(xf.get("scale", 0.0)) if xf else 0.0
-        pts_al = X_all[k_i]
-        rms_al = float(np.sqrt(np.mean(np.sum((pts_al - pts_al.mean(axis=0)) ** 2, axis=1))))
-        if sc > 1e-12 and abs(sc - 1.0) > 1e-6:
-            sizes.append(rms_al / sc)
-        else:
-            orig = _find_original_subject_mesh(node, atlas_dir, ent["name"], idx)
-            if orig is not None and len(orig["points"]) > 0:
-                po = orig["points"]
-                sizes.append(float(np.sqrt(np.mean(np.sum((po - po.mean(axis=0)) ** 2, axis=1)))))
-                source = "raw_mesh_rms"
-            else:
-                sizes.append(rms_al)
-                source = "aligned_rms"
-    arr = np.maximum(np.asarray(sizes, dtype=np.float64), 1e-12)
-    return np.log(arr), arr, source
-
-
-# ---------------------------------------------------------------------------
 # Main HDA Runner & Callbacks
 # ---------------------------------------------------------------------------
 
 def compute_group_stats(node):
     """Run complete Group / Factorial / MANCOVA / Longitudinal / Scalar-Field Stats and cache."""
     atlas_dir = _atlas_dir_for_node(node)
-    tmpl_path = os.path.join(atlas_dir, "atlas_template.vtk")
-    tmpl = _cached_mesh(node, "atlas_template", tmpl_path)
-    ssm = _cached_ssm(node, atlas_dir)
-    entries = _get_subject_entries(node, atlas_dir)
-    if tmpl is None or ssm is None or not entries:
-        raise RuntimeError(f"No Atlas & SSM found in {atlas_dir}. Run Atlas & SSM or Load Saved SSM first.")
+    _cache().pop(_gs_cache_key(node), None)
+    bundle = load_atlas_bundle_from_disk(atlas_dir)
+    tmpl, ssm, entries = bundle["tmpl"], bundle["ssm"], bundle["entries"]
+    files = [os.path.join(atlas_dir, name) for name in ("atlas_template.vtk", "ssm_modes.bin", "atlas_report.json")]
+    files.extend(entry["path"] for entry in entries)
+    inputs = _group_inputs(node, files)
 
     design_mode = node.parm("gs_design").evalAsString() if node.parm("gs_design") else "one_way"
     is_two_way = (design_mode == "two_way")
@@ -312,13 +305,7 @@ def compute_group_stats(node):
         )
 
     inc_indices = [r["idx"] for r in rows_inc]
-    X_list = []
-    for idx in inc_indices:
-        m = _cached_mesh(node, f"qa_def_{idx}", entries[idx]["path"])
-        if m is None:
-            raise RuntimeError(f"Could not read resampled subject mesh: {entries[idx]['path']}")
-        X_list.append(m["points"])
-    X_all = np.asarray(X_list, dtype=np.float64)
+    X_all = bundle["X_all"][inc_indices]
 
     # Gather complete numeric covariates present across all included rows
     cov_candidates = sorted({k for r in rows_inc for k in r.get("covariates", {}).keys()})
@@ -331,18 +318,19 @@ def compute_group_stats(node):
     include_allometry = bool(node.evalParm("gs_cov_allometry")) if node.parm("gs_cov_allometry") else False
     longitudinal_on = bool(node.evalParm("gs_longitudinal")) if node.parm("gs_longitudinal") else False
     longitudinal_cov = None
-    if longitudinal_on and covariates:
-        preferred = _gs_cov_name(node)
-        longitudinal_cov = preferred if preferred in covariates else next(iter(covariates.keys()))
+    if longitudinal_on:
+        longitudinal_cov = _gs_cov_name(node)
+        if longitudinal_cov not in covariates:
+            raise ValueError(f"Longitudinal analysis requires '{longitudinal_cov}' for each included scan.")
 
     target_field = node.parm("gs_target_field").evalAsString() if node.parm("gs_target_field") else "3d_shape"
 
     k_req = int(node.evalParm("gs_k_modes")) if node.parm("gs_k_modes") else 0
-    if k_req <= 0:
-        act = int(node.evalParm("ssm_active_modes")) if node.parm("ssm_active_modes") else ssm["nModes"]
-        k_use = int(np.clip(act if act > 0 else ssm["nModes"], 1, max(1, ssm["nModes"])))
-    else:
-        k_use = int(np.clip(k_req, 1, max(1, ssm["nModes"])))
+    k_use = min(k_req, ssm["nModes"]) if k_req > 0 else ssm["nModes"]
+    if k_req <= 0 and node.evalParm("mc_enable"):
+        k_use = min(k_use, int(node.evalParm("ssm_active_modes")))
+    if k_use <= 0:
+        raise ValueError("No retained modes for analysis. Check the model and filter or set PC Modes explicitly.")
 
     n_perms = max(99, int(node.evalParm("gs_n_perms")) if node.parm("gs_n_perms") else 1000)
     alpha = float(node.evalParm("gs_alpha")) if node.parm("gs_alpha") else 0.05
@@ -352,7 +340,8 @@ def compute_group_stats(node):
     la_req = node.evalParm("gs_level_a").strip() if node.parm("gs_level_a") else ""
     lb_req = node.evalParm("gs_level_b").strip() if node.parm("gs_level_b") else ""
 
-    log_cs, raw_cs, cs_src = _extract_log_centroid_sizes(node, atlas_dir, entries, inc_indices, X_all)
+    # Use the fitted bundle even when a different set of SOPs is currently wired.
+    log_cs, raw_cs, cs_src = extract_log_centroid_sizes_standalone(entries, inc_indices, X_all)
 
     result = run_group_stats_core(
         X_all=X_all,
@@ -382,15 +371,15 @@ def compute_group_stats(node):
         cs_src=cs_src,
     )
 
-    # Auto-persist group_classifier.json so Tab 6 Projection can score new subjects immediately
+    # Projection reads the classifier from this exact directory.
+    cls_path = os.path.join(atlas_dir, "group_stats_export", "group_classifier.json")
     if result.get("classifier_artifact") is not None:
-        cls_dir = os.path.join(atlas_dir, "group_stats_export")
-        try:
-            save_group_classifier(result["classifier_artifact"], os.path.join(cls_dir, "group_classifier.json"))
-        except OSError:
-            pass
+        save_group_classifier(result["classifier_artifact"], cls_path)
+    elif os.path.isfile(cls_path):
+        _msg("This comparison produced no classifier. Projection will still use the earlier file at "
+             + cls_path, hou.severityType.Warning)
 
-    _set_cached_group_stats(node, result)
+    _cache()[_gs_cache_key(node)] = (files, inputs, result)
     return result
 
 
@@ -425,12 +414,14 @@ def export_group_stats_button(kwargs):
             return
 
     out_dir = os.path.join(res["atlas_dir"], "group_stats_export")
-    export_group_stats_bundle(res, out_dir)
+    written = export_group_stats_bundle(res, out_dir)
+    classifier = "group_classifier.json" if written["classifier_json"] else "No classifier generated"
+    _set_parm_safe(node, "gs_report", format_group_stats_report_core(res))
     _msg(
         f"Exported Group Stats ({res['level_a']} vs {res['level_b']}) to:\n{out_dir}\n\n"
         f"- group_stats_summary.csv\n"
         f"- group_modes.csv\n"
         f"- group_vertex_stats.vtk\n"
-        f"- group_classifier.json\n"
+        f"- {classifier}\n"
         f"- {len(res['level_means'])} per-level mean VTKs"
     )
