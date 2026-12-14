@@ -716,6 +716,17 @@ namespace minimalmatching
         in.read(reinterpret_cast<char*>(&ssFlag), sizeof(uint8_t));
         in.read(reinterpret_cast<char*>(&refScale), sizeof(double));
 
+        // Bound allocations by the actual file size before trusting counts.
+        // SSM1 has 25 header bytes, length-prefixed names and a dense payload.
+        const auto fileSize = std::filesystem::file_size(binPath);
+        const uint64_t fixedBytes = 25 + 4ULL * nSub + 40ULL * nV;
+        const uint64_t modeBytes = 8 * (3ULL * nV + nSub + 3);
+        if (!nV || !nSub || nM >= nSub || nM > 3ULL * nV || nM > std::numeric_limits<int>::max() ||
+            fixedBytes > fileSize || nM > (fileSize - fixedBytes) / modeBytes ||
+            !std::isfinite(refScale) || refScale <= 0)
+            throw std::runtime_error("Invalid SSM dimensions or reference scale in " + binPath);
+        auto nameBytes = fileSize - fixedBytes - nM * modeBytes;
+
         ShapeModel model;
         model.nVertices = nV;
         model.nSubjects = nSub;
@@ -729,11 +740,13 @@ namespace minimalmatching
         {
             uint32_t len = 0;
             in.read(reinterpret_cast<char*>(&len), sizeof(uint32_t));
+            if (!len || len > nameBytes) throw std::runtime_error("Invalid SSM subject name length");
+            nameBytes -= len;
             model.subjectNames[i].resize(len);
             if (len > 0) in.read(model.subjectNames[i].data(), static_cast<std::streamsize>(len));
         }
 
-        if (nV > 0)
+        if (nameBytes != 0) throw std::runtime_error("Inconsistent SSM payload size");
         {
             Eigen::VectorXd meanFlat(3 * static_cast<Eigen::Index>(nV));
             in.read(reinterpret_cast<char*>(meanFlat.data()),
@@ -746,6 +759,11 @@ namespace minimalmatching
                     static_cast<std::streamsize>(nV * sizeof(double)));
             in.read(reinterpret_cast<char*>(model.pointwiseRmsDisp.data()),
                     static_cast<std::streamsize>(nV * sizeof(double)));
+            auto valid = [](double v) { return std::isfinite(v) && v >= 0; };
+            if (!model.meanShape.allFinite() ||
+                !std::all_of(model.pointwiseVariance.begin(), model.pointwiseVariance.end(), valid) ||
+                !std::all_of(model.pointwiseRmsDisp.begin(), model.pointwiseRmsDisp.end(), valid))
+                throw std::runtime_error("Invalid SSM mean or pointwise dispersion");
         }
 
         if (nM > 0)
@@ -769,10 +787,16 @@ namespace minimalmatching
             in.read(reinterpret_cast<char*>(model.pcScores.data()),
                     static_cast<std::streamsize>(static_cast<size_t>(nSub) * nM * sizeof(double)));
 
+            auto ratios = [](const Eigen::VectorXd& v) {
+                return v.allFinite() && (v.array() >= 0).all() && (v.array() <= 1.0 + 1e-10).all();
+            };
+            if (!model.modes.allFinite() || !model.pcScores.allFinite() || !model.eigenvalues.allFinite() ||
+                (model.eigenvalues.array() <= 0).any() || !ratios(model.explainedRatio) ||
+                !ratios(model.cumulativeRatio))
+                throw std::runtime_error("Invalid SSM modes, eigenvalues, ratios or scores");
             for (uint32_t m = 0; m < nM; ++m)
             {
-                model.stdDevs(static_cast<Eigen::Index>(m)) =
-                    std::sqrt(std::max(0.0, model.eigenvalues(static_cast<Eigen::Index>(m))));
+                model.stdDevs(static_cast<Eigen::Index>(m)) = std::sqrt(model.eigenvalues(m));
                 const double invSd = (model.stdDevs(static_cast<Eigen::Index>(m)) > 1e-12)
                                          ? (1.0 / model.stdDevs(static_cast<Eigen::Index>(m)))
                                          : 0.0;
@@ -782,7 +806,8 @@ namespace minimalmatching
         }
 
         model.ssmSha256 = in.finish();
-        model.diagnosticOnly = diagnosticAtlas(atlasDir, model.subjectNames, model.nVertices);
+        model.diagnosticOnly = diagnosticAtlas(atlasDir, model.subjectNames, model.nVertices,
+                                               model.shapeSpace, model.ssmSha256);
         if (model.diagnosticOnly && !allowIncomplete)
             throw std::runtime_error("Diagnostic atlas failed registration QA and cannot be used for projection");
         return model;

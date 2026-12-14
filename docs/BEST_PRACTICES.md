@@ -32,6 +32,9 @@ Record the initial map, coarse levels, fine refinement and exported geometry whe
 
 - Inspect every registration and its provenance. A successful process exit can coexist with warnings or an overridden QA failure. Use fresh output locations. Keep failed or incomplete results out of ordinary model fitting and report them in the attempted-case count.
 - Keep every scan, remesh and repeat of a participant in the same split. Choose templates, guides, settings and model rank using training participants only. Refit the whole pipeline within each split. Check alignment, scale and the effect of alternative templates.
+- Confirm the selected template in the report. A fixed template sets the surface used for registration. The mean of the aligned cohort defines zero displacement for PCA and the starting shape of the mean-to-subject morph.
+- Preserve each complete run with its manifest. Do not reorder template vertices or replace any file with the output of a different fit. When moving runs, keep original meshes available for independent visual QA.
+- Review the participant table before any analysis. Use explicit exclusions and check the actual time variable, group sizes, missing values and repeated visits. Treat parallel analysis as an exploratory rank choice and reconstruction residuals as fit diagnostics.
 - Verify that projections and classifiers use the same fitted model, coordinate convention and score definition. Equal dimensions alone are insufficient.
 - Compare held-out anatomical positions, curves and measurements against independent references. On synthetic controls, check recovery of known directions or subspaces. High explained variance can coexist with a wrong deformation mode.
 - Evaluate within-subject material motion separately using tracked material references and appropriate mechanical tests. Such tests cannot establish homology across participants.

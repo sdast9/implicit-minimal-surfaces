@@ -4,6 +4,7 @@
 #include "linebundle/poincare_bundle.h"
 #include "matching/banded_poincare_solver.h"
 #include "matching/minimal_matching.h"
+#include "utilities/registration_qa.h"
 #include "matching/spectral_initializer.h"
 
 #include "geometrycentral/surface/manifold_surface_mesh.h"
@@ -45,29 +46,6 @@ namespace minimalmatching
         std::string explicitFinePhiBasisB;
         SpectralInitOptions spectralOpts;
         bool useCustomSpectralOpts = false;
-    };
-
-    // One record per optimize() call, including recentering and warm-start passes.
-    // Retain failures even when the next epsilon returns success.
-    struct OptimizerStage
-    {
-        std::string stage;
-        double epsilon;
-        int ret, iterations;
-
-        bool completed() const { return ret == 0 || ret == 1; }
-        const char* reason() const
-        {
-            switch (ret)
-            {
-            case 0: return "converged";
-            case 1: return "relative_decrease";
-            case 2: return "canceled";
-            case -1008: return "iteration_limit";
-            case -1009: return "line_search_limit";
-            default: return "optimizer_error";
-            }
-        }
     };
 
     struct CoarseToFineStats

@@ -1,4 +1,5 @@
 #include "atlas_report.h"
+#include "model_reader.h"
 #include "../utilities/registration_qa.h"
 #include <cmath>
 #include <filesystem>
@@ -9,6 +10,22 @@
 
 namespace minimalmatching
 {
+    // Keep filenames identical across the C++ writer and the Python reader,
+    // independent of the host's locale.
+    std::string sanitizeFilenameStem(const std::string& raw)
+    {
+        std::string out;
+        for (char c : raw)
+        {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '_' || c == '-' || c == '.')
+                out.push_back(c);
+            else if (c == ' ' || (c >= '\t' && c <= '\r'))
+                out.push_back('_');
+        }
+        return out.empty() ? "subject" : out;
+    }
+
     namespace
     {
         using json = nlohmann::json;
@@ -16,6 +33,26 @@ namespace minimalmatching
         void requireEvidence(bool ok, const std::string& field)
         {
             if (!ok) throw std::runtime_error("Invalid atlas registration evidence: " + field);
+        }
+
+        // Derive paths from the model, never from an untrusted manifest. Only
+        // the primary analysis inputs are bound (not logs, plots or sessions).
+        json atlasFiles(const std::filesystem::path& dir, const std::vector<std::string>& names,
+                        const std::string& modelDigest)
+        {
+            json files = {{"ssm_modes.bin", modelDigest}};
+            auto add = [&](const std::string& path) {
+                requireEvidence(!files.count(path), "duplicate output " + path);
+                files[path] = ModelReader::fileDigest(dir / path);
+            };
+            add("atlas_report.json");
+            add("atlas_template.vtk");
+            for (const char* path : {"ssm_model.json", "atlas_template.pinned", "atlas_template.mrk.json",
+                                     "atlas_template.fcsv"})
+                if (std::filesystem::exists(dir / path)) add(path);
+            for (const auto& name : names)
+                add("subjects/" + sanitizeFilenameStem(name) + "_resampled.vtk");
+            return {{"schema", "ims-atlas-manifest-v1"}, {"sha256", files}};
         }
 
         size_t count(const json& row, const char* key)
@@ -64,14 +101,16 @@ namespace minimalmatching
                 requireEvidence(list.is_array(), message);
                 if (list.empty()) return list; // explicitly unguided, template identity or seed
                 requireEvidence(!seed && row.at("initialization") != "identity" && list.size() == labels.size() &&
-                                count(row, "slicesTotal") == vertices, message);
+                                count(row, "originalVerticesA") == vertices &&
+                                count(row, "slicesTotal") >= vertices &&
+                                count(row, "reverseSlices") >= count(row, "originalVerticesB"), message);
                 std::set<size_t> subjectSites;
                 for (size_t i = 0; i < list.size(); ++i)
                 {
                     const auto& site = list.at(i);
                     const size_t b = count(site, "vertexB");
                     requireEvidence(site.at("label") == labels.at(i) && count(site, "vertexA") == groups.at(i).at(0).get<size_t>() &&
-                                    b < count(row, "reverseSlices") && subjectSites.insert(b).second, message);
+                                    b < count(row, "originalVerticesB") && subjectSites.insert(b).second, message);
                     for (const auto* field : {"snapDistanceA", "snapDistanceB"})
                     {
                         const auto& d = site.at(field);
@@ -181,13 +220,25 @@ namespace minimalmatching
         return result;
     }
 
-    bool diagnosticAtlas(const std::string& dir, const std::vector<std::string>& names, size_t vertices)
+    void writeAtlasManifest(const std::string& dir, const std::vector<std::string>& names)
+    {
+        const std::filesystem::path root(dir);
+        const auto manifest = atlasFiles(root, names, ModelReader::fileDigest(root / "ssm_modes.bin"));
+        std::ofstream out(root / "atlas_manifest.json", std::ios::trunc);
+        out << manifest.dump(2) << '\n';
+        out.close();
+        if (!out) throw std::runtime_error("Failed writing atlas_manifest.json");
+    }
+
+    bool diagnosticAtlas(const std::string& dir, const std::vector<std::string>& names,
+                         size_t vertices, bool shapeSpace, const std::string& modelDigest)
     {
         std::ifstream input(std::filesystem::path(dir) / "atlas_report.json");
         if (!input) throw std::runtime_error("Missing atlas_report.json");
         const auto report = json::parse(input);
         if (!report.count("registrationGate") || count(report, "registrationGate") != 2)
             throw std::runtime_error("Atlas lacks version 2 optimizer and registration evidence. Rebuild before projection.");
+        requireEvidence(report.at("shapeSpace") == shapeSpace, "model coordinate space");
         const auto& subjects = report.at("subjects");
         const auto& history = report.at("initializationHistory");
         const size_t n = names.size(), rounds = count(report, "completedOuterIterations");
@@ -220,13 +271,18 @@ namespace minimalmatching
             const auto& last = history.at(history.size() - n + i);
             const auto& row = subjects.at(i);
             diagnostic |= checkRow(row, names[i], rounds, rounds == 1 && templateIndex == i, requirePhi);
-            for (const auto* key : {"initialization", "slicesUnique", "slicesTotal", "missing", "totalFaces",
+            for (const auto* key : {"initialization", "originalVerticesA", "originalVerticesB",
+                                    "slicesUnique", "slicesTotal", "missing", "totalFaces",
                                     "invertedFaces", "reverseSlices", "reverseUnique", "reverseMissing",
                                     "reverseInversions", "reverseFaces", "cappedMissingA", "cappedMissingB",
                                     "optimizerStages", "phiExact", "qa"})
                 requireEvidence(last.at(key) == row.at(key), key);
         }
         checkNamedEvidence(report, vertices, n);
+        std::ifstream manifest(std::filesystem::path(dir) / "atlas_manifest.json");
+        if (!manifest) throw std::runtime_error("Missing atlas_manifest.json. Rebuild the atlas.");
+        requireEvidence(json::parse(manifest) == atlasFiles(dir, names, modelDigest),
+                        "atlas files differ from the fitted run. Restore the complete run or rebuild the atlas");
         return diagnostic;
     }
 }

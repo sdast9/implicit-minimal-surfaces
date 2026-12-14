@@ -179,7 +179,7 @@ namespace minimalmatching
                                              const Eigen::MatrixXi& Phi);
 
         // Screen all elementary Dehn twists (Phi * T_{A,k}^{+/-1} and T_{B,k}^{+/-1} * Phi) plus any
-        // caller-supplied extra symplectic candidates by Hodge distortion in O(g^4) time (< 2 ms at g=22).
+        // caller-supplied extra symplectic candidates by Hodge distortion.
         static PhiNearbyScreenResult screenNearbySymplecticCandidates(
             const CohomologyBasis& cohomA,
             const CohomologyBasis& cohomB,

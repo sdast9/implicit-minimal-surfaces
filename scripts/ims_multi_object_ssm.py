@@ -162,6 +162,8 @@ def build_multi_object_ssm(
     parts = [_load_part_atlas(name, pdir, invert_procrustes=invert_procrustes) for name, pdir in part_specs]
 
     shared = sorted(set.intersection(*(set(p["meshes"].keys()) for p in parts)))
+    if any("/" in s or "\\" in s or os.path.splitdrive(s)[0] for s in shared):
+        raise ValueError("Expected joint subject names without directories")
     if len(shared) < 2:
         counts = ", ".join(f"{p['name']}={len(p['meshes'])}" for p in parts)
         raise ValueError(
@@ -194,7 +196,8 @@ def build_multi_object_ssm(
     # Joint PCA
     D = (X_aligned - mean_pts[None, :, :]).reshape(N, 3 * V_total)
     _, S, Vt = np.linalg.svd(D, full_matrices=False)
-    K_max = max(0, min(N - 1, len(S)))
+    # An exactly null mode has no meaningful standardized score.
+    K_max = max(0, min(N - 1, int(np.count_nonzero(S > 0))))
     S = S[:K_max]
     Vt = Vt[:K_max]
     eigvals = (S ** 2) / max(N - 1, 1)
@@ -209,7 +212,7 @@ def build_multi_object_ssm(
     pw_rms = np.sqrt(np.mean(disp_sq, axis=0))
 
     if any(os.path.lexists(os.path.join(out_dir, filename)) for filename in
-           ("atlas_report.json", "ssm_modes.bin", "atlas_template.vtk", "subjects",
+           ("atlas_report.json", "atlas_manifest.json", "ssm_modes.bin", "atlas_template.vtk", "subjects",
             "pca_modes", "joint_mean.vtk", "joint_pc_scores.csv", "joint_ssm_model.json",
             "ssm_model.json")):
         raise FileExistsError("Use a fresh output directory for the joint atlas")
@@ -263,7 +266,7 @@ def build_multi_object_ssm(
     with open(os.path.join(out_dir, "ssm_model.json"), "w", encoding="utf-8") as f:
         json.dump(model_json, f, indent=2)
 
-    atlas_report = {"multiPart": True, "partsChecked": True, "jointGate": 2,
+    atlas_report = {"multiPart": True, "partsChecked": True, "jointGate": 2, "shapeSpace": allow_scale,
                     "parts": part_offsets, "subjects": []}
     for i, name in enumerate(shared):
         warnings = [f"{p['name']}: {msg}" for p in parts
@@ -280,9 +283,11 @@ def build_multi_object_ssm(
         for i, sname in enumerate(shared):
             w.writerow([sname] + [f"{float(scores[i, k]):.6f}" for k in range(K_max)])
 
-    # Readers require the report. Write it only after all model files have closed.
+    # Publish the manifest only after the report and all model files have closed.
     with open(os.path.join(out_dir, "atlas_report.json"), "x", encoding="utf-8") as f:
         json.dump(atlas_report, f, indent=2)
+    with open(os.path.join(out_dir, "atlas_manifest.json"), "x", encoding="utf-8") as f:
+        json.dump(core.atlas_manifest(out_dir, atlas_report), f, indent=2)
     return model_json
 
 

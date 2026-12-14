@@ -178,6 +178,7 @@ int CLI_MAX_ITERS = -1;
 int CLI_NUM_THREADS = 0;
 bool HAVE_C2F_RESULT = false;
 CoarseToFineResult LAST_C2F_RESULT;
+std::vector<OptimizerStage> DENSE_OPTIMIZER_STAGES;
 VertexData<SurfacePoint> C2F_EXT_POS_A, C2F_EXT_POS_B;
 bool HAS_EXPLICIT_FINE_PHI = false;
 Eigen::MatrixXi EXPLICIT_FINE_PHI;
@@ -400,6 +401,7 @@ void visualizeSlice(Vertex v_A, Vertex v_B)
 
 void runInitialization()
 {
+    minimalMatcher->options.supplementAutoAnchors = SUPPLEMENT_AUTO_ANCHORS;
     const auto mode = static_cast<InitMode>(INIT_MODE);
     if (mode == InitMode::AUTO)
     {
@@ -451,42 +453,32 @@ void runInitialization()
 
 void solve()
 {
+    auto& options = minimalMatcher->options;
     if (minimalMatcher->genus() >= 1)
     {
-        minimalMatcher->options.poincareBaseCurvature =
-            static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
-        minimalMatcher->options.optimizeFlatHolonomy = OPTIMIZE_FLAT_HOLONOMY;
-        minimalMatcher->options.supplementAutoAnchors = SUPPLEMENT_AUTO_ANCHORS;
-        minimalMatcher->options.initializeFlatHolonomyFromMap = INIT_FLAT_HOLONOMY_FROM_MAP;
-        if (!EPS_SCHEDULE.empty())
-        {
-            for (double eps : EPS_SCHEDULE)
-            {
-                minimalMatcher->optimize(eps);
-            }
-        }
-        else
-        {
-            minimalMatcher->optimize(EPSCOEF);
-        }
-        return;
-    }
-
-    minimalMatcher->options.bundleType = static_cast<BundleType>(BUNDLE_MODE);
-    minimalMatcher->options.laplacianType = static_cast<DiscretizationType>(LAPLACIAN_DISCRETIZATION_MODE);
-    minimalMatcher->options.massMatrixType = static_cast<DiscretizationType>(MASS_DISCRETIZATION_MODE);
-    minimalMatcher->options.doubleWellType = static_cast<DoubleWellDiscretizationType>(DOUBLE_WELL_MODE);
-    if (!EPS_SCHEDULE.empty())
-    {
-        for (double eps : EPS_SCHEDULE)
-        {
-            minimalMatcher->optimize(eps);
-        }
+        options.poincareBaseCurvature = static_cast<BaseCurvatureMode>(POINCARE_BASE_CURVATURE_MODE);
+        options.optimizeFlatHolonomy = OPTIMIZE_FLAT_HOLONOMY;
+        options.initializeFlatHolonomyFromMap = INIT_FLAT_HOLONOMY_FROM_MAP;
     }
     else
     {
-        minimalMatcher->optimize(EPSCOEF);
+        options.bundleType = static_cast<BundleType>(BUNDLE_MODE);
+        options.laplacianType = static_cast<DiscretizationType>(LAPLACIAN_DISCRETIZATION_MODE);
+        options.massMatrixType = static_cast<DiscretizationType>(MASS_DISCRETIZATION_MODE);
+        options.doubleWellType = static_cast<DoubleWellDiscretizationType>(DOUBLE_WELL_MODE);
     }
+    DENSE_OPTIMIZER_STAGES.clear();
+    auto runStage = [](double eps) {
+        minimalMatcher->optimize(eps);
+        DENSE_OPTIMIZER_STAGES.push_back({"dense", eps, minimalMatcher->lastLbfgsRet, minimalMatcher->lastLbfgsIters});
+    };
+    if (EPS_SCHEDULE.empty()) runStage(EPSCOEF);
+    else for (double eps : EPS_SCHEDULE) runStage(eps);
+}
+
+const std::vector<OptimizerStage>& pairwiseOptimizerStages()
+{
+    return (USE_COARSE_TO_FINE && HAVE_C2F_RESULT) ? LAST_C2F_RESULT.stats.optimizerStages : DENSE_OPTIMIZER_STAGES;
 }
 
 void refreshSolver()
@@ -1904,7 +1896,9 @@ RegistrationQAVerdict evaluatePairwiseQA(const MatcherMetricsSummary& m)
         in.uncapMissingA = LAST_UNCAP_STATS_A.missing;
         in.uncapMissingB = LAST_UNCAP_STATS_B.missing;
     }
-    return evaluateRegistrationQA(in);
+    auto verdict = evaluateRegistrationQA(in);
+    checkOptimizerStages(verdict, pairwiseOptimizerStages());
+    return verdict;
 }
 
 bool writeMetricsJson(const std::string& path,
@@ -2055,6 +2049,12 @@ bool writeMetricsJson(const std::string& path,
     out << "  \"finalEnergy\": " << fmtNum(finalEnergyVal) << ",\n";
     out << "  \"lbfgsRet\": " << lbfgsRetVal << ",\n";
     out << "  \"lbfgsIters\": " << lbfgsItersVal << ",\n";
+    out << "  \"optimizerStages\": ";
+    writeOptimizerStages(out, pairwiseOptimizerStages());
+    const auto autoAnchors = (USE_COARSE_TO_FINE && HAVE_C2F_RESULT)
+        ? LAST_C2F_RESULT.stats.coarseInitDiagnostics.autoAnchorCount
+        : (minimalMatcher ? minimalMatcher->lastInitDiagnostics.autoAnchorCount : 0);
+    out << ",\n  \"autoAnchorCount\": " << autoAnchors << ",\n";
     if (USE_COARSE_TO_FINE && HAVE_C2F_RESULT && g >= 1)
     {
         out << "  \"phi\": ";
@@ -3748,7 +3748,20 @@ static int runMain(int argc, char** argv)
             const std::string tSpec = args::get(templateFlag);
             bool allDigits = !tSpec.empty() && std::all_of(tSpec.begin(), tSpec.end(),
                                                            [](unsigned char c) { return std::isdigit(c); });
-            if (allDigits) aOpts.templateIndex = std::stoi(tSpec);
+            if (tSpec.empty())
+            {
+                std::cerr << "Empty --template. Omit the option to select the medoid." << std::endl;
+                return EXIT_FAILURE;
+            }
+            if (allDigits)
+            {
+                try { aOpts.templateIndex = std::stoi(tSpec); }
+                catch (const std::out_of_range&)
+                {
+                    std::cerr << "Template index out of range: " << tSpec << std::endl;
+                    return EXIT_FAILURE;
+                }
+            }
             else aOpts.templatePath = tSpec;
         }
         aOpts.fixedTemplate = fixedTemplateFlag;
@@ -4385,7 +4398,7 @@ int main(int argc, char** argv)
         // Query without initializing a GUI, reading inputs or creating output.
         if (argc == 2 && std::string(argv[1]) == "--ims-capabilities")
         {
-            std::cout << R"({"hdaProtocol":1,"registrationGate":2,"modelIdentity":"ims-ssm1-sha256-v1"})" << std::endl;
+            std::cout << R"({"hdaProtocol":2,"registrationGate":2,"modelIdentity":"ims-ssm1-sha256-v1","atlasManifest":1})" << std::endl;
             return 0;
         }
         return runMain(argc, argv);

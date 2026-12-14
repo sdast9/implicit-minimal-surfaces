@@ -80,6 +80,55 @@ namespace minimalmatching
         const char* status() const { return failures.empty() ? (warnings.empty() ? "PASS" : "WARN") : "FAIL"; }
     };
 
+    // One record per optimize() call, including recentering and warm-start passes.
+    // Retain failures even when the next epsilon returns success.
+    struct OptimizerStage
+    {
+        std::string stage;
+        double epsilon;
+        int ret, iterations;
+
+        bool completed() const { return ret == 0 || ret == 1; }
+        const char* reason() const
+        {
+            switch (ret)
+            {
+            case 0: return "converged";
+            case 1: return "relative_decrease";
+            case 2: return "canceled";
+            case -1008: return "iteration_limit";
+            case -1009: return "line_search_limit";
+            default: return "optimizer_error";
+            }
+        }
+    };
+
+    inline void checkOptimizerStages(RegistrationQAVerdict& v, const std::vector<OptimizerStage>& stages,
+                                     bool required = true)
+    {
+        if (required && stages.empty())
+            v.failures.push_back("no optimizer completion record");
+        for (const auto& step : stages)
+            if (!step.completed())
+                v.failures.push_back(step.stage + " optimizer " + step.reason() + " (ret=" +
+                                     std::to_string(step.ret) + ", epsilon=" + std::to_string(step.epsilon) + ")");
+    }
+
+    inline void writeOptimizerStages(std::ostream& out, const std::vector<OptimizerStage>& stages)
+    {
+        out << "[";
+        bool first = true;
+        for (const auto& stop : stages)
+        {
+            if (!first) out << ", ";
+            first = false;
+            out << "{\"stage\":\"" << stop.stage << "\",\"epsilon\":" << stop.epsilon
+                << ",\"ret\":" << stop.ret << ",\"iterations\":" << stop.iterations
+                << ",\"reason\":\"" << stop.reason() << "\"}";
+        }
+        out << "]";
+    }
+
     namespace qa_detail
     {
         inline std::string percent(size_t part, size_t whole)

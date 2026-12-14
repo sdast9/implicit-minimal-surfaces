@@ -27,10 +27,27 @@ def _clear_node_cache(node):
         c.pop(k, None)
 
 
+def _file_stamp(path):
+    st = os.stat(path)
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _model_stamp(atlas_dir, ssm):
+    """Recheck the whole fitted run if any verified input changes between cooks."""
+    files = ssm["verifiedFiles"]
+    if not files:
+        files = ("ssm_modes.bin", "atlas_report.json")
+    else:
+        files = (*files, "atlas_manifest.json",
+                 *(name for name in _ATLAS_SIDECARS if name not in files
+                   and os.path.exists(os.path.join(atlas_dir, name))))
+    return tuple(_file_stamp(os.path.join(atlas_dir, name)) for name in files)
+
+
 def _cached_mesh(node, key, path):
     if not path or not os.path.isfile(path):
         return None
-    mtime = os.path.getmtime(path)
+    mtime = _file_stamp(path)
     full_key = f"{node.path()}::{key}"
     c = _cache()
     entry = c.get(full_key)
@@ -45,14 +62,14 @@ def _cached_ssm(node, atlas_dir):
     bin_path = os.path.join(atlas_dir, "ssm_modes.bin")
     if not os.path.isfile(bin_path):
         return None
-    mtime = (os.stat(bin_path).st_mtime_ns, os.stat(os.path.join(atlas_dir, "atlas_report.json")).st_mtime_ns)
     full_key = f"{node.path()}::ssm"
     c = _cache()
     entry = c.get(full_key)
-    if entry is not None and entry["path"] == bin_path and entry["mtime"] == mtime:
+    if (entry is not None and entry["path"] == bin_path and "verifiedFiles" in entry["data"]
+            and entry["mtime"] == _model_stamp(atlas_dir, entry["data"])):
         return entry["data"]
     data = load_ssm_model(atlas_dir)
-    c[full_key] = {"path": bin_path, "mtime": mtime, "data": data}
+    c[full_key] = {"path": bin_path, "mtime": _model_stamp(atlas_dir, data), "data": data}
     return data
 
 
@@ -1209,7 +1226,8 @@ def _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, entry, idx, pca_k=Non
     if deformed is None:
         raise hou.NodeError(f"Missing resampled subject mesh: {def_path}")
 
-    def_mtime = os.path.getmtime(def_path) if os.path.isfile(def_path) else 0.0
+    def_mtime = (_file_stamp(def_path), ssm["modelIdentity"]["sha256"],
+                 _file_stamp(os.path.join(atlas_dir, "atlas_manifest.json")))
     cache_key = f"{node.path()}::qa_bundle::{idx}"
     c = _cache()
     cached = c.get(cache_key)
@@ -1235,11 +1253,11 @@ def _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, entry, idx, pca_k=Non
         else:
             fwd_err = rev_err = None
 
-        disp_from_mean = (
-            np.linalg.norm(def_pts - tmpl_pts, axis=1)
-            if len(def_pts) == len(tmpl_pts)
-            else np.zeros((len(def_pts),), dtype=np.float64)
-        )
+        # A fixed registration template and the fitted PCA mean have
+        # different coordinates. Local distortion still uses the former.
+        if def_pts.shape != ssm["meanShape"].shape:
+            raise hou.NodeError("Resampling and fitted mean have incompatible dimensions.")
+        disp_from_mean = np.linalg.norm(def_pts - ssm["meanShape"], axis=1)
         dist = _compute_local_distortion(tmpl_pts, def_pts, def_faces)
 
         bundle = {
@@ -2048,6 +2066,9 @@ def _cook_atlas(node, geo):
 
     ssm = _cached_ssm(node, atlas_dir)
 
+    if ssm is None:
+        raise hou.NodeError("Missing fitted model. Choose a complete atlas run.")
+
     if view == "correspondence_qa":
         return _cook_atlas_correspondence_qa(node, geo, atlas_dir, tmpl, ssm)
 
@@ -2066,48 +2087,35 @@ def _cook_atlas(node, geo):
     joint_meta = _cached_json(node, "joint_ssm_model", os.path.join(atlas_dir, "joint_ssm_model.json"))
     parts_meta = joint_meta.get("parts") if isinstance(joint_meta, dict) else None
 
-    if view == "template" or ssm is None:
+    if view == "template":
         cb = color_mode if color_mode != "none" else None
         populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], scalars, vectors, color_by=cb)
         if parts_meta:
             stamp_multipart_prim_groups(geo, parts_meta)
         _append_atlas_landmark_overlay(geo, node, atlas_dir=atlas_dir, pts_override=tmpl["points"], view="template")
         _stamp_scalar_legend(geo, scalars, cb)
-        stamp_labels_meta(
-            geo,
-            banner="Atlas | Fréchet Mean Template",
-            anchors=[{"text": "Fréchet Mean Template", "pos": bbox_top_anchor(tmpl["points"]), "color": [0.95, 0.95, 0.95]}],
-        )
+        title = "Fixed Registration Template" if ssm["registrationReport"].get("fixedTemplate") else "Atlas Template"
+        stamp_labels_meta(geo, banner="Atlas | " + title,
+                          anchors=[{"text": title, "pos": bbox_top_anchor(tmpl["points"]), "color": [0.95, 0.95, 0.95]}])
         return True
 
     if view == "subject_morph":
-        subj_entries = _get_subject_entries(node, atlas_dir)
+        subj_entries = checked_subject_entries(atlas_dir, ssm)
         if not subj_entries:
-            populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], scalars, vectors)
-            if parts_meta:
-                stamp_multipart_prim_groups(geo, parts_meta)
-            stamp_legend_meta(geo, active=False)
-            stamp_labels_meta(geo, banner="Atlas | Fréchet Mean Template")
-            return True
+            raise hou.NodeError("No resampled atlas subjects.")
         idx = _resolve_atlas_subject_idx(node, len(subj_entries))
         subj_mesh = _cached_mesh(node, f"subj_{idx}", subj_entries[idx]["path"])
         if subj_mesh is None:
-            populate_geo_from_mesh(geo, tmpl["points"], tmpl["faces"], scalars, vectors)
-            if parts_meta:
-                stamp_multipart_prim_groups(geo, parts_meta)
-            stamp_legend_meta(geo, active=False)
-            stamp_labels_meta(geo, banner="Atlas | Fréchet Mean Template")
-            return True
+            raise hou.NodeError("Missing resampled atlas subject.")
         t = float(np.clip(node.evalParm("atlas_morph_t"), 0.0, 1.0))
-        X0 = tmpl["points"]
+        X0 = ssm["meanShape"]
         X1 = subj_mesh["points"]
-        if len(X0) == len(X1):
-            Xt = (1.0 - t) * X0 + t * X1
-            dvec = Xt - X0
-            scalars["mode_displacement_mm"] = np.linalg.norm(dvec, axis=1)
-            vectors["mode_displacement_vec"] = dvec
-        else:
-            Xt = X1
+        if X0.shape != X1.shape:
+            raise hou.NodeError("Resampling and fitted mean have incompatible dimensions.")
+        Xt = (1.0 - t) * X0 + t * X1
+        dvec = Xt - X0
+        scalars["mode_displacement_mm"] = np.linalg.norm(dvec, axis=1)
+        vectors["mode_displacement_vec"] = dvec
         cb = color_mode if color_mode != "none" else None
         populate_geo_from_mesh(geo, Xt, tmpl["faces"], scalars, vectors, color_by=cb)
         if parts_meta:
@@ -2241,6 +2249,11 @@ def cook_aux(node, geo, output_slot):
 
     if mode == "atlas":
         atlas_dir = _atlas_dir_for_node(node)
+        # A fresh node has no solver state. Verify a selected saved run
+        # before any port, including the registration template, emits geometry.
+        ssm = _cached_ssm(node, atlas_dir)
+        if ssm is None:
+            return
         tmpl = _cached_mesh(node, "atlas_template", os.path.join(atlas_dir, "atlas_template.vtk"))
         if tmpl is None:
             return
@@ -2249,10 +2262,9 @@ def cook_aux(node, geo, output_slot):
             _set_detail(geo, "aux_output_role", "atlas_template")
             return
 
-        subj_entries = _get_subject_entries(node, atlas_dir)
+        subj_entries = checked_subject_entries(atlas_dir, ssm)
         if not subj_entries:
             return
-        ssm = _cached_ssm(node, atlas_dir)
         idx = _resolve_atlas_subject_idx(node, len(subj_entries))
         bundle = _compute_subject_qa_bundle(node, atlas_dir, tmpl, ssm, subj_entries[idx], idx)
         if bundle is None:

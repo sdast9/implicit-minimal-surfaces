@@ -3,10 +3,13 @@
 import hashlib
 import importlib.util
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 
 import hou
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "houdini_hda"
@@ -16,6 +19,87 @@ FIX = ROOT / "tests/blender_validation/fixtures"
 def check(value, description):
     if not value:
         raise AssertionError(description)
+
+
+def saved_outputs(builder, accepted, diagnostic, work):
+    """Exercise actual downstream SOPs without the solving node's in-memory state."""
+    for folder, valid in ((accepted, True), (diagnostic, False)):
+        parent = hou.node("/obj").createNode("geo")
+        node = parent.createNode(builder.NODE_TYPE_NAME)
+        for name, value in dict(mode="atlas", atlas_model_dir=str(folder), atlas_view="template",
+                                show_legend=0, show_landmarks=0, show_labels=0).items():
+            node.parm(name).set(value)
+        for port in (1, 0, 2, 3):
+            sink = parent.createNode("null")
+            sink.setInput(0, node, port)
+            try:
+                sink.cook(force=True)
+                geo = sink.geometry()
+                count = len(geo.points()) if geo is not None else 0
+            except hou.OperationFailed:
+                if valid:
+                    raise
+                count = 0
+            check(count == (384 if valid else 0), f"Unexpected points at port {port} for {folder}: {count}")
+
+    # A same-size file replacement retaining mtime must invalidate a warm cache, too.
+    copied = shutil.copytree(accepted, work / "mixed")
+    api = node.hdaModule()
+    session = copied / "ssm_session.json"
+    node.parm("atlas_model_dir").set(str(session))
+    check(Path(api._atlas_dir_for_node(node)) == copied, "Copied session selected its original directory")
+    record = json.loads(session.read_bytes())
+    record["modelIdentity"]["sha256"] = "0" * 64
+    session.write_text(json.dumps(record))
+    try:
+        api.load_ssm_button({"node": node})
+    except hou.NodeError as exc:
+        check("another model" in str(exc), str(exc))
+    else:
+        raise AssertionError("Restored stale PCA settings")
+    api._cached_ssm(node, str(copied))
+    old = copied / "subjects/subject0_resampled.vtk"
+    new = copied / "subjects/subject1_resampled.vtk"
+    st = old.stat()
+    shutil.copyfile(new, old)
+    os.utime(old, ns=(st.st_atime_ns, st.st_mtime_ns))
+    try:
+        api._cached_ssm(node, str(copied))
+    except ValueError as exc:
+        check("differ" in str(exc), str(exc))
+    else:
+        raise AssertionError("HDA accepted changed resampling after cache hit")
+    print("Fresh-node saved outputs, diagnostic rejection and cache invalidation passed", flush=True)
+
+
+def fixed_template(node, api, solve, success):
+    node.parm("atlas_template").set("subject1.vtk")
+    node.parm("atlas_template_mode").set("fixed")
+    node.parm("show_landmarks").set(0)
+    node.parm("atlas_subject_idx").set(0)
+    folder = solve("atlas", success)
+    model = api.load_ssm_model(str(folder))
+    report = model["registrationReport"]
+    check(report["fixedTemplate"] and report["initialTemplateName"] == "subject1", "Wrong fixed template")
+    tmpl = api.read_surface_mesh(str(folder / "atlas_template.vtk"))
+    subj = api.read_surface_mesh(str(folder / "subjects/subject0_resampled.vtk"))
+    check(np.linalg.norm(tmpl["points"] - model["meanShape"]) > 0.01, "Trivial mean control")
+    for view, t, expected in (("template", 0, tmpl["points"]), ("subject_morph", 0, model["meanShape"]),
+                              ("subject_morph", 1, subj["points"])):
+        node.parm("atlas_view").set(view)
+        node.parm("atlas_morph_t").set(t)
+        node.cook(force=True)
+        check(not node.errors(), node.errors())
+        coords = np.array(node.geometry().pointFloatAttribValues("P")).reshape(-1, 3)
+        np.testing.assert_allclose(coords, expected, atol=5e-6, rtol=0)
+    geo = hou.Geometry()
+    api.cook_aux(node, geo, 2)
+    measured = np.array(geo.pointFloatAttribValues("displacement_mm"))
+    np.testing.assert_allclose(measured, subj["scalars"]["displacement_mm"], atol=5e-6, rtol=0)
+    print("Fixed template, fitted mean, morph endpoints and solver displacement agree", flush=True)
+    node.parm("atlas_template").set("0")
+    node.parm("atlas_template_mode").set("initial")
+    node.parm("atlas_view").set("pca")
 
 
 def exercise(binary, work):
@@ -128,6 +212,7 @@ def exercise(binary, work):
     else:
         raise AssertionError("Accepted a classifier from the wrong model")
     print("Correct classifier accepted, equal-rank mismatch rejected", flush=True)
+    fixed_template(node, api, solve, success)
     node.parm("max_iters").set(1)
     failed = solve("project", "QA FAIL")
     check(not (failed / report.name).exists(), "Rejected projection was published")
@@ -142,6 +227,7 @@ def exercise(binary, work):
         pass
     else:
         raise AssertionError("Diagnostic atlas loaded for analysis")
+    saved_outputs(builder, atlas, diagnostic, work)
     spec = importlib.util.spec_from_file_location("ims_interface", Path(__file__).with_name("interface.py"))
     interface = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(interface)

@@ -23,7 +23,7 @@ import hou
 
 import tempfile
 
-_MATCHER_PROTOCOL = {"hdaProtocol": 1, "registrationGate": 2, "modelIdentity": "ims-ssm1-sha256-v1"}
+_MATCHER_PROTOCOL = {"hdaProtocol": 2, "registrationGate": 2, "modelIdentity": "ims-ssm1-sha256-v1", "atlasManifest": 1}
 
 _PROCS = {}          # node.sessionId() -> running surface solve
 _CALLBACK_ON = [False]
@@ -33,8 +33,8 @@ _CALLBACK_ON = [False]
 # Path helpers
 # ---------------------------------------------------------------------------
 
-def _binary_path(node):
-    configured = node.evalParm("matcher_bin").strip() or os.environ.get("IMS_MATCHER_BIN", "").strip()
+def _default_binary(node):
+    configured = os.environ.get("IMS_MATCHER_BIN", "").strip()
     if configured:
         return os.path.abspath(os.path.expanduser(configured))
     folder = os.path.dirname(node.type().definition().libraryFilePath())
@@ -42,16 +42,51 @@ def _binary_path(node):
     return os.path.abspath(os.path.join(folder, "..", "build", "bin", name))
 
 
-def _check_matcher(binary):
+def _binary_path(node):
+    configured = node.evalParm("matcher_bin").strip()
+    return os.path.abspath(os.path.expanduser(configured)) if configured else _default_binary(node)
+
+
+def _check_matcher(binary, node=None):
     try:
-        result = subprocess.run([binary, "--ims-capabilities"], check=True, timeout=10,
+        result = subprocess.run([binary, "--ims-capabilities"], timeout=10,
                                 capture_output=True, text=True)
+        if result.returncode:
+            raise ValueError(f"--ims-capabilities failed (exit {result.returncode}). "
+                             "This may be an older build.")
         caps = json.loads(result.stdout)
         if not isinstance(caps, dict) or any(caps.get(k) != v for k, v in _MATCHER_PROTOCOL.items()):
-            raise ValueError("incompatible protocol")
+            version = caps.get("hdaProtocol", "unknown") if isinstance(caps, dict) else "unknown"
+            raise ValueError(f"Reported HDA protocol {version}. This asset requires protocol "
+                             f"{_MATCHER_PROTOCOL['hdaProtocol']} and atlas manifest support.")
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        raise hou.NodeError("Select a compatible Matcher Binary built from this checkout. "
-                            f"Cannot verify {binary}: {exc}") from exc
+        hint = ""
+        if node is not None:
+            if node.evalParm("matcher_bin").strip():
+                hint = "\nThis node has a saved path. Choose Use Default Matcher to check the default build."
+            elif os.environ.get("IMS_MATCHER_BIN", "").strip():
+                hint = "\nCheck the IMS_MATCHER_BIN environment variable."
+            else:
+                hint = "\nBuild implicit-minimal-matcher from the same revision as this asset."
+            hint += " You can also select a compatible Matcher Binary by absolute path."
+        raise hou.NodeError(f"Incompatible Matcher Binary. {exc}\n{binary}{hint}") from None
+
+
+def use_default_matcher_button(kwargs):
+    """Only replace a saved override at the user's request, after the default passes."""
+    node = kwargs["node"]
+    if node.sessionId() in _PROCS:
+        _msg("Wait for the running solve to finish.", hou.severityType.Warning)
+        return
+    binary = _default_binary(node)
+    try:
+        _check_matcher(binary)
+        node.parm("matcher_bin").set("", follow_parm_reference=False)
+    except hou.Error as exc:
+        _msg(f"{exc.instanceMessage()}\nThe saved path was kept. Select an executable built from this revision "
+             "or update IMS_MATCHER_BIN.", hou.severityType.Warning)
+        return
+    _set_parm_safe(node, "status", f"Verified default matcher: {binary}")
 
 
 def _work_dir(node):
@@ -745,7 +780,10 @@ def _atlas_dir_for_node(node):
         return _mode_output_dir(node, "atlas")
     p = os.path.abspath(os.path.expanduser(raw))
     if os.path.isfile(p):
-        if os.path.basename(p) == "ssm_session.json":
+        # A copied run carries its own model. Its saved absolute path may
+        # still point to a different run on the original machine.
+        if (os.path.basename(p) == "ssm_session.json"
+                and not os.path.isfile(os.path.join(os.path.dirname(p), "ssm_modes.bin"))):
             try:
                 with open(p, "r", encoding="utf-8") as f:
                     rec = json.load(f)
@@ -1065,7 +1103,8 @@ def save_ssm_session(node, atlas_dir=None, ssm=None, mc_res=None):
         ssm = load_ssm_model(atlas_dir)
 
     session = {
-        "schema": "ims-ssm-session-v1",
+        "schema": "ims-ssm-session-v2",
+        "modelIdentity": ssm["modelIdentity"],
         "atlas_dir": os.path.abspath(atlas_dir),
         "template_vtk": "atlas_template.vtk",
         "modes_bin": "ssm_modes.bin",
@@ -1124,7 +1163,7 @@ def load_ssm_button(kwargs):
     try:
         if not os.path.isfile(bin_path) or not os.path.isfile(tmpl_vtk):
             raise ValueError("Choose an atlas run containing ssm_modes.bin and atlas_template.vtk.")
-        load_ssm_model(atlas_dir)
+        selected = load_ssm_model(atlas_dir)
     except (OSError, ValueError) as exc:
         _fail_surface(node, "atlas", exc)
         raise hou.NodeError(str(exc)) from exc
@@ -1135,6 +1174,8 @@ def load_ssm_button(kwargs):
         try:
             with open(sess_path, "r", encoding="utf-8") as f:
                 sess = json.load(f)
+            if sess.get("modelIdentity") != selected["modelIdentity"]:
+                raise ValueError("Session settings belong to another model or lack model identity.")
             pa = sess.get("parallel_analysis", {})
             if "enabled" in pa:
                 _set_parm_safe(node, "mc_enable", 1 if pa["enabled"] else 0)
@@ -1151,8 +1192,9 @@ def load_ssm_button(kwargs):
             sliders = sess.get("slider_values", [])
             for k, val in enumerate(sliders[:6], start=1):
                 _set_parm_safe(node, f"pca_mode_{k}", float(val))
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            _fail_surface(node, "atlas", exc)
+            raise hou.NodeError(f"Cannot restore saved SSM settings: {exc}") from exc
 
     # Switch straight into interactive PCA Explorer (works with zero wired inputs)
     _set_parm_safe(node, "atlas_model_dir", atlas_dir)
@@ -1256,8 +1298,8 @@ def sync_atlas_ui(node, export_vtks=False, atlas_dir=None):
         sd = float(ssm["stdDevs"][m])
         if mc_res is not None and not mc_res["note"]:
             cut = float(mc_res["cutoff_pct"][m])
-            tag = "KEEP" if mc_res["keep_mask"][m] else "NOISE"
-            lines.append(f"  Mode {m + 1}: {pct:5.1f}% var (cum {cum:5.1f}%, noise<{cut:4.1f}%) [{tag}]")
+            tag = "KEEP" if mc_res["keep_mask"][m] else "FILTERED"
+            lines.append(f"  Mode {m + 1}: {pct:5.1f}% var (cum {cum:5.1f}%, cutoff {cut:4.1f}%) [{tag}]")
         else:
             lines.append(f"  Mode {m + 1}: {pct:5.1f}% var (cum {cum:5.1f}%, 1 SD = {sd:.3f})")
 
@@ -1396,7 +1438,7 @@ def _build_pairwise_command(node, binary):
             has_landmarks = True
 
     p_supp = node.parm("supplement_auto_anchors")
-    if has_landmarks and p_supp is not None and bool(p_supp.eval()):
+    if has_landmarks and p_supp is not None and p_supp.eval() and node.parm("init_mode").evalAsString() == "auto":
         cmd.append("--supplement-auto-anchors")
 
     phi_file = node.evalParm("phi_file").strip()
@@ -1591,7 +1633,9 @@ def _build_atlas_command(node, binary):
     tmpl = node.evalParm("atlas_template").strip()
     tmpl_lm = node.evalParm("atlas_template_lm_file").strip() if node.parm("atlas_template_lm_file") else ""
     if tmpl:
-        cmd += ["--template", os.path.abspath(tmpl) if os.path.isfile(tmpl) else tmpl]
+        # Bare filenames belong to the cohort, even if the host's working
+        # directory happens to contain a different mesh with the same name.
+        cmd += ["--template", os.path.abspath(os.path.expanduser(tmpl)) if os.path.dirname(tmpl) else tmpl]
         p_tmode = node.parm("atlas_template_mode")
         if p_tmode is not None and p_tmode.evalAsString() == "fixed":
             cmd.append("--fixed-template")
@@ -1605,7 +1649,7 @@ def _build_atlas_command(node, binary):
         raise hou.NodeError("Select a template for the specified template landmarks.")
 
     p_supp = node.parm("supplement_auto_anchors")
-    if has_cohort_landmarks and p_supp is not None and bool(p_supp.eval()):
+    if has_cohort_landmarks and p_supp is not None and p_supp.eval() and node.parm("init_mode").evalAsString() == "auto":
         cmd.append("--supplement-auto-anchors")
 
     cmd += _common_solver_flags(node, "atlas")
@@ -1649,10 +1693,13 @@ def _build_project_command(node, binary):
             if not os.path.isfile(path):
                 raise hou.NodeError(f"Missing projection landmark file: {path}")
             cmd += [flag, path]
+    if (node.evalParm("project_subject_lm").strip() and node.evalParm("supplement_auto_anchors")
+            and node.parm("init_mode").evalAsString() == "auto"):
+        cmd.append("--supplement-auto-anchors")
     cmd += _common_solver_flags(node, "project")
     cmd.append("--headless")
 
-    # Mirror sanitizeFilenameStem in src/atlas/cohort_atlas.cpp. The CLI uses
+    # Mirror sanitizeFilenameStem in src/atlas/atlas_report.cpp. The CLI uses
     # ASCII predicates on bytes and keeps the unsanitized name in the report.
     raw_stem = os.path.splitext(os.path.basename(subj_path))[0]
     stem = "".join(c if c.isalnum() or c in "_-." else "_" if c in " \t\n\r\v\f" else ""
@@ -2199,8 +2246,9 @@ def _show_surface_output(node, mode):
 
 def _fail_surface(node, mode, error):
     _surface_state(node, mode, "failed")
-    _set_parm_safe(node, "status", "ERROR: " + str(error).split("\n")[0])
-    _set_parm_safe(node, "qa_report", str(error))
+    detail = error.instanceMessage() if isinstance(error, hou.Error) else str(error)
+    _set_parm_safe(node, "status", "ERROR: " + detail.split("\n")[0])
+    _set_parm_safe(node, "qa_report", detail)
 
 
 def _finalize_surface(node, job, rc):
@@ -2343,6 +2391,14 @@ def _launch_background(job, cmd, options):
     _set_parm_safe(node, "status", f"Running {job['mode']} in background...")
 
 
+def run_solver_button(kwargs):
+    """Show expected setup errors in the UI without a Python callback traceback."""
+    try:
+        run_solver(kwargs)
+    except hou.NodeError as exc:
+        _msg(exc.instanceMessage(), hou.severityType.Warning)
+
+
 def run_solver(kwargs):
     node = kwargs["node"]
     if node.sessionId() in _PROCS:
@@ -2359,12 +2415,12 @@ def run_solver(kwargs):
             _set_parm_safe(node, "ssm_active_modes", 0)
             if node.evalParm("atlas_model_dir").strip():
                 raise hou.NodeError("Clear Atlas Model Dir to build a new atlas, or use Load Saved SSM.")
+        binary = _binary_path(node)
+        _check_matcher(binary, node)
         _begin_surface_run(node, mode)
         problem = _preflight_wired_inputs(node, mode)
         if problem:
             raise hou.NodeError(problem)
-        binary = _binary_path(node)
-        _check_matcher(binary)
         builder = {"pairwise": _build_pairwise_command, "atlas": _build_atlas_command,
                    "project": _build_project_command}[mode]
         cmd, out_dir, report = builder(node, binary)

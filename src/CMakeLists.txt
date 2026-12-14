@@ -91,6 +91,7 @@ target_link_libraries(implicit-minimal-matching PUBLIC geometry-central blopex::
 # Stream the fitted model digest with the system SHA-256 implementation.
 if(NOT APPLE)
     find_package(OpenSSL 1.1 REQUIRED COMPONENTS Crypto)
+    target_link_libraries(ims-atlas-report PRIVATE OpenSSL::Crypto)
     target_link_libraries(implicit-minimal-matching PRIVATE OpenSSL::Crypto)
 endif()
 

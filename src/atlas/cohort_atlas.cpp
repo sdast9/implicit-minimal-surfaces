@@ -95,20 +95,6 @@ namespace minimalmatching
             return groups;
         }
 
-        std::string sanitizeFilenameStem(const std::string& raw)
-        {
-            std::string out;
-            out.reserve(raw.size());
-            for (char c : raw)
-            {
-                if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.')
-                    out.push_back(c);
-                else if (std::isspace(static_cast<unsigned char>(c)))
-                    out.push_back('_');
-            }
-            return out.empty() ? "subject" : out;
-        }
-
         std::string jsonEscapeLocal(const std::string& s)
         {
             return landmark_detail::jsonEscape(s);
@@ -190,6 +176,8 @@ namespace minimalmatching
                 << ", \"initialization\": \"" << q.initialization
                 << "\", \"autoAnchorCount\": " << q.autoAnchorCount
                 << ", \"usedWarmStart\": " << (q.usedWarmStart ? "true" : "false")
+                << ", \"originalVerticesA\": " << q.originalVerticesA
+                << ", \"originalVerticesB\": " << q.originalVerticesB
                 << ", \"slicesUnique\": " << q.slicesUniqueA
                 << ", \"slicesTotal\": " << q.slicesTotalA
                 << ", \"missing\": " << q.missingA
@@ -212,17 +200,9 @@ namespace minimalmatching
                     << "\",\"vertexA\":" << site.vertexA << ",\"vertexB\":" << site.vertexB
                     << ",\"snapDistanceA\":" << site.snapDistanceA << ",\"snapDistanceB\":" << site.snapDistanceB << "}";
             }
-            out << "], \"optimizerStages\": [";
-            bool first = true;
-            for (const auto& stop : q.optimizerStages)
-            {
-                if (!first) out << ", ";
-                first = false;
-                out << "{\"stage\":\"" << stop.stage << "\",\"epsilon\":" << stop.epsilon
-                    << ",\"ret\":" << stop.ret << ",\"iterations\":" << stop.iterations
-                    << ",\"reason\":\"" << stop.reason() << "\"}";
-            }
-            out << "], \"qa\": " << registrationQAToJson(evaluateSubjectQA(q));
+            out << "], \"optimizerStages\": ";
+            writeOptimizerStages(out, q.optimizerStages);
+            out << ", \"qa\": " << registrationQAToJson(evaluateSubjectQA(q));
         }
 
         void writeGuideMetadata(std::ostream& out, const CohortAtlasResult& atlas)
@@ -678,6 +658,8 @@ namespace minimalmatching
             PairRegistrationOutput out;
             out.qa.name = subjectName;
             out.qa.outerIter = outerIter;
+            out.qa.originalVerticesA = meshA.nVertices();
+            out.qa.originalVerticesB = meshB.nVertices();
             out.qa.totalFacesA = meshA.nFaces();
             out.qa.slicesTotalA = meshA.nVertices();
 
@@ -1387,22 +1369,36 @@ namespace minimalmatching
             }
         }
 
-        // Handle optional explicit template path or index
+        // Only an omitted selector means "choose a medoid". A bare filename
+        // is resolved in the cohort, independent of Houdini's working directory.
         CohortAtlasOptions effOpts = opts;
         int tplIdx = opts.templateIndex;
+        if (tplIdx < -1 || (tplIdx >= 0 && static_cast<size_t>(tplIdx) >= nSub))
+            throw std::runtime_error("Template index out of range for " + std::to_string(nSub) + " subjects");
+        if (opts.fixedTemplate && tplIdx < 0 && opts.templatePath.empty())
+            throw std::runtime_error("--fixed-template requires an explicit --template");
         if (!opts.templatePath.empty())
         {
-            const std::filesystem::path tp(opts.templatePath);
-            for (size_t i = 0; i < subjects.size(); ++i)
+            if (tplIdx >= 0) throw std::runtime_error("Specify either a template index or a path");
+            namespace fs = std::filesystem;
+            const fs::path tp(opts.templatePath);
+            for (size_t i = 0; i < nSub; ++i)
             {
-                if (std::filesystem::path(subjects[i].meshPath) == tp ||
-                    subjects[i].name == opts.templatePath)
-                {
-                    tplIdx = static_cast<int>(i);
-                    break;
-                }
+                const fs::path member(subjects[i].meshPath);
+                std::error_code ec;
+                const bool matches = tp.has_parent_path()
+                    ? fs::equivalent(member, tp, ec)
+                    : (names[i] == opts.templatePath || member.filename() == tp);
+                if (!matches) continue;
+                if (tplIdx >= 0)
+                    throw std::runtime_error("Ambiguous template '" + opts.templatePath + "'. Use a cohort index.");
+                tplIdx = static_cast<int>(i);
             }
+            if (tplIdx < 0 && !fs::is_regular_file(tp))
+                throw std::runtime_error("Unknown template '" + opts.templatePath +
+                                         "'. Supply a cohort index, unique name or existing mesh.");
             effOpts.templateIndex = tplIdx;
+            if (tplIdx >= 0) effOpts.templatePath.clear();
         }
 
         // Load optional paired landmarks between selected template (once known) and subjects.
@@ -1418,8 +1414,17 @@ namespace minimalmatching
         {
             if (!subjects[i].landmarkPath.empty()) landmarkedIndices.push_back(i);
         }
-        const bool useExternalTemplate =
-            (tplIdx < 0 && !opts.templatePath.empty() && std::filesystem::is_regular_file(opts.templatePath));
+        const bool useExternalTemplate = !effOpts.templatePath.empty();
+        if (!opts.templateLandmarkPath.empty())
+        {
+            if (!useExternalTemplate)
+                throw std::runtime_error("--template-landmarks is only for an external template. "
+                                         "Use the cohort member's landmark sidecar or manifest entry.");
+            if (landmarkedIndices.empty())
+                throw std::runtime_error("Template landmarks require at least one subject landmark file");
+            if (!std::filesystem::is_regular_file(opts.templateLandmarkPath))
+                throw std::runtime_error("Missing template landmarks: " + opts.templateLandmarkPath);
+        }
 
         if (!landmarkedIndices.empty() && !useExternalTemplate)
         {
@@ -1427,7 +1432,7 @@ namespace minimalmatching
             preReps.reserve(meshes.size());
             for (size_t i = 0; i < meshes.size(); ++i)
                 preReps.push_back(inspectMeshTopology(*meshes[i], *geoms[i], names[i], false));
-            const int chosenTpl = (tplIdx >= 0 && static_cast<size_t>(tplIdx) < meshes.size())
+            const int chosenTpl = tplIdx >= 0
                                       ? tplIdx
                                       : selectMedoidTemplateIndex(meshes, geoms, preReps, &landmarkedIndices);
             effOpts.templateIndex = chosenTpl;
@@ -1477,9 +1482,8 @@ namespace minimalmatching
             }
             else
             {
-                std::cerr << "[CohortAtlas] Warning: the template '" << names[tpl] << "' has no landmark file, so the "
-                          << "landmark files of " << landmarkedIndices.size() << " other subject(s) are NOT used. Give the template a "
-                          << "landmark file, or choose a template that has one with --template." << std::endl;
+                throw std::runtime_error("Template '" + names[tpl] + "' has no landmark file for the guided cohort. "
+                                         "Supply its sidecar or choose a guided template.");
             }
         }
         else if (!landmarkedIndices.empty() && useExternalTemplate)
@@ -1666,7 +1670,14 @@ namespace minimalmatching
         std::string templateLabel;
         std::vector<std::vector<size_t>> templateFaces;
 
-        if (tplIdx < 0 && !opts.templatePath.empty() && std::filesystem::is_regular_file(opts.templatePath))
+        if (tplIdx < -1 || (tplIdx >= 0 && static_cast<size_t>(tplIdx) >= N) ||
+            (tplIdx < 0 && !opts.templatePath.empty() && !std::filesystem::is_regular_file(opts.templatePath)) ||
+            (tplIdx < 0 && opts.templatePath.empty() && opts.fixedTemplate))
+        {
+            res.errorMessage = "Invalid explicit atlas template";
+            return res;
+        }
+        if (tplIdx < 0 && !opts.templatePath.empty())
         {
             useExternalTemplate = true;
             templateLabel = std::filesystem::path(opts.templatePath).stem().string();
@@ -1696,7 +1707,7 @@ namespace minimalmatching
         }
         else
         {
-            if (tplIdx < 0 || static_cast<size_t>(tplIdx) >= N)
+            if (tplIdx < 0)
             {
                 tplIdx = selectMedoidTemplateIndex(meshes, geoms, reports);
             }
@@ -1849,6 +1860,8 @@ namespace minimalmatching
                     qa.succeeded = true;
                     qa.phiExact = true;
                     qa.phiSymplectic = true;
+                    qa.originalVerticesA = nVT;
+                    qa.originalVerticesB = meshes[i]->nVertices();
                     qa.slicesUniqueA = nVT;
                     qa.slicesTotalA = nVT;
                     qa.slicesTotalB = qa.slicesUniqueB = nVT;
@@ -2407,7 +2420,7 @@ namespace minimalmatching
         namespace fs = std::filesystem;
         PendingExport bundle(outputDir, "atlas_report.json", {
             "atlas_template.vtk", "atlas_template.mrk.json", "atlas_template.fcsv", "atlas_template.pinned",
-            "ssm_model.json", "ssm_modes.bin", "pc_scores.csv", "subjects", "pca_modes"});
+            "ssm_model.json", "ssm_modes.bin", "atlas_manifest.json", "pc_scores.csv", "subjects", "pca_modes"});
         const auto& outRoot = bundle.directory();
         const fs::path subjDir = outRoot / "subjects";
         const fs::path modesDir = outRoot / "pca_modes";
@@ -2426,7 +2439,7 @@ namespace minimalmatching
             pd.scalars.push_back(VTKScalarField{"pointwise_variance", atlas.shapeModel.pointwiseVariance});
             pd.scalars.push_back(VTKScalarField{"rms_displacement_mm", atlas.shapeModel.pointwiseRmsDisp});
             writeVTKSurfaceMesh(tMesh, *atlas.templateGeom, (outRoot / "atlas_template.vtk").string(),
-                                true, false, "implicit-minimal-surfaces Fréchet mean atlas template", &pd);
+                                true, false, "implicit-minimal-surfaces registration template", &pd);
         }
 
         writeTemplateGuides(outRoot, atlas);
@@ -2581,6 +2594,7 @@ namespace minimalmatching
                            ? std::filesystem::path(opts.templatePath).stem().string()
                            : std::string("external_template"));
             out << "  \"initialTemplateIndex\": " << atlas.initialTemplateIndex << ",\n";
+            out << "  \"fixedTemplate\": " << (opts.fixedTemplate ? "true" : "false") << ",\n";
             out << "  \"initialTemplateName\": \"" << jsonEscapeLocal(initTplName) << "\",\n";
             out << "  \"nTemplateLandmarks\": " << atlas.templateLandmarkVertices.size() << ",\n";
             out << "  \"shapeSpace\": " << (atlas.shapeModel.shapeSpace ? "true" : "false") << ",\n";
@@ -2641,7 +2655,8 @@ namespace minimalmatching
         report.close();
         if (!report) return false;
 
-        if (diagnosticAtlas(outRoot.string(), atlas.subjectNames, nVT) != diagnostic)
+        writeAtlasManifest(outRoot.string(), atlas.subjectNames);
+        if (loadShapeModel(outRoot.string(), true).diagnosticOnly != diagnostic)
             throw std::runtime_error("Exported registration evidence disagrees with atlas eligibility");
         readAtlasGuides(outRoot.string());
         bundle.publish();
@@ -2730,8 +2745,8 @@ namespace minimalmatching
         {
             const std::string tplPath = (fs::path(atlasDir) / "atlas_template.vtk").string();
             MeshFileInfo tplInfo, subjInfo;
-            auto [tplMesh, tplGeom] = readManifoldSurfaceMeshAuto(tplPath, &tplInfo);
             ShapeModel model = loadShapeModel(atlasDir, opts.allowIncomplete);
+            auto [tplMesh, tplGeom] = readManifoldSurfaceMeshAuto(tplPath, &tplInfo);
             auto [subjMesh, subjGeom] = readManifoldSurfaceMeshAuto(subjectMeshPath, &subjInfo);
 
             std::vector<size_t> subjOldToNew;

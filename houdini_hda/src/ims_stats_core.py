@@ -26,6 +26,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import numpy as np
 
 
@@ -447,7 +448,10 @@ def _checked_sites(row, context, *, required=False):
     if not sites:
         return sites
     _fiducial_keys([s.get("label") for s in sites], context)
-    for side, total in (("A", row["slicesTotal"]), ("B", row["reverseSlices"])):
+    for side, slices in (("A", row["slicesTotal"]), ("B", row["reverseSlices"])):
+        total = row.get("originalVertices" + side)
+        if type(total) is not int or not 0 < total <= slices:
+            raise ValueError(f"{context}: invalid original vertex count on side {side}. Rebuild the named atlas.")
         seen = {}
         for s in sites:
             v = s.get("vertex" + side)
@@ -492,7 +496,7 @@ def _check_atlas_fiducials(report):
             if sites:
                 raise ValueError("Unexpected named fiducials on identity")
             continue
-        if sites and (row["slicesTotal"] != report["templateVertices"]
+        if sites and (row["originalVerticesA"] != report["templateVertices"]
                       or [s["label"] for s in sites] != labels
                       or [[s["vertexA"]] for s in sites] != groups):
             raise ValueError(f"{name}: named fiducials disagree with template sites")
@@ -530,6 +534,9 @@ def checked_atlas_report(atlas_dir, names, n_vertices):
     # Never downgrade a surface report to a different workflow.
     if "registrationGate" not in report and "initializationHistory" not in report:
         if report.get("geomType") == "curve":
+            if (os.path.isfile(os.path.join(atlas_dir, "atlas_template.vtk"))
+                    or not os.path.isfile(os.path.join(atlas_dir, "atlas_template.json"))):
+                raise ValueError("Expected a curve template. Surface models require registration QA.")
             return report
         if (report.get("multiPart") is True and report.get("partsChecked") is True
                 and report.get("jointGate") == 2):
@@ -572,17 +579,55 @@ def checked_subject_entries(atlas_dir, ssm):
     report = ssm["registrationReport"]
     for row in report["subjects"]:
         name = row["name"]
-        # Match cohort_atlas.cpp::sanitizeFilenameStem in the C locale.
+        # Match atlas_report.cpp::sanitizeFilenameStem.
         # Python str.isalnum()/isspace() would also accept Unicode characters.
         stem = re.sub(rb"\s", b"_", name.encode("utf-8"))
         safe = re.sub(rb"[^A-Za-z0-9_.-]", b"", stem).decode("ascii") or "subject"
         if report.get("multiPart") or report.get("geomType") == "curve":
             safe = name
+            if "/" in safe or "\\" in safe or os.path.splitdrive(safe)[0]:
+                raise ValueError("Expected a subject name without a directory")
         path = os.path.join(atlas_dir, "subjects", safe + "_resampled.vtk")
         entries.append({"name": name, "path": path, "report": row})
     if len({os.path.realpath(e["path"]) for e in entries}) != len(entries):
         raise ValueError("Atlas subject filenames collide")
     return entries
+
+
+_ATLAS_SIDECARS = ("ssm_model.json", "atlas_template.pinned", "atlas_template.mrk.json", "atlas_template.fcsv")
+
+
+def _atlas_file_digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def atlas_manifest(atlas_dir, report, model_digest=None):
+    """Compute the same relative file set as the solver. Never follow paths from the manifest."""
+    files = ["atlas_report.json", "atlas_template.vtk"]
+    files.extend(f for f in _ATLAS_SIDECARS if os.path.exists(os.path.join(atlas_dir, f)))
+    entries = checked_subject_entries(atlas_dir, {"registrationReport": report})
+    files.extend("subjects/" + os.path.basename(e["path"]) for e in entries)
+    digests = {f: _atlas_file_digest(os.path.join(atlas_dir, f)) for f in files}
+    digests["ssm_modes.bin"] = model_digest or _atlas_file_digest(os.path.join(atlas_dir, "ssm_modes.bin"))
+    return {"schema": "ims-atlas-manifest-v1", "sha256": digests}
+
+
+def _verify_atlas_manifest(atlas_dir, report, identity, shape_space):
+    if report.get("shapeSpace") is not shape_space:
+        raise ValueError("Atlas report and fitted model coordinate spaces disagree")
+    filename = os.path.join(atlas_dir, "atlas_manifest.json")
+    if not os.path.isfile(filename):
+        raise ValueError("Missing atlas_manifest.json. Rebuild the atlas before analysis.")
+    with open(filename, encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    expected = atlas_manifest(atlas_dir, report, identity["sha256"])
+    if manifest != expected:
+        raise ValueError("Atlas files differ from the fitted run. Restore the complete run or rebuild the atlas.")
+    return tuple(expected["sha256"])
 
 
 def load_ssm_model_standalone(atlas_dir):
@@ -600,10 +645,20 @@ def load_ssm_model_standalone(atlas_dir):
         ss_flag = struct.unpack("<B", f.read(1))[0]
         ref_scale = struct.unpack("<d", f.read(8))[0]
 
+        payload = 8 * (5 * nV + (3 * nV + nSub + 3) * nM)
+        name_bytes = os.fstat(stream.fileno()).st_size - 25 - 4 * nSub - payload
+        if (not nV or not nSub or nM >= nSub or nM > 3 * nV or name_bytes < nSub
+                or not math.isfinite(ref_scale) or ref_scale <= 0):
+            raise ValueError("Invalid SSM dimensions or reference scale")
         subject_names = []
         for _ in range(nSub):
             slen = struct.unpack("<I", f.read(4))[0]
-            subject_names.append(f.read(slen).decode("utf-8", errors="replace") if slen else "")
+            if not 0 < slen <= name_bytes:
+                raise ValueError("Invalid SSM subject name length")
+            name_bytes -= slen
+            subject_names.append(f.read(slen).decode("utf-8"))
+        if name_bytes:
+            raise ValueError("Inconsistent SSM payload size")
 
         mean_shape = np.frombuffer(f.read(3 * nV * 8), dtype="<f8").reshape(nV, 3).copy()
         pw_var = np.frombuffer(f.read(nV * 8), dtype="<f8").copy()
@@ -615,15 +670,24 @@ def load_ssm_model_standalone(atlas_dir):
             explained = np.frombuffer(f.read(nM * 8), dtype="<f8").copy()
             cumulative = np.frombuffer(f.read(nM * 8), dtype="<f8").copy()
             pc_scores = np.frombuffer(f.read(nSub * nM * 8), dtype="<f8").reshape(nM, nSub).T.copy()
-            std_devs = np.sqrt(np.maximum(0.0, eigenvalues))
         else:
             modes = np.zeros((0, nV, 3), dtype=np.float64)
             eigenvalues = np.zeros((0,), dtype=np.float64)
             explained = np.zeros((0,), dtype=np.float64)
             cumulative = np.zeros((0,), dtype=np.float64)
             pc_scores = np.zeros((nSub, 0), dtype=np.float64)
-            std_devs = np.zeros((0,), dtype=np.float64)
         identity = f.finish(ss_flag, nM)
+
+    if (not all(np.isfinite(arr).all() for arr in (mean_shape, pw_var, pw_rms, modes, eigenvalues,
+                                                   explained, cumulative, pc_scores))
+            or np.any(pw_var < 0) or np.any(pw_rms < 0) or np.any(eigenvalues <= 0)
+            or any(np.any((arr < 0) | (arr > 1 + 1e-10)) for arr in (explained, cumulative))):
+        raise ValueError("Invalid SSM coordinates, dispersion, eigenvalues, ratios or scores")
+    std_devs = np.sqrt(eigenvalues)
+    report = checked_atlas_report(atlas_dir, subject_names, nV)
+    verified = ()
+    if "registrationGate" in report or report.get("multiPart"):
+        verified = _verify_atlas_manifest(atlas_dir, report, identity, bool(ss_flag))
 
     json_meta = {}
     json_path = os.path.join(atlas_dir, "ssm_model.json")
@@ -636,7 +700,8 @@ def load_ssm_model_standalone(atlas_dir):
 
     return {
         "modelIdentity": identity,
-        "registrationReport": checked_atlas_report(atlas_dir, subject_names, nV),
+        "registrationReport": report,
+        "verifiedFiles": verified,
         "nVertices": int(nV),
         "nSubjects": int(nSub),
         "nModes": int(nM),
@@ -662,8 +727,8 @@ def load_atlas_bundle_from_disk(atlas_dir):
     tmpl_path = os.path.join(atlas_dir, "atlas_template.vtk")
     if not os.path.isfile(tmpl_path):
         raise FileNotFoundError(f"atlas_template.vtk not found in {atlas_dir}")
-    tmpl = read_vtk_polydata_standalone(tmpl_path)
     ssm = load_ssm_model_standalone(atlas_dir)
+    tmpl = read_vtk_polydata_standalone(tmpl_path)
 
     entries = checked_subject_entries(atlas_dir, ssm)
     if len(tmpl["points"]) != ssm["nVertices"]:
@@ -700,6 +765,18 @@ def _try_parse_float(val):
         return None
 
 
+def _include_flag(value, subject):
+    flag = (value or "").strip().lower()
+    if flag in ("yes", "true", "y", "t"):
+        return True
+    if flag in ("no", "false", "n", "f"):
+        return False
+    numeric = _try_parse_float(flag)
+    if numeric in (0.0, 1.0):
+        return bool(numeric)
+    raise ValueError(f"{subject}: invalid include value {value!r}. Enter 1 or 0.")
+
+
 def load_design_rows_from_csv_core(
     csv_path, factor_a_name="Factor A", factor_b_name="Factor B", covariate_names=None
 ):
@@ -714,6 +791,8 @@ def load_design_rows_from_csv_core(
         if not reader.fieldnames:
             return rows
         fmap = {c.strip().lower(): c for c in reader.fieldnames if c}
+        if len(fmap) != len(reader.fieldnames):
+            raise ValueError("Empty or duplicate column name in design CSV")
 
         def _pick(cands):
             for c in cands:
@@ -722,6 +801,8 @@ def load_design_rows_from_csv_core(
             return None
 
         col_subj = _pick(["subject", "subject_name", "name", "file", "mesh"])
+        if col_subj is None:
+            raise ValueError("Missing subject column in design CSV")
         col_a = _pick([fa_l, "factor_a", "factora", "group", "group_a", "class", "condition"])
         col_b = _pick([fb_l, "factor_b", "factorb", "maneuver", "timepoint", "state", "factor2"])
         col_id = _pick(["subject_id", "subjectid", "patient_id", "id", "block"])
@@ -729,6 +810,8 @@ def load_design_rows_from_csv_core(
 
         reserved = {c for c in (col_subj, col_a, col_b, col_id, col_inc) if c}
         raw_recs = list(reader)
+        if any(None in rec for rec in raw_recs):
+            raise ValueError("Extra fields in design CSV. Check the header and quoted values.")
 
         # Determine covariate columns: either explicitly requested or auto-detected numeric columns
         cov_cols = []
@@ -746,14 +829,13 @@ def load_design_rows_from_csv_core(
                     cov_cols.append((orig_col.strip(), orig_col))
 
         for rec in raw_recs:
-            sname = (rec.get(col_subj, "") if col_subj else "").strip()
+            sname = (rec.get(col_subj) or "").strip()
             if not sname:
-                continue
-            val_a = (rec.get(col_a, "") if col_a else "").strip()
-            val_b = (rec.get(col_b, "") if col_b else "").strip()
-            sid = (rec.get(col_id, "") if col_id else "").strip()
-            inc_raw = (rec.get(col_inc, "1") if col_inc else "1").strip().lower()
-            inc = inc_raw not in ("0", "false", "no", "n", "f")
+                raise ValueError("Missing subject name in design CSV")
+            val_a = (rec.get(col_a) or "").strip() if col_a else ""
+            val_b = (rec.get(col_b) or "").strip() if col_b else ""
+            sid = (rec.get(col_id) or "").strip() if col_id else ""
+            inc = _include_flag(rec.get(col_inc), sname) if col_inc else True
             covs = {}
             for cname, orig_col in cov_cols:
                 fv = _try_parse_float(rec.get(orig_col))
@@ -768,6 +850,33 @@ def load_design_rows_from_csv_core(
                 "covariates": covs,
             })
     return rows
+
+
+def select_group_scans(bundle, raw_rows, covariate_names=None):
+    """Use one inclusion rule for group statistics in the CLI and Houdini."""
+    by_name = {row["name"]: row for row in raw_rows}
+    if len(by_name) != len(raw_rows):
+        raise ValueError("Duplicate scan name in group design")
+    rows = []
+    for idx, entry in enumerate(bundle["entries"]):
+        name = entry["name"]
+        if name not in by_name:
+            raise ValueError(f"Missing design row for {name}. Mark exclusions explicitly.")
+        if by_name[name]["include"]:
+            rows.append(dict(by_name[name], idx=idx))
+    indices = [row["idx"] for row in rows]
+    names = covariate_names or sorted({k for r in rows for k in r.get("covariates", {})})
+    covariates = {}
+    for name in names:
+        if not name or name in covariates:
+            raise ValueError(f"Empty or duplicate covariate name {name!r}")
+        values = [r.get("covariates", {}).get(name) for r in rows]
+        if any(x is None or not math.isfinite(x) for x in values):
+            raise ValueError(f"Covariate {name!r} requires a finite value for each included scan.")
+        covariates[name] = np.asarray(values, dtype=np.float64)
+    if len(indices) < 4:
+        raise ValueError("Group comparison requires at least four included scans.")
+    return rows, bundle["X_all"][indices], indices, covariates
 
 
 # ---------------------------------------------------------------------------
@@ -886,11 +995,9 @@ def _rrpp_term_test(Y, X_red, X_full, n_perms, rng, perm_mode="free", subject_id
     Q_red = _orthonormal_basis(X_red)
     Q_full = _orthonormal_basis(X_full)
     obs = _ss_and_f(Y2, Q_red, Q_full)
-    if obs["df_eff"] <= 0 or obs["df_err"] <= 0:
-        return {
-            "ss": obs["ss"], "r2": obs["r2"], "F": 0.0,
-            "df_eff": obs["df_eff"], "df_err": obs["df_err"], "p_perm": 1.0,
-        }
+    if (obs["df_eff"] <= 0 or obs["df_err"] <= 0 or Q_full.shape[1] < X_full.shape[1]):
+        raise ValueError("Non-estimable test. Check for redundant predictors, empty cells or "
+                         "insufficient residual degrees of freedom.")
 
     fit_red = obs["fit_red"]
     resid_red = obs["resid_red"]
@@ -986,11 +1093,11 @@ def _standardize_covariates(covariates, n):
     for cname, arr in covariates.items():
         v = np.asarray(arr, dtype=np.float64)
         if v.ndim != 1 or len(v) != n or not np.all(np.isfinite(v)):
-            continue
+            raise ValueError(f"Covariate {cname!r} requires a finite value for each included scan.")
         mu = float(np.mean(v))
         sd = float(np.std(v, ddof=1)) if n > 1 else 0.0
         if sd <= 1e-12:
-            continue
+            raise ValueError(f"Covariate {cname!r} is constant among the included scans.")
         z = (v - mu) / sd
         out[cname] = {"raw": v, "z": z[:, None], "mean": mu, "sd": sd}
     return out
@@ -1024,7 +1131,9 @@ def _run_procrustes_anova(
     X_cov_all = _hstack_nonempty(cov_cols, n)
 
     # Longitudinal interaction: Factor A x longitudinal_cov
-    has_long = bool(longitudinal_cov and longitudinal_cov in cov_std and Xa.shape[1] > 0)
+    if longitudinal_cov and longitudinal_cov not in cov_std:
+        raise ValueError(f"Missing longitudinal covariate {longitudinal_cov!r}.")
+    has_long = bool(longitudinal_cov and Xa.shape[1] > 0)
     if has_long:
         z_t = cov_std[longitudinal_cov]["z"][:, 0]
         X_at = np.column_stack([Xa[:, j] * z_t for j in range(Xa.shape[1])])
@@ -1542,10 +1651,26 @@ def build_classifier_artifact(res, Z_k, mask_a, mask_b, shrink=0.10, *, model_id
 def save_group_classifier(artifact, path):
     if artifact is None:
         return None
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(artifact, f, indent=2)
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as staging:
+        pending = os.path.join(staging, "classifier.json")
+        with open(pending, "w", encoding="utf-8") as f:
+            json.dump(artifact, f, indent=2, allow_nan=False)
+        os.replace(pending, path)
     return path
+
+
+def publish_group_classifier(artifact, path):
+    """Projection must never pick up a previous contrast after a classifier-free comparison."""
+    if artifact is not None:
+        return save_group_classifier(artifact, path), None
+    if not os.path.isfile(path):
+        return None, None
+    folder = tempfile.mkdtemp(prefix="previous-classifier-", dir=os.path.dirname(os.path.abspath(path)))
+    previous = os.path.join(folder, os.path.basename(path))
+    os.replace(path, previous)
+    return None, previous
 
 
 def load_group_classifier(path):
@@ -2175,10 +2300,11 @@ def _resolve_contrast_labels(rows_inc, contrast_factor, level_a_req, level_b_req
         c_labels = [r["factor_a"] for r in rows_inc]
 
     levels = sorted(set(c_labels))
-    la = level_a_req if (level_a_req and level_a_req in levels) else (levels[0] if len(levels) >= 1 else "")
-    lb = level_b_req if (level_b_req and level_b_req in levels and level_b_req != la) else (
-        next((lv for lv in levels if lv != la), "")
-    )
+    if (len(levels) < 2 or any(v and v not in levels for v in (level_a_req, level_b_req))
+            or (level_a_req and level_a_req == level_b_req)):
+        raise ValueError(f"Select two distinct, included contrast levels from {levels}.")
+    la = level_a_req or next(lv for lv in levels if lv != level_b_req)
+    lb = level_b_req or next(lv for lv in levels if lv != la)
     return c_labels, levels, la, lb
 
 
@@ -2233,13 +2359,24 @@ def run_group_stats_core(
 
     labels_a = [r["factor_a"] for r in rows_inc]
     labels_b = [r["factor_b"] for r in rows_inc] if is_two_way else None
+    if not all(labels_a) or (is_two_way and not all(labels_b)):
+        raise ValueError("Supply the selected factor labels for every included scan.")
     if len(set(labels_a)) < 2:
         raise RuntimeError(f"'{factor_a_name}' needs at least 2 distinct levels (found {sorted(set(labels_a))}).")
     if is_two_way and len(set(labels_b)) < 2:
         raise RuntimeError(f"'{factor_b_name}' needs at least 2 distinct levels in 2-Way mode.")
 
     sids_raw = [r.get("subject_id", "") for r in rows_inc]
+    if (longitudinal_cov or any(sids_raw)) and not all(sids_raw):
+        raise ValueError("Provide subject_id for every included scan, repeating it across visits.")
     sids, has_repeated = _normalize_subject_ids(sids_raw, n_inc)
+    cf = contrast_factor if is_two_way else "factor_a"
+    c_labels, c_levels, level_a, level_b = _resolve_contrast_labels(rows_inc, cf, level_a_req, level_b_req)
+    for level in (level_a, level_b):
+        if len({sid for sid, label in zip(sids, c_labels) if label == level}) < 2:
+            raise ValueError(f"Contrast level {level!r} needs at least two participants.")
+    mask_a = np.array([x == level_a for x in c_labels], dtype=bool)
+    mask_b = np.array([x == level_b for x in c_labels], dtype=bool)
 
     # Exact full-rank orthonormal projection of centered 3V coordinates -> (N_inc, r)
     Y_flat = (X_all - X_all.mean(axis=0, keepdims=True)).reshape(n_inc, 3 * n_v)
@@ -2249,6 +2386,8 @@ def run_group_stats_core(
 
     inc_indices = [r["idx"] for r in rows_inc]
     n_avail_modes = int(ssm["nModes"])
+    if n_avail_modes <= 0:
+        raise ValueError("Group analysis requires at least one fitted PCA mode.")
     k_use = int(np.clip(k_modes if k_modes > 0 else n_avail_modes, 1, max(1, n_avail_modes)))
     Z_k = ssm["pcScores"][inc_indices, :k_use].astype(np.float64) if n_avail_modes > 0 else np.zeros((n_inc, 0), dtype=np.float64)
 
@@ -2262,11 +2401,7 @@ def run_group_stats_core(
         log_cs = np.log(raw_cs)
 
     # Assemble covariates dict (user covariates + optional log(CentroidSize) allometry control)
-    cov_dict = {}
-    if covariates:
-        for cn, vals in covariates.items():
-            if len(vals) == n_inc:
-                cov_dict[cn] = np.asarray(vals, dtype=np.float64)
+    cov_dict = dict(covariates or {})
     if include_allometry:
         cov_dict["log(CentroidSize)"] = np.asarray(log_cs, dtype=np.float64)
 
@@ -2278,11 +2413,6 @@ def run_group_stats_core(
         Y_exact, labels_a, labels_b, is_two_way, has_repeated, sids, n_perms, rng,
         covariates=cov_dict, longitudinal_cov=longitudinal_cov,
     )
-
-    cf = contrast_factor if is_two_way else "factor_a"
-    c_labels, c_levels, level_a, level_b = _resolve_contrast_labels(rows_inc, cf, level_a_req, level_b_req)
-    mask_a = np.array([x == level_a for x in c_labels], dtype=bool)
-    mask_b = np.array([x == level_b for x in c_labels], dtype=bool)
 
     # Gate 1b: Multivariate PC test
     mv_test = _multivariate_pc_test(Z_k, c_labels, n_perms, rng, subject_ids=sids)
@@ -2574,11 +2704,9 @@ def export_group_stats_bundle(res, out_dir):
         write_vtk_polydata_standalone(os.path.join(out_dir, f"mean_{safe}.vtk"), mpts, res["tmpl_faces"])
 
     # 5. Out-of-Sample Group Classifier JSON
-    cls_path = None
-    if res.get("classifier_artifact") is not None:
-        cls_path = save_group_classifier(
-            res["classifier_artifact"], os.path.join(out_dir, "group_classifier.json")
-        )
+    cls_path, previous = publish_group_classifier(
+        res.get("classifier_artifact"), os.path.join(out_dir, "group_classifier.json")
+    )
 
     return {
         "out_dir": out_dir,
@@ -2586,4 +2714,5 @@ def export_group_stats_bundle(res, out_dir):
         "modes_csv": modes_path,
         "vertex_vtk": vtk_path,
         "classifier_json": cls_path,
+        "previous_classifier": previous,
     }

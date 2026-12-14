@@ -70,6 +70,7 @@ namespace minimalmatching
         bool succeeded = false;
         bool phiExact = false;
         bool phiSymplectic = false;
+        size_t originalVerticesA = 0, originalVerticesB = 0; // Before temporary caps for open surfaces
         size_t slicesUniqueA = 0;
         size_t slicesTotalA = 0;
         size_t missingA = 0;
@@ -162,12 +163,7 @@ namespace minimalmatching
         if (q.cappedMissingA || q.cappedMissingB)
             v.failures.push_back("missing capped correspondences (A=" + std::to_string(q.cappedMissingA) +
                                  ", B=" + std::to_string(q.cappedMissingB) + ")");
-        if (q.succeeded && q.initialization != "identity" && q.optimizerStages.empty())
-            v.failures.push_back("no optimizer completion record");
-        for (const auto& step : q.optimizerStages)
-            if (!step.completed())
-                v.failures.push_back(step.stage + " optimizer " + step.reason() + " (ret=" +
-                                     std::to_string(step.ret) + ", epsilon=" + std::to_string(step.epsilon) + ")");
+        checkOptimizerStages(v, q.optimizerStages, q.succeeded && q.initialization != "identity");
         if (!q.succeeded && v.failures.empty())
         {
             v.failures.push_back(q.errorMessage.empty() ? std::string("registration did not complete") : q.errorMessage);

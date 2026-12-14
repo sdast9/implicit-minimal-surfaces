@@ -3,6 +3,7 @@
 import csv
 import hashlib
 import json
+import os
 import re
 import shutil
 import time
@@ -38,8 +39,10 @@ def check_interface(node, builder):
         loaded = actual.find(key)
         require(loaded is not None and loaded.type() == parm.type(), key)
         require(loaded.isHidden() == parm.isHidden(), "Visibility mismatch " + key)
+        require(loaded.help() == parm.help(), "Tooltip mismatch " + key)
         if parm.type() == hou.parmTemplateType.Menu:
             require(loaded.menuItems() == parm.menuItems(), key + " menu")
+            require(loaded.menuLabels() == parm.menuLabels(), key + " labels")
         if parm.scriptCallback():
             require(loaded.scriptCallback() == parm.scriptCallback(), key + " callback")
         for code in (loaded.scriptCallback(), loaded.tags().get("script_action", "")):
@@ -62,6 +65,11 @@ def check_interface(node, builder):
         require(not api._legacy_surface_options(node), "Legacy options were not reset")
     for mode in ("pairwise", "atlas", "project"):
         node.parm("mode").set(mode)
+        for init in ("closest", "auto"):
+            node.parm("init_mode").set(init)
+            node.updateParmStates()
+            require(node.parm("supplement_auto_anchors").isHidden() == (init != "auto"),
+                    "Supplementary anchor visibility in " + mode)
         for res in ("dense", "auto", "coarse_to_fine"):
             node.parm("solver_res_mode").set(res)
             node.parm("band_rings").set(3)
@@ -169,7 +177,26 @@ def exercise(builder, binary, work, fix):
     node.parm("matcher_bin").set("/usr/bin/true")
     rejects(lambda: api.run_solver(args), "compatible")
     verify_cook(0)
-    node.parm("matcher_bin").set(str(binary))
+    old = os.environ.get("IMS_MATCHER_BIN")
+    try:
+        os.environ["IMS_MATCHER_BIN"] = "/usr/bin/false"
+        node.parm("default_matcher_btn").pressButton()
+        require(node.evalParm("matcher_bin") == "/usr/bin/true", "Failed probe cleared saved path")
+        os.environ["IMS_MATCHER_BIN"] = str(binary)
+        node.parm("run_btn").pressButton()
+        require("Use Default Matcher" in node.evalParm("qa_report"), "Missing stale path guidance")
+        require("Incompatible Matcher Binary" in node.evalParm("status"), "Missing preflight status")
+        require(node.evalParm("matcher_bin") == "/usr/bin/true", "Silently switched solvers")
+        node.parm("default_matcher_btn").pressButton()
+        require(not node.evalParm("matcher_bin") and api._binary_path(node) == str(binary),
+                "Compatible default did not clear stale path")
+    finally:
+        if old is None:
+            os.environ.pop("IMS_MATCHER_BIN", None)
+        else:
+            os.environ["IMS_MATCHER_BIN"] = old
+        node.parm("matcher_bin").set(str(binary))
+    print("Saved matcher path and explicit recovery to a verified default passed", flush=True)
     print("Wired pair, both mapped views, QA, invalid picks and stale display checked", flush=True)
 
     node.parm("mode").set("atlas")
@@ -187,8 +214,7 @@ def exercise(builder, binary, work, fix):
     node.parm("atlas_lm_pt_1_2").set(pins[1][0])
     atlas = solve("atlas")
     node.parm("show_landmarks").set(1)
-    verify_cook()
-    require(len(node.geometry().points()) > 384, "Expected additional guide geometry")
+    verify_cook(420)
     node.parm("show_landmarks").set(0)
     verify_cook(384)
     for suffix in ("template", "deformed", "subject"):
@@ -242,7 +268,15 @@ def exercise(builder, binary, work, fix):
     def start_job(cancel=False):
         api._surface_state(node, "project", "pending")
         dest = api._begin_surface_run(node, "project")
+        node.parm("supplement_auto_anchors").set(1)
+        for init in ("closest", "auto"):
+            node.parm("init_mode").set(init)
+            flags, _, _ = api._build_project_command(node, str(binary))
+            require(("--supplement-auto-anchors" in flags) == (init == "auto"),
+                    "Projection anchor option ignored or applied to a non-auto initialization")
+        node.parm("supplement_auto_anchors").set(0)
         cmd, _, report = api._build_project_command(node, str(binary))
+        require("--supplement-auto-anchors" not in cmd, "Unexpected auto-anchors")
         log = api._log_path(node, "project")
         job = dict(node=node, mode="project", start=time.monotonic(), log=log,
                    report=report, out_dir=dest)

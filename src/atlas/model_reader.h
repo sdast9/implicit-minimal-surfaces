@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <memory>
@@ -28,13 +30,13 @@ namespace minimalmatching
 #endif
         static void check(bool ok)
         {
-            if (!ok) throw std::runtime_error("Failed computing ssm_modes.bin SHA-256");
+            if (!ok) throw std::runtime_error("Failed computing atlas file SHA-256");
         }
 
     public:
         explicit ModelReader(const std::string& path) : stream(path, std::ios::binary)
         {
-            if (!stream) throw std::runtime_error("loadShapeModel: failed to open " + path);
+            if (!stream) throw std::runtime_error("Failed to open atlas file " + path);
 #ifdef __APPLE__
             check(CC_SHA256_Init(&context) == 1);
 #else
@@ -45,7 +47,7 @@ namespace minimalmatching
         void read(char* dst, std::streamsize bytes)
         {
             if (bytes < 0 || !stream.read(dst, bytes))
-                throw std::runtime_error("loadShapeModel: truncated binary file ssm_modes.bin");
+                throw std::runtime_error("Truncated atlas file");
 #ifdef __APPLE__
             // CommonCrypto takes a 32-bit length, including on 64-bit builds.
             while (bytes > 0)
@@ -63,7 +65,7 @@ namespace minimalmatching
         std::string finish()
         {
             if (stream.peek() != std::char_traits<char>::eof() || !stream.eof() || stream.bad())
-                throw std::runtime_error("Unexpected trailing bytes or read error in ssm_modes.bin");
+                throw std::runtime_error("Unexpected trailing bytes or read error in atlas file");
             unsigned char digest[32];
 #ifdef __APPLE__
             check(CC_SHA256_Final(digest, &context) == 1);
@@ -75,6 +77,19 @@ namespace minimalmatching
             for (unsigned char byte : digest)
                 out << std::hex << std::setw(2) << std::setfill('0') << static_cast<unsigned>(byte);
             return out.str();
+        }
+
+        static std::string fileDigest(const std::filesystem::path& path)
+        {
+            ModelReader reader(path.string());
+            std::array<char, 65536> buffer;
+            for (auto remaining = std::filesystem::file_size(path); remaining; )
+            {
+                const auto n = std::min<std::uintmax_t>(remaining, buffer.size());
+                reader.read(buffer.data(), static_cast<std::streamsize>(n));
+                remaining -= n;
+            }
+            return reader.finish();
         }
     };
 }

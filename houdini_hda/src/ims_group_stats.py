@@ -27,7 +27,7 @@ def _group_inputs(node, files):
              "gs_n_perms", "gs_alpha", "gs_seed", "gs_vertex_fwer", "gs_contrast_factor",
              "gs_level_a", "gs_level_b", "mc_enable", "ssm_active_modes")
     return (_atlas_dir_for_node(node), tuple(node.evalParm(name) for name in names),
-            _raw_design_rows(node), tuple(os.stat(path).st_mtime_ns for path in files))
+            _raw_design_rows(node), tuple(_file_stamp(path) for path in files))
 
 
 def get_cached_group_stats(node):
@@ -81,6 +81,8 @@ def _raw_design_rows(node):
             inc = bool(node.evalParm(f"gs_include{i}")) if node.parm(f"gs_include{i}") else True
             covs = {}
             fv = _try_parse_float(cov_raw)
+            if inc and cov_raw and fv is None:
+                raise ValueError(f"{sname}: invalid value for {cov_label!r}.")
             if fv is not None:
                 covs[cov_label] = fv
             ordered_raw.append({
@@ -284,36 +286,17 @@ def compute_group_stats(node):
     _cache().pop(_gs_cache_key(node), None)
     bundle = load_atlas_bundle_from_disk(atlas_dir)
     tmpl, ssm, entries = bundle["tmpl"], bundle["ssm"], bundle["entries"]
-    files = [os.path.join(atlas_dir, name) for name in ("atlas_template.vtk", "ssm_modes.bin", "atlas_report.json")]
-    files.extend(entry["path"] for entry in entries)
+    files = [os.path.join(atlas_dir, name) for name in (*ssm["verifiedFiles"], "atlas_manifest.json")]
     inputs = _group_inputs(node, files)
 
     design_mode = node.parm("gs_design").evalAsString() if node.parm("gs_design") else "one_way"
-    is_two_way = (design_mode == "two_way")
     fa_name, fb_name = _gs_factor_names(node)
 
-    all_rows = _read_design_rows(node, entries)
-    rows_inc = [
-        r for r in all_rows
-        if r["include"] and r["factor_a"] and (not is_two_way or r["factor_b"])
-    ]
-    if len(rows_inc) < 4:
-        raise RuntimeError(
-            f"Need at least 4 included subjects with non-empty '{fa_name}'"
-            + (f" and '{fb_name}'" if is_two_way else "")
-            + " labels. Click 'Populate from Atlas' or check your CSV."
-        )
-
-    inc_indices = [r["idx"] for r in rows_inc]
-    X_all = bundle["X_all"][inc_indices]
-
-    # Gather complete numeric covariates present across all included rows
-    cov_candidates = sorted({k for r in rows_inc for k in r.get("covariates", {}).keys()})
-    covariates = {}
-    for cn in cov_candidates:
-        vals = [r.get("covariates", {}).get(cn) for r in rows_inc]
-        if all(v is not None for v in vals):
-            covariates[cn] = np.asarray(vals, dtype=np.float64)
+    requested = node.evalParm("gs_cov_name").strip()
+    raw_rows = _raw_design_rows(node)
+    rows_inc, X_all, inc_indices, covariates = select_group_scans(bundle, raw_rows)
+    if requested and requested not in covariates:
+        raise ValueError(f"Covariate {requested!r} requires a finite value for each included scan.")
 
     include_allometry = bool(node.evalParm("gs_cov_allometry")) if node.parm("gs_cov_allometry") else False
     longitudinal_on = bool(node.evalParm("gs_longitudinal")) if node.parm("gs_longitudinal") else False
@@ -345,7 +328,7 @@ def compute_group_stats(node):
 
     result = run_group_stats_core(
         X_all=X_all,
-        tmpl_pts=tmpl["points"],
+        tmpl_pts=ssm["meanShape"],
         tmpl_faces=tmpl["faces"],
         ssm=ssm,
         rows_inc=rows_inc,
@@ -373,11 +356,10 @@ def compute_group_stats(node):
 
     # Projection reads the classifier from this exact directory.
     cls_path = os.path.join(atlas_dir, "group_stats_export", "group_classifier.json")
-    if result.get("classifier_artifact") is not None:
-        save_group_classifier(result["classifier_artifact"], cls_path)
-    elif os.path.isfile(cls_path):
-        _msg("This comparison produced no classifier. Projection will still use the earlier file at "
-             + cls_path, hou.severityType.Warning)
+    _, previous = publish_group_classifier(result.get("classifier_artifact"), cls_path)
+    if previous:
+        _msg("This comparison produced no classifier. The previous file is inactive and preserved at "
+             + previous, hou.severityType.Warning)
 
     _cache()[_gs_cache_key(node)] = (files, inputs, result)
     return result

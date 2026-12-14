@@ -26,6 +26,8 @@ def row(name, *, round_number=1, named=True, identity=False):
         "outerIter": round_number,
         "initialization": "identity" if identity else "closest",
         "slicesTotal": 4,
+        "originalVerticesA": 4,
+        "originalVerticesB": 5,
         "slicesUnique": 4,
         "missing": 0,
         "totalFaces": 4,
@@ -179,7 +181,7 @@ class SavedSites(unittest.TestCase):
 
     def test_invalid_evidence_dimensions(self):
         data = report()
-        data["initializationHistory"][1].update(slicesTotal=5, slicesUnique=5)
+        data["initializationHistory"][1].update(slicesTotal=5, slicesUnique=5, originalVerticesA=5)
         with self.assertRaisesRegex(ValueError, "template"):
             self.load(data)
         for field in ("templateCurveType", "templateLandmarkGroups"):

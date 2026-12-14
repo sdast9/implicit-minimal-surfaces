@@ -11,7 +11,7 @@ Subcommands:
                       Specificity) and export ssm_validation_triad.csv.
     surface-scalars   Compute per-subject & cohort-mean cotangent curvature (H, K) and
                       ray-cast wall thickness (mm), exporting VTKs and summary CSV.
-    classify-subject  Score an out-of-sample projected subject JSON/VTK against a saved
+    classify-subject  Score a projection JSON or an atlas training VTK against a saved
                       group_classifier.json (LDA score, posterior, Mahalanobis percentile).
 """
 
@@ -36,68 +36,31 @@ core = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(core)
 
 
-def _align_rows_to_bundle(bundle, raw_rows, covariate_names=None):
-    """Match CSV design rows to bundle entries, returning (rows_inc, X_inc, inc_indices, cov_dict)."""
-    by_name = {r["name"]: r for r in raw_rows}
-    if len(by_name) != len(raw_rows):
-        raise ValueError("Duplicate scan name in design CSV")
-    rows_inc = []
-    inc_indices = []
-    for idx, ent in enumerate(bundle["entries"]):
-        sname = ent["name"]
-        r = by_name.get(sname)
-        if r is None or not r.get("include", True):
-            continue
-        row_copy = dict(r)
-        row_copy["idx"] = idx
-        rows_inc.append(row_copy)
-        inc_indices.append(idx)
-
-    if len(rows_inc) < 3:
-        raise ValueError(f"Matched only {len(rows_inc)} included subjects between Atlas and CSV.")
-
-    X_inc = bundle["X_all"][inc_indices]
-
-    # Collect numeric covariate vectors present across all included rows
-    cand_covs = list(covariate_names) if covariate_names else sorted(
-        {k for r in rows_inc for k in r.get("covariates", {}).keys()}
-    )
-    cov_dict = {}
-    for cn in cand_covs:
-        vals = [r.get("covariates", {}).get(cn) for r in rows_inc]
-        if all(v is not None for v in vals):
-            cov_dict[cn] = np.asarray(vals, dtype=np.float64)
-
-    return rows_inc, X_inc, inc_indices, cov_dict
-
-
 def _cmd_group_stats(args):
     bundle = core.load_atlas_bundle_from_disk(args.atlas_dir)
+    covariates = [name.strip() for name in args.covariate]
+    if args.primary_covariate and not args.longitudinal:
+        raise ValueError("--primary-covariate requires --longitudinal.")
     raw_rows = core.load_design_rows_from_csv_core(
         args.csv,
         factor_a_name=args.factor_a_name,
         factor_b_name=args.factor_b_name,
-        covariate_names=args.covariate or None,
+        covariate_names=covariates or None,
     )
-    rows_inc, X_inc, inc_indices, cov_dict = _align_rows_to_bundle(
-        bundle, raw_rows, covariate_names=args.covariate or None
+    rows_inc, X_inc, inc_indices, cov_dict = core.select_group_scans(
+        bundle, raw_rows, covariate_names=covariates or None
     )
     log_cs, raw_cs, cs_src = core.extract_log_centroid_sizes_standalone(
         bundle["entries"], inc_indices, X_inc
     )
 
-    long_cov = None
-    if args.longitudinal:
-        if args.primary_covariate and args.primary_covariate in cov_dict:
-            long_cov = args.primary_covariate
-        elif "Time" in cov_dict:
-            long_cov = "Time"
-        elif cov_dict:
-            long_cov = next(iter(cov_dict.keys()))
+    long_cov = (args.primary_covariate.strip() or "Time") if args.longitudinal else None
+    if long_cov and long_cov not in cov_dict:
+        raise ValueError(f"Longitudinal analysis requires covariate {long_cov!r} for each included scan.")
 
     result = core.run_group_stats_core(
         X_inc,
-        bundle["tmpl"]["points"],
+        bundle["ssm"]["meanShape"],
         bundle["tmpl"]["faces"],
         bundle["ssm"],
         rows_inc,
@@ -128,8 +91,10 @@ def _cmd_group_stats(args):
     out_dir = args.out or os.path.join(args.atlas_dir, "group_stats_export")
     written = core.export_group_stats_bundle(result, out_dir)
     print(f"\nExported bundle to: {written['out_dir']}")
+    if written.get("previous_classifier"):
+        print(f"Earlier classifier deactivated and preserved at {written['previous_classifier']}")
     for k, p in written.items():
-        if k != "out_dir" and p:
+        if k not in ("out_dir", "previous_classifier") and p:
             print(f"  - {k}: {os.path.basename(p)}")
     return 0
 
@@ -179,7 +144,7 @@ def _cmd_surface_scalars(args):
             mean_scalars[f"{fname}_sd"] = np.std(mat, axis=0, ddof=1 if mat.shape[0] > 1 else 0)
     mean_vtk = os.path.join(out_dir, "cohort_surface_scalars_mean.vtk")
     core.write_vtk_polydata_standalone(
-        mean_vtk, bundle["tmpl"]["points"], bundle["tmpl"]["faces"], scalars=mean_scalars
+        mean_vtk, bundle["ssm"]["meanShape"], bundle["tmpl"]["faces"], scalars=mean_scalars
     )
 
     csv_path = os.path.join(out_dir, "cohort_surface_scalars_summary.csv")
@@ -221,21 +186,16 @@ def _cmd_classify_subject(args):
     else:
         if not args.atlas_dir:
             raise ValueError("--atlas-dir is required when classifying a .vtk mesh directly.")
-        mesh = core.read_vtk_polydata_standalone(args.subject)
-        pts = mesh["points"]
         ssm = core.load_ssm_model_standalone(args.atlas_dir)
         identity = ssm["modelIdentity"]
-        if os.path.realpath(args.subject) not in {
-                os.path.realpath(e["path"]) for e in core.checked_subject_entries(args.atlas_dir, ssm)}:
+        # Training meshes are stored at export precision. Use the original fitted
+        # scores in report order after verifying the complete atlas on disk.
+        rows = {os.path.realpath(e["path"]): i
+                for i, e in enumerate(core.checked_subject_entries(args.atlas_dir, ssm))}
+        row = rows.get(os.path.realpath(args.subject))
+        if row is None or not ssm["verifiedFiles"]:
             raise ValueError("For unseen subjects use the QA-checked projection JSON")
-        mean_pts = ssm["meanShape"]
-        if pts.shape != mean_pts.shape:
-            raise ValueError(
-                f"Vertex count mismatch: subject has {pts.shape[0]}, atlas has {mean_pts.shape[0]}."
-            )
-        diff = (pts - mean_pts).reshape(-1)
-        modes_flat = ssm["modes"].reshape(ssm["nModes"], -1)
-        pc_scores = modes_flat @ diff
+        pc_scores = ssm["pcScores"][row]
 
     res = core.score_projected_subject(pc_scores, clf, model_identity=identity)
     print(core.format_classification_report(res))
@@ -262,7 +222,7 @@ def build_parser():
     p_gs.add_argument("--factor-a-name", default="Factor A")
     p_gs.add_argument("--factor-b-name", default="Factor B")
     p_gs.add_argument("--covariate", action="append", default=[], help="Continuous covariate column name (repeatable).")
-    p_gs.add_argument("--primary-covariate", default="", help="Covariate used for longitudinal interaction.")
+    p_gs.add_argument("--primary-covariate", default="", help="Covariate used for longitudinal interaction (default: Time).")
     p_gs.add_argument("--allometry", action="store_true", help="Include log(CentroidSize) allometry control covariate.")
     p_gs.add_argument("--longitudinal", action="store_true", help="Include Group*Time longitudinal interaction term.")
     p_gs.add_argument("--target-field", choices=["3d_shape", "wall_thickness_mm", "mean_curvature", "gaussian_curvature"], default="3d_shape")
@@ -291,7 +251,7 @@ def build_parser():
     p_sc.add_argument("--out", default="", help="Output directory (default: <atlas_dir>/surface_scalars_export).")
     p_sc.set_defaults(func=_cmd_surface_scalars)
 
-    p_cl = sub.add_parser("classify-subject", help="Score an out-of-sample projected subject against group_classifier.json.")
+    p_cl = sub.add_parser("classify-subject", help="Score a projected or training subject against group_classifier.json.")
     p_cl.add_argument("--classifier", required=True, help="Path to group_classifier.json.")
     p_cl.add_argument("--subject", required=True, help="Projection JSON with model identity and raw pcScoresMM, or an atlas training VTK.")
     p_cl.add_argument("--atlas-dir", default="", help="Atlas directory (required only when --subject is a .vtk mesh).")

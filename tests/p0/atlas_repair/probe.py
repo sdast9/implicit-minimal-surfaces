@@ -132,17 +132,28 @@ def probe(out):
     inputs = pair("points")
     mark(inputs / "A.mrk.json", SITES)
     b = inputs / "B.mrk.json"
-    mark(b, SITES)
-    standard = run("ordered", 0, *args(inputs))
-    mark(b, SITES[2:] + SITES[:2])
-    model = run("permuted", 0, *args(inputs))
+    # Same subjects, geometry and labels, four file orders, two independent
+    # processes for each. Compare only deterministic outputs, excluding timings.
+    orders = (SITES, SITES[2:] + SITES[:2], SITES[1:] + SITES[:1], SITES[::-1])
+    repeat = {}
+    for i, order in enumerate(orders * 2):
+        mark(b, order)
+        tag = ("ordered", "permuted")[i] if i < 2 else f"permutation-{i}"
+        fitted = run(tag, 0, *args(inputs))
+        repeat[tag] = {
+            "labels": [label for label, _ in order],
+            "files": {name: sha(fitted / name) for name in
+                      ("subjects/A_resampled.vtk", "subjects/B_resampled.vtk", "ssm_modes.bin")},
+        }
+        (out / "repeat.json").write_text(json.dumps(repeat, indent=2) + "\n")
+        require(repeat[tag]["files"] == repeat["ordered"]["files"], f"permutation changed outputs in {tag}")
+    model = out / "permuted"
+    mark(b, orders[1])
     atlas = report(model)
     require(not atlas["diagnosticOnly"] and atlas["seedRegistration"]["optimizerStages"], "seed QA")
     require(atlas["templateLandmarkLabels"] == [a for a, _ in SITES], "report labels")
     exported = read(model / "atlas_template.mrk.json")["markups"][0]["controlPoints"]
     require([p["label"] for p in exported] == atlas["templateLandmarkLabels"], "template labels")
-    for target in ("subjects/A_resampled.vtk", "subjects/B_resampled.vtk", "ssm_modes.bin"):
-        require(sha(standard / target) == sha(model / target), f"permutation changed {target}")
     subject = inputs / "B.vtk"
 
     def project(folder, site):

@@ -136,10 +136,13 @@ def _write_synthetic_atlas(atlas_dir, names, X_all, faces, transforms=None):
                                  "reason": "converged", "iterations": 1}],
             "qa": {"status": "PASS", "failures": [], "warnings": []},
         })
+    report = {"subjects": subj_recs, "initializationHistory": subj_recs, "shapeSpace": True,
+              "registrationGate": 2, "completedOuterIterations": 1, "diagnosticOnly": False,
+              "templateVertices": V, "initialTemplateIndex": -1, "genus": 0, "nSubjects": N}
     with open(os.path.join(atlas_dir, "atlas_report.json"), "w", encoding="utf-8") as f:
-        json.dump({"subjects": subj_recs, "initializationHistory": subj_recs,
-                   "registrationGate": 2, "completedOuterIterations": 1, "diagnosticOnly": False,
-                   "templateVertices": V, "initialTemplateIndex": -1, "genus": 0, "nSubjects": N}, f, indent=2)
+        json.dump(report, f, indent=2)
+    with open(os.path.join(atlas_dir, "atlas_manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(core.atlas_manifest(atlas_dir, report), f, indent=2)
 
 
 def test_curvature_and_thickness():

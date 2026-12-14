@@ -259,6 +259,10 @@ def _build_parm_template_group():
         "{ geom_type == curve }",
     )
     tab_setup.addParmTemplate(p_bin)
+    tab_setup.addParmTemplate(_btn(
+        "default_matcher_btn", "Use Default Matcher", "hou.phm().use_default_matcher_button(kwargs)",
+        hide="{ geom_type == curve }",
+    ))
 
     p_wdir = hou.StringParmTemplate(
         "work_dir", "Work Folder", 1,
@@ -403,7 +407,7 @@ def _build_parm_template_group():
 
     # --- Execution & Status ---
     tab_setup.addParmTemplate(hou.SeparatorParmTemplate("sep_run1"))
-    tab_setup.addParmTemplate(_btn("run_btn", "Run Solver", "hou.phm().run_solver(kwargs)", join=True))
+    tab_setup.addParmTemplate(_btn("run_btn", "Run Solver", "hou.phm().run_solver_button(kwargs)", join=True))
     tab_setup.addParmTemplate(_btn("cancel_btn", "Cancel", "hou.phm().cancel_solver(kwargs)", join=True))
     tab_setup.addParmTemplate(_btn("reload_btn", "Reload Result", "hou.phm().reload_result(kwargs)"))
     tab_setup.addParmTemplate(_btn("show_log_btn", "View Log", "hou.phm().show_log(kwargs)", join=True))
@@ -627,11 +631,11 @@ def _build_parm_template_group():
     tab_lm.addParmTemplate(mp_afiles)
 
     tab_lm.addParmTemplate(hou.SeparatorParmTemplate("sep_lm_supp"))
-    tab_lm.addParmTemplate(hou.ToggleParmTemplate(
+    tab_lm.addParmTemplate(_hide(hou.ToggleParmTemplate(
         "supplement_auto_anchors",
-        "Supplement Sparse Landmarks with Soft Auto-Anchors (--supplement-auto-anchors)",
+        "Supplement Sparse Landmarks with Soft Auto-Anchors",
         default_value=False,
-    ))
+    ), "{ init_mode != auto }"))
 
     ptg.append(tab_lm)
 
@@ -1223,7 +1227,7 @@ def _build_parm_template_group():
         hou.MenuParmTemplate(
             "mc_threshold", "Noise Cutoff",
             menu_items=("p95", "mean"),
-            menu_labels=("95th Percentile (Recommended)", "Mean Noise"),
+            menu_labels=("95th Percentile", "Mean Noise"),
             default_value=0,
         ),
         "{ mc_enable == 0 }",
@@ -1528,9 +1532,12 @@ _PARM_HELP = {
         "- Closed Loops: Force all curves to be treated as periodic loops with automatic start-point search."
     ),
     "matcher_bin": (
-        "Path to the compiled 'implicit-minimal-matcher' command-line solver. "
-        "Leave blank to use IMS_MATCHER_BIN or the build/bin executable beside the project. "
-        "An incompatible executable stops before the solve."
+        "A saved path overrides automatic discovery. Use the absolute path to the solver built with this HDA. "
+        "Leave blank for IMS_MATCHER_BIN, then build/bin next to the folder containing the asset."
+    ),
+    "default_matcher_btn": (
+        "Check the default solver without running a registration. If compatible, clear this node’s saved "
+        "Matcher Binary path. An incompatible default leaves the saved path unchanged."
     ),
     "work_dir": (
         "Use a dedicated folder. Each surface solve keeps a separate result subfolder. "
@@ -1587,13 +1594,13 @@ _PARM_HELP = {
     "atlas_iters": "Maximum number of outer atlas refinement passes. Early stopping can shorten the run.",
     "pca_modes": (
         "How many principal component modes to export as .vtk meshes into pca_modes/. "
-        "With N shapes there are at most N - 1 modes; leave at 0 (Auto) to export all available N - 1 modes."
+        "With N shapes there are at most N - 1 modes. Leave at 0 (Auto) to export all available modes."
     ),
     "atlas_template": (
-        "Optional starting template subject (filename or 0-based index). "
-        "Leave blank to automatically pick the most central (medoid) subject in the cohort."
+        "Choose a unique cohort filename, a zero-based index, or a path to an external template. "
+        "Leave blank for automatic medoid selection. Check the selected subject in atlas_report.json."
     ),
-    "atlas_model_dir": "To load or project, choose the exact atlas run containing ssm_modes.bin, the binary or its session file. Leave this blank to fit a new atlas or use this node’s current run.",
+    "atlas_model_dir": "Select the complete run containing atlas_manifest.json, its model binary or its session file. Keep the report, model, geometry and landmarks together. Leave blank to fit a new atlas or use this node’s current run.",
     "load_ssm_btn": (
         "Load a fitted surface model from the selected atlas run or this node’s current run. No wired inputs are required. "
         "Automatically restores Parallel Analysis settings and saved PC slider values from ssm_session.json if present."
@@ -1658,7 +1665,7 @@ _PARM_HELP = {
     "atlas_lm_subj_idx_#_#": "0-based wired SOP input index for this cohort subject (used by the viewport point picker).",
     "atlas_lm_subj_name_#_#": "Subject name/stem matching the wired SOP input or cohort file.",
     "atlas_lm_pt_#_#": "Vertex index (or space-separated indices) on this subject. Click the reselect arrow to pick directly in the viewport.",
-    "atlas_template_lm_file": "For a custom template, provide its matching landmarks. Check the template and subject names or pin order before running.",
+    "atlas_template_lm_file": "Only for an external mesh with guided subjects. For a cohort template, use the member’s own sidecar or manifest entry. Match labels or pin order across subjects.",
     "atlas_num_lm_files": "Per-subject landmark files (.mrk.json, .fcsv, or .pinned) passed to the Cohort Atlas solver via an auto-generated manifest.",
     "atlas_lm_file_subj#": "Cohort subject stem/name this landmark file belongs to.",
     "atlas_lm_file_path#": "Path to this subject's .mrk.json, .fcsv, or .pinned landmark file.",
@@ -1714,8 +1721,8 @@ _PARM_HELP = {
         "- Correspondence QA (Deformed Atlas vs Subject): Compare the Atlas Template and each subject's deformed Atlas against its original target subject mesh.\n"
         "- PCA K-Mode Reconstruction vs Deformed Atlas: Compare a subject's K-mode PCA reconstruction against its full deformed Atlas.\n"
         "- Group Comparison Map / Group Morph: Visualize group differences, FDR significance, and discriminant morphs.\n"
-        "- Mean <-> Subject Morph: Blend between the average template and any individual cohort subject.\n"
-        "- Frechet Mean Template / Wired Cohort Inputs: View the undeformed average shape or raw inputs."
+        "- Mean <-> Subject Morph: Blend between the fitted PCA mean and a resampled subject.\n"
+        "- Atlas Template / Wired Cohort Inputs: View the registration template or raw inputs. A fixed template can differ from the fitted mean."
     ),
     "atlas_color": (
         "Color the Atlas mesh by:\n"
@@ -1751,7 +1758,7 @@ _PARM_HELP = {
         "- Surface Error Heatmap (P2T mm): Approximate bidirectional distance. Inspect long triangles separately.\n"
         "- Two-Tone (Cyan Atlas vs Orange Subject): High-contrast registration check.\n"
         "- Correspondence Map (Template RGB): Maps undeformed Atlas 3D coordinates to RGB.\n"
-        "- Deformation from Mean (mm): Distance moved from the Frechet mean template.\n"
+        "- Deformation from Mean (mm): Distance from the fitted PCA mean at each vertex.\n"
         "- Area Distortion (log2 Area Ratio): Cool-Warm diverging map.\n"
         "- Shear / Fold-Over (Sym. Dirichlet + Magenta): Viridis distortion + magenta fold-overs.\n"
         "- Template Checkerboard / Iso-Stripes: Procedural 3D pattern revealing tangential drift."
@@ -1777,8 +1784,8 @@ _PARM_HELP = {
     "gs_morph_t": "Morph blend from Level A (0.0) through midpoint (0.5) to Level B (1.0) in 'Group Morph' view.",
     "gs_morph_exag": "Geometric exaggeration multiplier (1.0 displays the fitted difference at its original scale, larger values exaggerate it for inspection).",
     "project_color_residual": (
-        "Color the projected mesh by 'residual_mm' (the local error that the PCA shape model could not explain), "
-        "highlighting anatomical anomalies or out-of-distribution regions."
+        "Color by residual_mm, the distance between each registered point and its PCA reconstruction. "
+        "Inspect registration, sampling and model fit before interpreting large residuals."
     ),
     "folder_overlays": "Configure the 3D scene colormap legend and viewport labels (atlas, deformed, subject, filenames) across all views.",
     "show_legend": "Display a 3D scene colorbar or categorical swatch legend (prim group 'ims_legend') matching the active viewport coloring. Turn off before exporting the mesh from Output 0.",
@@ -1810,15 +1817,14 @@ _PARM_HELP = {
     "ssm_val_samples": "Number of synthetic Monte Carlo shapes drawn from the fitted Gaussian PCA model to estimate SSM Specificity (mm) per mode count K (default 200).",
     "ssm_val_btn": "Evaluate compactness, held-out reconstruction and simulated specificity with the selected table or CSV. List every scan, flag exclusions and assign the same Participant ID to repeated scans. The test reuses the fitted correspondences.",
     "mc_enable": (
-        "Run Parallel Analysis (Monte Carlo PCA noise floor) to identify statistically significant PCA modes. "
-        "Modes explaining less variance than noise are marked [NOISE] and automatically hidden in the slider list."
+        "Explore how many leading PCA modes exceed a simulated reference. The sliders stop at the first "
+        "mode at or below its cutoff. This exploratory filter does not establish statistical significance."
     ),
     "mc_method": "Vertex permutation shuffles whole XYZ displacements among subjects at each vertex. The Gaussian alternative assumes equal isotropic noise. These exploratory reference distributions do not validate population modes.",
     "mc_trials": "Number of Monte Carlo simulations to run (default 1000). Higher values give smoother 95th-percentile noise estimates.",
     "mc_threshold": (
-        "How strictly to threshold against Monte Carlo noise:\n"
-        "- 95th Percentile (Recommended): Retain a PCA mode only if it explains more variance than 95% of random noise cohorts.\n"
-        "- Mean Noise: Retain any mode explaining more variance than the average noise cohort."
+        "Choose the 95th percentile or mean of simulated explained variance at each rank. "
+        "Only consecutive leading modes above their cutoffs are retained."
     ),
     "mc_seed": "Fixed random seed for reproducible Monte Carlo noise estimates (set to 0 for a fresh random seed every run).",
     "mc_run_btn": "Recompute the Monte Carlo noise floor on the loaded SSM and update the active Mode sliders without re-running the Atlas solve.",
@@ -1843,7 +1849,7 @@ _PARM_HELP = {
         "- Local Wall Thickness: Ray-cast opposing-wall thickness (mm) per vertex.\n"
         "- Mean / Gaussian Curvature: Intrinsic cotangent H / Gauss-Bonnet K scalar field per vertex."
     ),
-    "gs_csv_path": "Path to a CSV file containing 'subject' and factor columns ('factor_a' / custom name, optional 'factor_b', 'subject_id', 'include').",
+    "gs_csv_path": "List every scan by its exact subject name. For group comparisons provide factor labels. Use subject_id for participants and repeat it across visits. If include is present, use 1 to include and 0 to exclude each scan.",
     "gs_populate_btn": "Auto-fill the Subject Factor Assignments table with all subjects from the loaded Atlas & SSM.",
     "gs_autotag_btn": "Attempt to infer Factor A (and Factor B / Subject ID in 2-Way mode) from wired SOP attributes or filenames.",
     "gs_import_csv_btn": "Load rows from Group CSV File into the editable In-HDA Subject Table.",
@@ -1904,10 +1910,10 @@ _PARM_HELP = {
     "early_stop_iter1": "Allow the atlas solver to stop after the first iteration if the template shift falls below its tolerance.",
     "compute_loo": "Write a leave-one-mesh-out metric for the fitted correspondences. Repeated scans need participant-level evaluation. This metric alone does not validate generalization.",
     "extra_cli_args": "Advanced: any additional command-line flags passed straight through to implicit-minimal-matcher.",
-    "atlas_template_mode": "Update the selected template during atlas fitting or hold its geometry fixed.",
+    "atlas_template_mode": "Update the selected template during fitting or register directly to its fixed geometry in one pass. Both modes fit a separate cohort mean for PCA.",
     "supplement_auto_anchors": (
-        "When a supported solve uses sparse landmarks, ask the solver to "
-        "supplement distant un-anchored regions with soft salient auto-anchors outside an exclusion radius around your landmarks."
+        "With Auto initialization on a surface with handles, allow extra soft anchors far from sparse "
+        "landmarks. The initializer may find none. Inspect the result before accepting the correspondence."
     ),
     "pairwise_qa_display": (
         "Layout for Pairwise Correspondence QA view:\n"

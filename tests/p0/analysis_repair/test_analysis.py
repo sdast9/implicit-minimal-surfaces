@@ -109,6 +109,87 @@ class Analysis(unittest.TestCase):
             self.assertEqual(metric.call_args.args[0].shape[0], 4)
             self.assertEqual(metric.call_args.kwargs["subject_ids"], list("ppqr"))
 
+    def test_training_subject_uses_bound_scores(self):
+        ssm = cli.core.load_ssm_model_standalone(self.atlas)
+        subject = self.atlas / "subjects/B_resampled.vtk"
+        opts = SimpleNamespace(subject=str(subject), atlas_dir=str(self.atlas), classifier="unused", out="")
+        with patch.object(cli.core, "load_group_classifier", return_value={}), \
+             patch.object(cli.core, "score_projected_subject", return_value={}) as score, \
+             patch.object(cli.core, "format_classification_report", return_value=""), redirect_stdout(io.StringIO()):
+            cli._cmd_classify_subject(opts)
+            np.testing.assert_array_equal(score.call_args.args[0], ssm["pcScores"][1])
+            self.assertEqual(score.call_args.kwargs["model_identity"], ssm["modelIdentity"])
+            outside = self.out / subject.name
+            outside.write_bytes(subject.read_bytes())
+            opts.subject = str(outside)
+            with self.assertRaisesRegex(ValueError, "unseen subjects"):
+                cli._cmd_classify_subject(opts)
+            opts.subject = str(subject)
+            subject.write_bytes(outside.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ValueError, "differ"):
+                cli._cmd_classify_subject(opts)
+            self.assertEqual(score.call_count, 1)
+
+    def test_design_guards(self):
+        design = self.out / "groups.csv"
+        bundle = core.load_atlas_bundle_from_disk(self.atlas)
+        for malformed in ("subject_id,group\none,case\n", "subject,group\nA,case,extra\n",
+                          "subject,group\n,case\n"):
+            design.write_text(malformed)
+            with self.assertRaisesRegex(ValueError, "subject|Extra fields"):
+                core.load_design_rows_from_csv_core(design)
+
+        def rows(last):
+            design.write_text(
+                "subject,subject_id,group,Age,Visit,include\n"
+                "A,one,control,20,0,1\nB,one,control,20,1,1\n"
+                "C,two,case,25,0,1\nD,two,case,25,1,1\nE,three,case,29,," + last + "\n"
+            )
+            return core.load_design_rows_from_csv_core(design)
+
+        for flag in ("0", "0.0", "NO", "false"):
+            raw = rows(flag)
+            self.assertEqual(core.select_validation_scans(bundle, raw)[1], ["one", "one", "two", "two"])
+            self.assertEqual(core.select_group_scans(bundle, raw)[2], [0, 1, 2, 3])
+        for flag in ("", "exclude", "2", "nan"):
+            with self.assertRaisesRegex(ValueError, "include"):
+                rows(flag)
+        raw = rows("1.0")
+        with self.assertRaisesRegex(ValueError, "Visit"):
+            core.select_group_scans(bundle, raw)
+        with self.assertRaisesRegex(ValueError, "Missing design row"):
+            core.select_group_scans(bundle, raw[:-1])
+        with self.assertRaisesRegex(ValueError, "contrast levels"):
+            core._resolve_contrast_labels(raw, "factor_a", "unknown", "")
+        for args, expected in [(["--covariate", "Age", "--covariate", "Visit"], "Visit"),
+                               (["--covariate", "Age"], "Visit"),
+                               (["--covariate", "Absent"], "Absent")]:
+            opts = cli.build_parser().parse_args([
+                "group-stats", "--atlas-dir", str(self.atlas), "--csv", str(design),
+                "--longitudinal", "--primary-covariate", "Visit", *args,
+            ])
+            with self.assertRaisesRegex(ValueError, expected):
+                opts.func(opts)
+            self.assertFalse((self.atlas / "group_stats_export").exists())
+
+    def test_unavailable_test_does_not_report_a_p_value(self):
+        one = np.ones((4, 1))
+        for full in (np.eye(4), np.column_stack([one, one])):
+            with self.assertRaisesRegex(ValueError, "Non-estimable"):
+                core._rrpp_term_test(np.arange(4), one, full, 99, np.random.default_rng(42))
+        with self.assertRaisesRegex(ValueError, "constant"):
+            core._standardize_covariates({"Visit": np.zeros(4)}, 4)
+
+    def test_classifier_retirement_preserves_previous_file(self):
+        path = self.out / "group_classifier.json"
+        core.publish_group_classifier({"level_a": "earlier"}, path)
+        before = path.read_bytes()
+        active, previous = core.publish_group_classifier(None, path)
+        self.assertIsNone(active)
+        self.assertFalse(path.exists())
+        self.assertEqual(Path(previous).read_bytes(), before)
+        self.assertEqual(core.publish_group_classifier(None, path), (None, None))
+
     def test_fold_lda_uses_training_coordinates(self):
         x = np.random.default_rng(51).normal(size=(12, 4, 3))
         training, held = core._training_pca(x[:-2], x[-2:], 4)

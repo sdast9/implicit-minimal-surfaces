@@ -22,6 +22,7 @@ if(UNIX)
     ims_test(publication ${python} "${CMAKE_CURRENT_SOURCE_DIR}/probe.py" publication ${matcher})
 endif()
 ims_test(transfer-report ${python} "${CMAKE_CURRENT_SOURCE_DIR}/transfer.py" ${matcher})
+ims_test(surface-guards ${python} "${CMAKE_CURRENT_SOURCE_DIR}/surface_guards.py" ${matcher})
 
 add_executable(ims-scale-check penalty_scale.cpp)
 target_link_libraries(ims-scale-check PRIVATE implicit-minimal-matching)
